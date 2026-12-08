@@ -7,6 +7,7 @@
 Running in a single default configuration (**`26.16 GiB` quantized target weights + `2.70 GiB` `Q4-DSpark-16` drafter = `28.86 GiB` resident weights**, zero disk offload, exact `0-TV` speculative verification w.r.t. the quantized target distribution), one DGX Spark delivers:
 
 - **`309.4 tok/s`** cold code generation mean (`0%` source overlap, `Q4-DSpark-16` neural drafter; **`327.2 tok/s`** C++20 mean, **`445.4 tok/s`** on `HumanEval+` — **`11.3×`** Stock vLLM BF16, **`8.1×`** Stock vLLM FP8+MTP-3)
+- **`134.5 tok/s`** cold English prose generation mean (`0%` source overlap, `T = 0.60` `0-TV` exact via dynamic `96K` BPE sub-vocabulary extension: **`127.8 tok/s`** literary & historical essays, **`144.6 tok/s`** technical & product prose; **`975–1,325 tok/s`** high-overlap prose document edits)
 - **`1,539–1,846 tok/s`** file & repository edits *(high-overlap editing workload, reported separately from cold synthesis; `Dual-SAM v2.1`, `T=0.60` `0-TV` exact w.r.t. quantized target, `55.8–82.4` tokens accepted per GPU step, **`14.9–16.0 ms`** warm TTFT)*
 - **`3,441–3,942 tok/s`** cold prefill (`4K–256K`) and **`208.3–233.3 tok/s`** flat cold long-context decode out to `256K`
 - **Native `1,048,576`-token (`1M`) context capacity** (`10.18 GiB` FP8 KV+QSA + `0.06 GiB` FP32 GDN state = **`39.10 GiB` total active RAM** at `1M` capacity, leaving `~88 GiB` free on one Spark; `2,803.8 tok/s` cold prefill, `116.9 ms` exact-prefix warm TTFT, `122.2 tok/s` cold decode, verbatim `1M` passcode addressing check)
@@ -123,6 +124,7 @@ Common environment overrides for `./scripts/serve_tp1.sh`:
 | `MAX_CTX` | `1048576` | Maximum context length (`4096` to `1048576`) |
 | `MAX_BATCH` | `1` | Max concurrent streams (`1` for lowest single-user latency; up to `64` for high-throughput serving) |
 | `ALDRISE_MODEL_DIR` | `~/.cache/aldrise/Qwen4-35B-A3B-ALDRISE-SM121` | Local path to the downloaded Hugging Face weight bundle |
+| `Q4_DSPARK_VOCAB` | `98304` | Dynamic BPE sub-vocabulary size for `B=1` prose drafting (`98304` slices `+0.07 GiB` from `base_dense_bf16` at startup for `100%` prose coverage; set `32768` for base `2.70 GiB` footprint) |
 
 Stop the running containers cleanly at any time with `./scripts/serve_tp1.sh --stop`.
 

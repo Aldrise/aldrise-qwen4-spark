@@ -357,8 +357,9 @@ struct DrafterModelWeights {
 
     // Stage 3C: ALDRISE Q4-DSpark-16 + WideEngram-56 + INT8 DP4A Markov + NVFP4 32K lm_head!
     bool           is_dspark16      = false;
-    int            draft_vocab_size = 0;       // 32768
-    int32_t*       d_sub_ids        = nullptr; // [32768] sub-vocab -> full 248K token IDs
+    int            draft_vocab_size = 0;       // 32768 (or 98304 w/ dynamic BPE prose extension!)
+    int            markov_vocab_size = 32768;  // 32768 trained INT8 Markov rows
+    int32_t*       d_sub_ids        = nullptr; // [draft_vocab_size] sub-vocab -> full 248K token IDs
     __nv_bfloat16* fc_hc4_w         = nullptr; // [2048, 8192] BF16 (prefill)
     uint4*         fc_hc4_q3        = nullptr; // [64, 64, 3, 32] uint4 (3-bit Had-32 decode)
     uint32_t*      fc_hc4_s3        = nullptr; // [64, 64, 32] uint32
@@ -399,6 +400,7 @@ bool load_drafter_weights(const std::string& drafter_dir, DrafterModelWeights& o
 
 // Stage 3C: ALDRISE Q4-DSpark-16 + WideEngram-56 + INT8 DP4A Markov + NVFP4 32K lm_head loader!
 bool load_dspark16_weights(const std::string& dspark_dir, DrafterModelWeights& out,
-                           bool verbose = true, int num_threads = 16);
+                           bool verbose = true, int num_threads = 16,
+                           const std::string& base_model_dir = "");
 
 } // namespace q4_eng

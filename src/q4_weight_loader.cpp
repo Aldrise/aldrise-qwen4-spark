@@ -2357,7 +2357,7 @@ bool load_drafter_weights(const std::string& drafter_dir, DrafterModelWeights& o
 //   - INT8 DP4A Markov sel_succ_cb (8.52 MB from q4_dspark16_markov_int8.bin)
 //   - 8-Table 512K WideEngram-56 + Convs + Norms (from model.safetensors)
 // ============================================================================
-bool load_dspark16_weights(const std::string& dspark_dir, DrafterModelWeights& out, bool verbose, int num_threads) {
+bool load_dspark16_weights(const std::string& dspark_dir, DrafterModelWeights& out, bool verbose, int num_threads, const std::string& base_model_dir) {
     auto t0 = std::chrono::steady_clock::now();
     out.free_all();
 
@@ -2382,11 +2382,36 @@ bool load_dspark16_weights(const std::string& dspark_dir, DrafterModelWeights& o
         out.layer_causal[d] = true; // Q4-DSpark-16 is causal across all 5 layers!
     }
 
-    // 2. Load sub-vocab mapping [32768]
+    // 2. Load sub-vocab mapping [32768] (+ optional V5.8.6 dynamic BPE-rank prose extension to 96K from target lm_head!)
     std::vector<int32_t> sub_ids;
     if (!q4_dspark16::load_subvocab_bin(dspark_dir + "/vocab_q4_dspark_32768.bin", sub_ids)) {
         fprintf(stderr, "[q4_weight_loader] FATAL: failed to load %s/vocab_q4_dspark_32768.bin\n", dspark_dir.c_str());
         return false;
+    }
+    const int base_mk_vsub = static_cast<int>(sub_ids.size());
+    out.markov_vocab_size = base_mk_vsub;
+
+    static const int s_ext_vocab_req = []() {
+        const char* e = getenv("Q4_DSPARK_VOCAB");
+        return e ? atoi(e) : 98304;
+    }();
+    const int want_vsub = ((std::max(base_mk_vsub, std::min(131072, s_ext_vocab_req)) + 255) / 256) * 256;
+    SafetensorsStore tgt_store_ext;
+    decltype(tgt_store_ext.get("lm_head.weight")) tgt_lm_meta = nullptr;
+    if (want_vsub > base_mk_vsub && !base_model_dir.empty() && tgt_store_ext.open_dir(base_model_dir)) {
+        tgt_lm_meta = tgt_store_ext.get("lm_head.weight");
+        if (tgt_lm_meta && tgt_lm_meta->dtype == "BF16") {
+            std::vector<uint8_t> in_sub(Q4Plan::VOCAB_SIZE, 0);
+            for (int32_t id : sub_ids) {
+                if (id >= 0 && id < Q4Plan::VOCAB_SIZE) in_sub[id] = 1;
+            }
+            sub_ids.reserve(want_vsub);
+            for (int32_t tid = 0; tid < 248000 && static_cast<int>(sub_ids.size()) < want_vsub; ++tid) {
+                if (!in_sub[tid]) sub_ids.push_back(tid);
+            }
+        } else {
+            tgt_lm_meta = nullptr;
+        }
     }
     out.draft_vocab_size = static_cast<int>(sub_ids.size());
     if (!gpu_alloc_copy(&out.d_sub_ids, sub_ids.data(), sub_ids.size(), out.total_gpu_bytes)) return false;
@@ -2488,20 +2513,37 @@ bool load_dspark16_weights(const std::string& dspark_dir, DrafterModelWeights& o
     if (!gpu_alloc_copy(&out.sel_hidden_proj, store.data_ptr(*t_shp), static_cast<size_t>(out.selector_rank) * 2048, out.total_gpu_bytes)) return false;
     if (!gpu_alloc_copy(&out.sel_pred_cb,     store.data_ptr(*t_spc), static_cast<size_t>(Q4Plan::VOCAB_SIZE) * out.selector_rank, out.total_gpu_bytes)) return false;
 
-    // Quantize 32K lm_head [32768, 2048] BF16 -> warp-32 NVFP4 u4 (35.6 MB, 20.47 dB SQNR!)
+    // Quantize Vsub lm_head [Vsub, 2048] BF16 -> warp-32 NVFP4 u4 (+71.2 MB at 96K -> 100% prose vocab coverage!)
+    // Keep lm32k_fp8 at [base_mk_vsub, 2048] so B=2..64 batched Tensor-Core drafter has zero extra overhead!
     {
         const int Vsub = out.draft_vocab_size;
+        const uint16_t* base_lm_ptr = reinterpret_cast<const uint16_t*>(store.data_ptr(*t_lm));
+        std::vector<uint16_t> h_ext_lm;
+        const uint16_t* q_src_ptr = base_lm_ptr;
+        if (Vsub > base_mk_vsub && tgt_lm_meta != nullptr) {
+            const uint16_t* tgt_lm_ptr = reinterpret_cast<const uint16_t*>(tgt_store_ext.data_ptr(*tgt_lm_meta));
+            h_ext_lm.resize(static_cast<size_t>(Vsub) * 2048);
+            memcpy(h_ext_lm.data(), base_lm_ptr, static_cast<size_t>(base_mk_vsub) * 2048 * sizeof(uint16_t));
+            parallel_for(Vsub - base_mk_vsub, num_threads, [&](int idx) {
+                const int r = base_mk_vsub + idx;
+                const int32_t fid = sub_ids[r];
+                memcpy(h_ext_lm.data() + static_cast<size_t>(r) * 2048,
+                       tgt_lm_ptr + static_cast<size_t>(fid) * 2048,
+                       2048 * sizeof(uint16_t));
+            });
+            q_src_ptr = h_ext_lm.data();
+        }
         const size_t n_u4 = static_cast<size_t>(Vsub / 32) * (2048 / 32) * 32;
         std::vector<uint4> h_q(n_u4);
         std::vector<uint16_t> h_s(n_u4);
         out.lm32k_ws2 = quantize_bf16_to_warp32_nvfp4_u4(
-            reinterpret_cast<const uint16_t*>(store.data_ptr(*t_lm)), 2048,
+            q_src_ptr, 2048,
             0, Vsub, 0, 2048, 0, false, 0, h_q.data(), h_s.data(), num_threads);
         if (!gpu_alloc_copy(&out.lm32k_q, h_q.data(), h_q.size(), out.total_gpu_bytes)) return false;
         if (!gpu_alloc_copy(&out.lm32k_s, h_s.data(), h_s.size(), out.total_gpu_bytes)) return false;
-        std::vector<uint8_t> f_lm32(static_cast<size_t>(Vsub) * 2048);
+        std::vector<uint8_t> f_lm32(static_cast<size_t>(base_mk_vsub) * 2048);
         out.lm32k_fp8_s = quantize_bf16_to_fp8_host_mt(
-            reinterpret_cast<const uint16_t*>(store.data_ptr(*t_lm)), Vsub, 2048, f_lm32.data(), num_threads);
+            base_lm_ptr, base_mk_vsub, 2048, f_lm32.data(), num_threads);
         if (!gpu_alloc_copy(&out.lm32k_fp8, f_lm32.data(), f_lm32.size(), out.total_gpu_bytes)) return false;
     }
 

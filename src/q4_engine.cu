@@ -1477,12 +1477,13 @@ struct Q4Engine {
                 alloc_dev(&d_ds_hist_cur, SB * 5);
                 alloc_dev(&d_ds_ei8, SB * 256);
                 alloc_dev(&d_ds_efp8, SB * 256);
-                alloc_dev(&d_ds_mk_bf16, SB * static_cast<size_t>(std::max(32768, drafter.draft_vocab_size)));
+                alloc_dev(&d_ds_mk_bf16, SB * static_cast<size_t>(std::max(32768, drafter.markov_vocab_size)));
                 alloc_dev(&d_ds_esc, SB);
-                alloc_dev(&d_ds_blk_ids, SB * 128 * 8);
-                alloc_dev(&d_ds_blk_vals, SB * 128 * 8);
-                alloc_dev(&d_ds_blk_max, SB * 128);
-                alloc_dev(&d_ds_blk_sum, SB * 128);
+                const size_t n_ds_blks_alloc = std::max<size_t>(512, (static_cast<size_t>(std::max(32768, drafter.draft_vocab_size)) + 255) / 256);
+                alloc_dev(&d_ds_blk_ids, SB * n_ds_blks_alloc * 8);
+                alloc_dev(&d_ds_blk_vals, SB * n_ds_blks_alloc * 8);
+                alloc_dev(&d_ds_blk_max, SB * n_ds_blks_alloc);
+                alloc_dev(&d_ds_blk_sum, SB * n_ds_blks_alloc);
                 alloc_dev(&d_ds_cand_lprobs, MS * 32);
                 alloc_dev(&d_ds_cand_sub_ids, MS * 32);
                 alloc_dev(&d_ds_spine_pick, MS);
@@ -1505,7 +1506,7 @@ struct Q4Engine {
                 if (s_l2_pin == 2 && drafter.loaded && drafter.is_dspark16 && drafter.sel_succ_i8 != nullptr) {
                     cudaStreamAttrValue attr{};
                     attr.accessPolicyWindow.base_ptr = const_cast<int8_t*>(drafter.sel_succ_i8);
-                    attr.accessPolicyWindow.num_bytes = std::min<size_t>(pin_cap, static_cast<size_t>(drafter.draft_vocab_size) * 256ull);
+                    attr.accessPolicyWindow.num_bytes = std::min<size_t>(pin_cap, static_cast<size_t>(drafter.markov_vocab_size) * 256ull);
                     attr.accessPolicyWindow.hitRatio = 1.0f;
                     attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
                     attr.accessPolicyWindow.missProp = cudaAccessPropertyNormal;
@@ -4610,7 +4611,14 @@ struct Q4Engine {
         const SessionTageSlot* tage_ptr = (allow_tage && slot_id == 0 && enable_session_tage && d_tage_tbl && session_tage_scale > 0.0f) ? d_tage_tbl : nullptr;
 
         if (drafter.is_dspark16) {
-            const int V_sub  = drafter.draft_vocab_size; // 32768
+            const int V_sub  = drafter.draft_vocab_size;  // 32768 (or 98304 w/ dynamic BPE prose extension!)
+            const int V_mk   = drafter.markov_vocab_size; // 32768 trained INT8 Markov rows
+            const int n_ds_blks   = std::min(512, (V_sub + 255) / 256);
+            const int red_threads = ((n_ds_blks + 31) / 32) * 32;
+            static const float s_ds_ext_bias = []() {
+                const char* e = getenv("Q4_DSPARK_EXT_BIAS");
+                return e ? static_cast<float>(atof(e)) : -0.65f;
+            }();
             const int K_cand = 16;
             const float inv_t = (temperature > 0.0f) ? (1.0f / temperature) : 1.0f;
             const SessionTageSlot* spine_tage_ptr = (tree_kind == 0) ? tage_ptr : nullptr;
@@ -4660,19 +4668,19 @@ struct Q4Engine {
                         drafter.engram_slots_34, drafter.engram_slots_56,
                         d_ds_hist_init, d_ds_hist_cur, d_ds_ei8, d_ds_esc, j);
 
-                    eng_launch_pdl(dim3(128), 256, 0, stream, q4_dspark_dp4a_score_topk_k,
+                    eng_launch_pdl(dim3(n_ds_blks), 256, 0, stream, q4_dspark_dp4a_score_topk_k,
                         d_ds_base_bf16, drafter.sel_succ_i8, drafter.sel_succ_sc,
                         d_ds_ei8, d_ds_esc,
                         d_ds_blk_ids, d_ds_blk_vals, d_ds_blk_max, d_ds_blk_sum,
-                        j, V_sub, inv_t);
+                        j, V_sub, inv_t, V_mk, s_ds_ext_bias);
 
-                    eng_launch_pdl(dim3(1), 128, 0, stream, q4_dspark_topk_reduce_k,
+                    eng_launch_pdl(dim3(1), red_threads, 0, stream, q4_dspark_topk_reduce_k,
                         hm_p, d_ds_blk_ids, d_ds_blk_vals, d_ds_blk_max, d_ds_blk_sum,
                         drafter.d_sub_ids, d_ds_hist_cur,
                         dr_cand_ids, d_ds_cand_sub_ids, d_ds_cand_lprobs, d_ds_spine_pick,
                         d_draft_toks, d_q_ids, d_q_probs, d_q_lens, d_dr_top1_probs,
                         j, K_cand, temperature, top_k, top_p, seed,
-                        spine_tage_ptr, session_tage_scale, session_tage_min_l, d_dr_conf_probs);
+                        spine_tage_ptr, session_tage_scale, session_tage_min_l, d_dr_conf_probs, n_ds_blks);
                 }
             };
 
@@ -4711,7 +4719,7 @@ struct Q4Engine {
                     d_ds_hist_init, K_depth, K_cand, V_sub, ubtree_m, inv_t,
                     d_draft_toks, d_tree_parent, d_tree_depth, d_tree_anc_mask, d_tree_fork_slot,
                     d_tree_is_branch, d_tok_reach, d_dr_top1_probs, d_q_ids, d_q_probs, d_q_lens,
-                    tage_ptr, session_tage_scale, session_tage_min_l);
+                    tage_ptr, session_tage_scale, session_tage_min_l, V_mk);
             }
             return;
         }
@@ -4867,7 +4875,7 @@ struct Q4Engine {
         if (s_l2_pin_dr == 1 && drafter.loaded && drafter.is_dspark16 && drafter.sel_succ_i8 != nullptr) {
             cudaStreamAttrValue attr{};
             attr.accessPolicyWindow.base_ptr = const_cast<int8_t*>(drafter.sel_succ_i8);
-            attr.accessPolicyWindow.num_bytes = std::min<size_t>(16ull * 1024 * 1024, static_cast<size_t>(drafter.draft_vocab_size) * 256ull);
+            attr.accessPolicyWindow.num_bytes = std::min<size_t>(16ull * 1024 * 1024, static_cast<size_t>(drafter.markov_vocab_size) * 256ull);
             attr.accessPolicyWindow.hitRatio = 1.0f;
             attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
             attr.accessPolicyWindow.missProp = cudaAccessPropertyNormal;
@@ -5252,7 +5260,7 @@ struct Q4Engine {
 
         if (drafter.is_dspark16 && drafter.lm32k_fp8 != nullptr) {
             // Ultra-Fast Zero-Loop Batched ALDRISE Q4-DSpark-16 + WideEngram-56 + 8x L2-Broadcast INT8 DP4A Markov!
-            const int V_sub = drafter.draft_vocab_size; // 32768
+            const int V_sub = drafter.markov_vocab_size; // 32768 (batched FP8 TC drafter uses trained 32K head)
             const float temp0 = temps[0];
             const float inv_t = (temp0 > 0.0f) ? (1.0f / temp0) : 1.0f;
             const int64_t n_x = static_cast<int64_t>(BK) * 2048;
@@ -6119,11 +6127,25 @@ struct Q4Engine {
 
                 auto t_st0 = s_step_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 if (!sam_bypass) {
+                    // V5.8.6 Visible-Prose Fast-Path (j_ctx_step == 1, excluding code fences 0 and <think> 2):
+                    //   - Dirac point-mass draft proposals (dr_temp = 0.0f) eliminate stochastic proposal noise on prose while remaining
+                    //     100% 0-TV exact w.r.t. target step_sp.temperature via Leviathan/Chen point-mass rejection min(1, p(c)/1) = p(c).
+                    //   - Single-tile M <= 8 cap when frustum_ema < 3.8f avoids 2-tile M=9..16 overhead on high-entropy prose.
+                    static const int s_prose_t0 = []() { const char* e = getenv("Q4_PROSE_T0"); return e ? atoi(e) : 1; }();
+                    static const int s_prose_max_m = []() { const char* e = getenv("Q4_PROSE_MAX_M"); return e ? atoi(e) : 8; }();
+                    static const float s_prose_ema_cap = []() { const char* e = getenv("Q4_PROSE_EMA_CAP"); return e ? static_cast<float>(atof(e)) : 3.8f; }();
+                    const bool prose_single_tile = (j_ctx_step == 1 && !step_use_tree && s_prose_max_m >= 4 && frustum_ema < s_prose_ema_cap);
+                    const int step_bs = prose_single_tile ? std::min(bs, std::max(2, s_prose_max_m)) : bs;
+                    if (!step_use_tree && step_M > step_bs) {
+                        step_M = step_bs;
+                        step_K = step_M - 1;
+                    }
+
                     // Prepare DFlash2 input block: [anchor, MASK, MASK, ..., MASK] + Session-TAGE 4-tok history tail + live seed!
                     const size_t hn = history.size();
                     h_pin->dr_pos_base = cur_pos;
                     h_pin->dr_tok_ids[0] = anchor;
-                    for (int i = 1; i < bs; ++i) h_pin->dr_tok_ids[i] = drafter.mask_token_id;
+                    for (int i = 1; i < step_bs; ++i) h_pin->dr_tok_ids[i] = drafter.mask_token_id;
                     memset(&h_pin->hm, 0, sizeof(DrHeadMeta));
                     h_pin->hm.bonus_tok = anchor;
                     h_pin->hm.step_idx = step_idx;
@@ -6134,10 +6156,11 @@ struct Q4Engine {
                     h_pin->hm.sam_graft_len = sam_graft_len;
                     for (int i = 0; i < sam_graft_len; ++i) h_pin->hm.sam_graft_toks[i] = sam_graft_toks[i];
 
-                    const float dr_temp = is_stoch ? resolve_draft_temp(step_sp.temperature) : 0.0f;
+                    const bool prose_force_t0 = (j_ctx_step == 1 && !step_use_tree && s_prose_t0 > 0);
+                    const float dr_temp = (is_stoch && !prose_force_t0) ? resolve_draft_temp(step_sp.temperature) : 0.0f;
                     h_pin->hm.temperature = dr_temp;
                     ENG_CUDA_CHECK(cudaMemcpyAsync(d_dr_pos_base, &h_pin->dr_pos_base, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-                    ENG_CUDA_CHECK(cudaMemcpyAsync(d_dr_tok_ids, h_pin->dr_tok_ids, bs * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+                    ENG_CUDA_CHECK(cudaMemcpyAsync(d_dr_tok_ids, h_pin->dr_tok_ids, step_bs * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
                     ENG_CUDA_CHECK(cudaMemcpyAsync(d_hm, &h_pin->hm, sizeof(DrHeadMeta), cudaMemcpyHostToDevice, stream));
                     if (drafter.is_dspark16) {
                         const int hn_i = static_cast<int>(hn);
@@ -6148,9 +6171,9 @@ struct Q4Engine {
                         ENG_CUDA_CHECK(cudaMemcpyAsync(d_ds_hist_init, h_pin->ds_hist5, 5 * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
                     }
 
-                    run_drafter_step_graphed(bs, dr_temp, sp.seed, t_kind, step_M, 0, false, (j_anti_loop_lock == 0), sp.top_k, sp.top_p);
-                    if (s_conf_m > 0 && !step_use_tree && drafter.is_dspark16 && bs >= 3) {
-                        const int k_avail = std::min(bs - 1, 15);
+                    run_drafter_step_graphed(step_bs, dr_temp, sp.seed, t_kind, step_M, 0, false, (j_anti_loop_lock == 0), sp.top_k, sp.top_p);
+                    if (s_conf_m > 0 && !step_use_tree && drafter.is_dspark16 && step_bs >= 3) {
+                        const int k_avail = std::min(step_bs - 1, 15);
                         const float* conf_src = (s_conf_m == 2) ? d_dr_top1_probs : d_dr_conf_probs;
                         ENG_CUDA_CHECK(cudaMemcpyAsync(h_pin->dr_conf, conf_src, k_avail * sizeof(float), cudaMemcpyDeviceToHost, stream));
                         if (!pending_emit.empty()) {
@@ -6171,7 +6194,7 @@ struct Q4Engine {
                         };
                         const bool conf_is_qsa = ((cur_pos + 8) >> 2) > Q4Plan::QSA_GROUP_BUDGET;
                         const double* kTgtPc = conf_is_qsa ? kTgtPcQsa : kTgtPcShort;
-                        const double dr_fixed_ms = 0.82 + 0.039 * static_cast<double>(bs);
+                        const double dr_fixed_ms = 0.82 + 0.039 * static_cast<double>(step_bs);
                         const double hc_qtip_off = target.has_hc_qtip ? 0.95 : 0.0;
 
                         double eff_scale = static_cast<double>(s_conf_scale);
@@ -6193,7 +6216,8 @@ struct Q4Engine {
                         }
 
                         const int rem_toks = std::max(1, max_tokens - static_cast<int>(res.generated_ids.size()));
-                        const int max_cand_m = std::min({bs, s_conf_max_m, 16, std::max(2, rem_toks)});
+                        const int prose_m_lim = prose_single_tile ? std::max(2, s_prose_max_m) : 16;
+                        const int max_cand_m = std::min({step_bs, s_conf_max_m, prose_m_lim, 16, std::max(2, rem_toks)});
                         const int min_cand_m = std::min(s_conf_min_m, max_cand_m);
                         double surv = 1.0, exp_tok = 1.0;
                         double best_rate = -1.0;
@@ -8326,7 +8350,7 @@ int main(int argc, char** argv) {
     }
 
     if (!dspark16_dir.empty()) {
-        if (!load_dspark16_weights(dspark16_dir, eng.drafter, true, lopts.num_threads)) {
+        if (!load_dspark16_weights(dspark16_dir, eng.drafter, true, lopts.num_threads, model_dir)) {
             fprintf(stderr, "[q4_engine] FAILED to load ALDRISE Q4-DSpark-16 weights from %s\n", dspark16_dir.c_str());
             return 1;
         }

@@ -6023,60 +6023,70 @@ __global__ void q4_dspark_engram56_markov_vec_k(
 // sm_120a Wave 4A: Grid(128), Block(256) = 8 warps x 32 rows = 256 rows/CTA, peeled preload, 0-branch loop, reg top-8!
 __global__ void __launch_bounds__(256, 3)
 q4_dspark_dp4a_score_topk_k(
-    const __nv_bfloat16* __restrict__ base_bf16,  // [K, 32768]
-    const int8_t* __restrict__ sel_succ_i8,       // [32768, 256]
-    const float* __restrict__ sel_succ_sc,        // [32768]
+    const __nv_bfloat16* __restrict__ base_bf16,  // [K, V_sub]
+    const int8_t* __restrict__ sel_succ_i8,       // [V_mk, 256]
+    const float* __restrict__ sel_succ_sc,        // [V_mk]
     const int8_t* __restrict__ d_ei8,             // [256]
     const float* __restrict__ d_esc,              // [1]
-    int32_t* __restrict__ d_blk_ids,              // [128, 8]
-    float* __restrict__ d_blk_vals,               // [128, 8]
-    float* __restrict__ d_blk_max,                // [128]
-    float* __restrict__ d_blk_sum,                // [128]
-    int j, int V_sub, float inv_temp = 1.0f
+    int32_t* __restrict__ d_blk_ids,              // [n_blks, 8]
+    float* __restrict__ d_blk_vals,               // [n_blks, 8]
+    float* __restrict__ d_blk_max,                // [n_blks]
+    float* __restrict__ d_blk_sum,                // [n_blks]
+    int j, int V_sub, float inv_temp = 1.0f, int V_mk = 32768, float ext_bias = -0.65f
 ) {
-    const int blk  = blockIdx.x;  // 0..127
+    const int blk  = blockIdx.x;  // 0..n_blks-1 (256 rows/CTA)
     const int tid  = threadIdx.x; // 0..255
     const int wid  = tid >> 5;    // 0..7
     const int lane = tid & 31;
 
     const __nv_bfloat16* brow = base_bf16 + static_cast<int64_t>(j) * V_sub;
-    const int rows_per_blk = (V_sub + 127) / 128; // 256
+    constexpr int rows_per_blk = 256;
     const int v_blk0 = blk * rows_per_blk;
     const int v_blk1 = min(V_sub, v_blk0 + rows_per_blk);
-    const int rpw    = (rows_per_blk + 7) / 8; // 32
-    const int v0     = v_blk0 + wid * rpw;
-    const int v1     = min(v_blk1, v0 + rpw);
-
-    // Preload first 2 rows BEFORE PDL wait (overlaps with 1-CTA engram56_markov_vec!)
-    const uint2* s8_base = reinterpret_cast<const uint2*>(sel_succ_i8);
-    const uint2 w2_pre0 = (v0 < v1)     ? s8_base[static_cast<int64_t>(v0) * 32 + lane] : make_uint2(0, 0);
-    const uint2 w2_pre1 = (v0 + 1 < v1) ? s8_base[static_cast<int64_t>(v0 + 1) * 32 + lane] : make_uint2(0, 0);
-
-    ENG_PDL_WAIT();
-    const float e_sc = d_esc[0];
-    const uint2 e2 = reinterpret_cast<const uint2*>(d_ei8)[lane];
-    const int e_p0 = static_cast<int>(e2.x);
-    const int e_p1 = static_cast<int>(e2.y);
+    const int n_loc  = max(0, v_blk1 - v_blk0);
 
     __shared__ float s_lg[256];
-    auto eval_row = [&](int v, const uint2& w2) {
-        int acc = __dp4a(static_cast<int>(w2.x), e_p0, 0);
-        acc     = __dp4a(static_cast<int>(w2.y), e_p1, acc);
-        #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
-        if (lane == 0) {
-            const float raw = __bfloat162float(brow[v]) + static_cast<float>(acc) * sel_succ_sc[v] * e_sc;
-            s_lg[v - v_blk0] = raw * inv_temp;
+    if (v_blk0 < V_mk) {
+        constexpr int rpw = 32;
+        const int v0 = v_blk0 + wid * rpw;
+        const int v1 = min(min(v_blk1, V_mk), v0 + rpw);
+
+        // Preload first 2 rows BEFORE PDL wait (overlaps with 1-CTA engram56_markov_vec!)
+        const uint2* s8_base = reinterpret_cast<const uint2*>(sel_succ_i8);
+        const uint2 w2_pre0 = (v0 < v1)     ? s8_base[static_cast<int64_t>(v0) * 32 + lane] : make_uint2(0, 0);
+        const uint2 w2_pre1 = (v0 + 1 < v1) ? s8_base[static_cast<int64_t>(v0 + 1) * 32 + lane] : make_uint2(0, 0);
+
+        ENG_PDL_WAIT();
+        const float e_sc = d_esc[0];
+        const uint2 e2 = reinterpret_cast<const uint2*>(d_ei8)[lane];
+        const int e_p0 = static_cast<int>(e2.x);
+        const int e_p1 = static_cast<int>(e2.y);
+
+        auto eval_row = [&](int v, const uint2& w2) {
+            int acc = __dp4a(static_cast<int>(w2.x), e_p0, 0);
+            acc     = __dp4a(static_cast<int>(w2.y), e_p1, acc);
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+            if (lane == 0) {
+                const float raw = __bfloat162float(brow[v]) + static_cast<float>(acc) * sel_succ_sc[v] * e_sc;
+                s_lg[v - v_blk0] = raw * inv_temp;
+            }
+        };
+        if (v0 < v1)     eval_row(v0, w2_pre0);
+        if (v0 + 1 < v1) eval_row(v0 + 1, w2_pre1);
+        #pragma unroll 4
+        for (int v = v0 + 2; v < v1; ++v) {
+            eval_row(v, s8_base[static_cast<int64_t>(v) * 32 + lane]);
         }
-    };
-    if (v0 < v1)     eval_row(v0, w2_pre0);
-    if (v0 + 1 < v1) eval_row(v0 + 1, w2_pre1);
-    #pragma unroll 4
-    for (int v = v0 + 2; v < v1; ++v) {
-        eval_row(v, s8_base[static_cast<int64_t>(v) * 32 + lane]);
+        if (v_blk0 + tid >= V_mk && tid < n_loc) {
+            s_lg[tid] = (__bfloat162float(brow[v_blk0 + tid]) + ext_bias) * inv_temp;
+        }
+        if (tid >= n_loc) s_lg[tid] = -1e30f;
+    } else {
+        // Extended BPE prose rows (v >= V_mk): exact frozen lm_head unary logits + calibrated out-of-Markov prior!
+        ENG_PDL_WAIT();
+        s_lg[tid] = (tid < n_loc) ? ((__bfloat162float(brow[v_blk0 + tid]) + ext_bias) * inv_temp) : -1e30f;
     }
-    const int n_loc = v_blk1 - v_blk0;
-    if (tid >= n_loc) s_lg[tid] = -1e30f;
     __syncthreads();
 
     // 1 element/thread in registers -> ZERO redundant SMEM reads!
@@ -6158,47 +6168,54 @@ __global__ void q4_dspark_topk_reduce_k(
     int j, int K_cand, float temperature, int top_k, float top_p, uint64_t fallback_seed,
     const SessionTageSlot* __restrict__ d_tage_tbl = nullptr,
     float tage_scale = 0.0f, int tage_min_l = 3,
-    float* __restrict__ d_dr_conf_probs = nullptr
+    float* __restrict__ d_dr_conf_probs = nullptr,
+    int n_blks = 128
 ) {
     ENG_PDL_WAIT();
-    const int tid  = threadIdx.x; // 0..127
+    const int tid  = threadIdx.x; // 0..((n_blks+31)&~31)-1 (up to 511)
     const int wid  = tid >> 5;
     const int lane = tid & 31;
+    const int n_warps = (n_blks + 31) >> 5;
 
-    // 1. Exact global max & log_Z across all 128 blocks (= all 32,768 vocab!)
-    const float bmax = d_blk_max[tid];
-    const float bsum = d_blk_sum[tid];
+    // 1. Exact global max & log_Z across all n_blks blocks (= full V_sub vocab, up to 128K!)
+    const float bmax = (tid < n_blks) ? d_blk_max[tid] : -1e30f;
+    const float bsum = (tid < n_blks) ? d_blk_sum[tid] : 0.0f;
     float gmax = bmax;
     #pragma unroll
     for (int o = 16; o > 0; o >>= 1) gmax = fmaxf(gmax, __shfl_xor_sync(0xffffffffu, gmax, o));
-    __shared__ float sw[4];
+    __shared__ float sw[16];
     if (lane == 0) sw[wid] = gmax;
     __syncthreads();
     if (wid == 0) {
-        float mx = (lane < 4) ? sw[lane] : -1e30f;
-        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
-        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+        float mx = (lane < n_warps) ? sw[lane] : -1e30f;
+        #pragma unroll
+        for (int o = 8; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
         if (lane == 0) sw[0] = mx;
     }
     __syncthreads();
     const float global_max = sw[0];
 
-    float gsum = bsum * __expf(bmax - global_max);
+    float gsum = (tid < n_blks) ? (bsum * __expf(bmax - global_max)) : 0.0f;
     gsum = eng_warp_sum(gsum);
     if (lane == 0) sw[wid] = gsum;
     __syncthreads();
-    if (tid == 0) sw[0] = global_max + logf(fmaxf((sw[0] + sw[1]) + (sw[2] + sw[3]), 1e-30f));
+    if (wid == 0) {
+        float s = (lane < n_warps) ? sw[lane] : 0.0f;
+        #pragma unroll
+        for (int o = 8; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+        if (lane == 0) sw[0] = global_max + logf(fmaxf(s, 1e-30f));
+    }
     __syncthreads();
     const float log_Z = sw[0];
 
     // 2. sm_120a O(1)-Per-Thread Sorted-Head Global Top-K_cand!
     // Each CTA blk = tid already outputs d_blk_vals[tid*8 + 0..7] sorted descending -> 0 SMEM scan, HALF the barriers!
-    __shared__ uint64_t sw_pk[4];
+    __shared__ uint64_t sw_pk[16];
     __shared__ int32_t s_top_sub[32];
     __shared__ int32_t s_top_id[32];
     __shared__ float   s_top_lp[32];
     int ptr = 0;
-    float head_v = d_blk_vals[tid * 8];
+    float head_v = (tid < n_blks) ? d_blk_vals[tid * 8] : -1e30f;
 
     for (int k = 0; k < K_cand; ++k) {
         uint64_t pk = pack_max_val_id(head_v, static_cast<uint32_t>(tid * 8 + ptr));
@@ -6210,12 +6227,12 @@ __global__ void q4_dspark_topk_reduce_k(
         if (lane == 0) sw_pk[wid] = pk;
         __syncthreads();
         uint64_t best = sw_pk[0];
-        if (sw_pk[1] > best) best = sw_pk[1];
-        if (sw_pk[2] > best) best = sw_pk[2];
-        if (sw_pk[3] > best) best = sw_pk[3];
+        for (int w = 1; w < n_warps; ++w) {
+            if (sw_pk[w] > best) best = sw_pk[w];
+        }
         const int best_idx = static_cast<int>(best & 0xFFFFFFFFull);
         const int win_blk  = best_idx >> 3;
-        if (tid == win_blk) {
+        if (tid == win_blk && tid < n_blks) {
             s_top_sub[k] = best_idx;
             s_top_lp[k]  = head_v - log_Z;
             ++ptr;
@@ -6374,7 +6391,7 @@ __global__ void q4_dspark_dtfork_build_k(
     double*   __restrict__ d_q_probs,              // [M - 1, 32]
     int32_t*  __restrict__ d_q_lens,               // [M - 1]
     const SessionTageSlot* __restrict__ d_tage_tbl = nullptr,
-    float tage_scale = 0.0f, int tage_min_l = 3
+    float tage_scale = 0.0f, int tage_min_l = 3, int V_mk = 32768
 ) {
     const int r    = threadIdx.x; // 0..255
     const int wid  = r >> 5;
@@ -6570,13 +6587,17 @@ __global__ void q4_dspark_dtfork_build_k(
             const __nv_bfloat16* brow = base_bf16 + static_cast<int64_t>(dep) * V_sub;
             for (int k = wid; k < Kc; k += 8) {
                 const int sub_v = d_ds_cand_sub_ids[dep * K_cand + k];
-                const uint2 w2 = reinterpret_cast<const uint2*>(sel_succ_i8 + static_cast<int64_t>(sub_v) * 256)[lane];
-                int acc = __dp4a(static_cast<int>(w2.x), e_p0, 0);
-                acc     = __dp4a(static_cast<int>(w2.y), e_p1, acc);
-                #pragma unroll
-                for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+                int acc = 0;
+                if (sub_v >= 0 && sub_v < V_mk) {
+                    const uint2 w2 = reinterpret_cast<const uint2*>(sel_succ_i8 + static_cast<int64_t>(sub_v) * 256)[lane];
+                    acc = __dp4a(static_cast<int>(w2.x), e_p0, 0);
+                    acc = __dp4a(static_cast<int>(w2.y), e_p1, acc);
+                    #pragma unroll
+                    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+                }
                 if (lane == 0) {
-                    const float raw = __bfloat162float(brow[sub_v]) + static_cast<float>(acc) * sel_succ_sc[sub_v] * esc;
+                    const float mk_add = (sub_v >= 0 && sub_v < V_mk) ? (static_cast<float>(acc) * sel_succ_sc[sub_v] * esc) : 0.0f;
+                    const float raw = __bfloat162float(brow[sub_v]) + mk_add;
                     s_lg20[k] = raw * inv_temp;
                 }
             }
