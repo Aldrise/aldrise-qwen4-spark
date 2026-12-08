@@ -1,15 +1,15 @@
-# ALDRISE V5.8.5 — `Qwen4-35B-A3B` Engine for NVIDIA DGX Spark (`sm_121a` / `sm_120a`)
+# ALDRISE Engine V5.8.5 — `Qwen4-35B-A3B` for NVIDIA DGX Spark (`sm_121a` / `sm_120a`)
 
-[**Technical Deep Dive (`aldrise.com`)**](https://aldrise.com) · [**Hugging Face Weights (`ALDRISE/Qwen4-35B-A3B-ALDRISE-SM121`)**](https://huggingface.co/ALDRISE/Qwen4-35B-A3B-ALDRISE-SM121) · [**X / Twitter (`@AldriseAI`)**](https://x.com/AldriseAI) · [**License (`Apache-2.0`)**](./LICENSE)
+[**Technical Report (`aldrise.com`)**](https://aldrise.com/releases/v5-8-5/) · [**Weights (`ALDRISE/Qwen4-35B-A3B-ALDRISE-SM121`)**](https://huggingface.co/ALDRISE/Qwen4-35B-A3B-ALDRISE-SM121) · [**X / Twitter (`@AldriseAI`)**](https://x.com/AldriseAI) · [**License (`Apache-2.0`)**](./LICENSE)
 
-**ALDRISE V5.8.5** is a standalone C++17 / CUDA 13 inference engine and zero-PyTorch OpenAI-compatible SSE server built from scratch for **`Qwen/Qwen4-35B-A3B`** on **NVIDIA DGX Spark (`GB10`, `sm_121a`, `273 GB/s` unified LPDDR5x)** and Blackwell workstations (`SM_ARCH=sm_120a`).
+**ALDRISE Engine** (`V5.8.5`) is ALDRISE's standalone C++17 / CUDA 13 inference engine and zero-PyTorch OpenAI-compatible SSE runtime, paired here with the **`Qwen4-35B-A3B-ALDRISE-SM121`** weight distribution and **`ALDRISE QuickGate`** 8-gate validation suite for **NVIDIA DGX Spark (`GB10`, `sm_121a`, `273 GB/s` unified LPDDR5x)** and Blackwell workstations (`SM_ARCH=sm_120a`).
 
-Running in a single default configuration (**`26.16 GiB` target weights + `2.70 GiB` `Q4-DSpark-16` drafter = `28.86 GiB`**, zero disk offload), one DGX Spark delivers:
+Running in a single default configuration (**`26.16 GiB` quantized target weights + `2.70 GiB` `Q4-DSpark-16` drafter = `28.86 GiB` resident weights**, zero disk offload, exact `0-TV` speculative verification w.r.t. the quantized target distribution), one DGX Spark delivers:
 
-- **`309.4 tok/s`** cold code generation mean (`0%` cache reuse; **`327.2 tok/s`** C++20 mean, **`445.4 tok/s`** on `HumanEval+` — **`11.3×`** Stock vLLM BF16, **`8.1×`** Stock vLLM FP8+MTP-3)
-- **`1,539–1,846 tok/s`** file & repository edits (`Dual-SAM v2.1`, `T=0.6` `0-TV` exact stochastic verification, `55.8–82.4` tokens accepted per GPU step, **`14.9–16.0 ms`** warm TTFT)
-- **`3,441–3,942 tok/s`** cold prefill (`4K–256K`) and **`208.3–233.3 tok/s`** flat long-context decode out to `256K`
-- **Native `1,048,576`-token (`1M`) context in `10.18 GiB` KV+QSA** (`2,803.8 tok/s` cold prefill, `116.9 ms` exact-prefix warm TTFT, `122.2 tok/s` cold decode, `100%` needle recall — **`39.04 GiB` total active RAM** at `1M` capacity, leaving `~88 GiB` free on one Spark)
+- **`309.4 tok/s`** cold code generation mean (`0%` source overlap, `Q4-DSpark-16` neural drafter; **`327.2 tok/s`** C++20 mean, **`445.4 tok/s`** on `HumanEval+` — **`11.3×`** Stock vLLM BF16, **`8.1×`** Stock vLLM FP8+MTP-3)
+- **`1,539–1,846 tok/s`** file & repository edits *(high-overlap editing workload, reported separately from cold synthesis; `Dual-SAM v2.1`, `T=0.60` `0-TV` exact w.r.t. quantized target, `55.8–82.4` tokens accepted per GPU step, **`14.9–16.0 ms`** warm TTFT)*
+- **`3,441–3,942 tok/s`** cold prefill (`4K–256K`) and **`208.3–233.3 tok/s`** flat cold long-context decode out to `256K`
+- **Native `1,048,576`-token (`1M`) context capacity** (`10.18 GiB` FP8 KV+QSA + `0.06 GiB` FP32 GDN state = **`39.10 GiB` total active RAM** at `1M` capacity, leaving `~88 GiB` free on one Spark; `2,803.8 tok/s` cold prefill, `116.9 ms` exact-prefix warm TTFT, `122.2 tok/s` cold decode, verbatim `1M` passcode addressing check)
 - **`1,895.6 tok/s`** aggregate decode across **`64` concurrent streams** on a single Spark (`1,433.7 tok/s` E2E wall incl. prefill)
 
 ---
@@ -82,9 +82,9 @@ Launch multi-stream serving by setting `MAX_BATCH=64 ./scripts/serve_tp1.sh`:
 | **Per-Layer Embeddings (`20B` `PLE` Table)** | `4-bit` Block-32 Gaussian Lloyd-Max LUT + FP8 Scales (`0` disk mmap) | `9.54 GiB` |
 | **`Q4-DSpark-16` + `WideEngram-56` Block-Diffusion Drafter** | `3-bit` Hadamard-32 Backbone + `INT8` DP4A Markov Head + `32K` Hot Sub-Vocab | `2.70 GiB` |
 | **Subtotal: Target + Drafter Resident Weights** | — | **`28.86 GiB`** |
-| **`30×` Gated DeltaNet Recurrent State** | Constant `O(1)` `[32, 128, 128]` FP32 State (independent of context length) | `0.06 GiB` (`58.6 MiB`) |
+| **`30×` Gated DeltaNet Recurrent State** | Constant `O(1)` `[30, 32, 128, 128]` FP32 State (`60.0 MiB`) | `0.06 GiB` |
 | **`10×` Full-Attention `1,048,576`-Token KV + QSA Index** | `10.00 GiB` `FP8 E4M3` KV (`10,240 B/tok`) + `0.18 GiB` `NVFP4` QSA Summary Index | `10.18 GiB` |
-| **Total Active Footprint at Full `1,048,576`-Token Capacity** | **Leaves `~88 GiB` free on a `128 GB` DGX Spark** | **`39.04 GiB`** |
+| **Total Active Footprint at Full `1,048,576`-Token Capacity** | **`28.86 + 0.06 + 10.18 GiB` (Leaves `~88 GiB` free on a `128 GB` DGX Spark)** | **`39.10 GiB`** |
 
 ---
 
