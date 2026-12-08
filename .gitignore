@@ -1,0 +1,10 @@
+build/
+__pycache__/
+*.pyc
+*.o
+*.so
+*.bin
+*.safetensors
+*.log
+*.sock
+.DS_Store

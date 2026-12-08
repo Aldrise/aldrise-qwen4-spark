@@ -1,0 +1,137 @@
+# ALDRISE V5.8.5 — `Qwen4-35B-A3B` Engine for NVIDIA DGX Spark (`sm_121a` / `sm_120a`)
+
+[**Technical Deep Dive (`aldrise.com`)**](https://aldrise.com) · [**Hugging Face Weights (`ALDRISE/Qwen4-35B-A3B-ALDRISE-SM121`)**](https://huggingface.co/ALDRISE/Qwen4-35B-A3B-ALDRISE-SM121) · [**X / Twitter (`@AldriseAI`)**](https://x.com/AldriseAI) · [**License (`Apache-2.0`)**](./LICENSE)
+
+**ALDRISE V5.8.5** is a standalone C++17 / CUDA 13 inference engine and zero-PyTorch OpenAI-compatible SSE server built from scratch for **`Qwen/Qwen4-35B-A3B`** on **NVIDIA DGX Spark (`GB10`, `sm_121a`, `273 GB/s` unified LPDDR5x)** and Blackwell workstations (`SM_ARCH=sm_120a`).
+
+Running in a single default configuration (**`26.16 GiB` target weights + `2.70 GiB` `Q4-DSpark-16` drafter = `28.86 GiB`**, zero disk offload), one DGX Spark delivers:
+
+- **`309.4 tok/s`** cold code generation mean (`0%` cache reuse; **`327.2 tok/s`** C++20 mean, **`445.4 tok/s`** on `HumanEval+` — **`11.3×`** Stock vLLM BF16, **`8.1×`** Stock vLLM FP8+MTP-3)
+- **`1,539–1,846 tok/s`** file & repository edits (`Dual-SAM v2.1`, `T=0.6` `0-TV` exact stochastic verification, `55.8–82.4` tokens accepted per GPU step, **`14.9–16.0 ms`** warm TTFT)
+- **`3,441–3,942 tok/s`** cold prefill (`4K–256K`) and **`208.3–233.3 tok/s`** flat long-context decode out to `256K`
+- **Native `1,048,576`-token (`1M`) context in `10.18 GiB` KV+QSA** (`2,803.8 tok/s` cold prefill, `116.9 ms` exact-prefix warm TTFT, `122.2 tok/s` cold decode, `100%` needle recall — **`39.04 GiB` total active RAM** at `1M` capacity, leaving `~88 GiB` free on one Spark)
+- **`1,895.6 tok/s`** aggregate decode across **`64` concurrent streams** on a single Spark (`1,433.7 tok/s` E2E wall incl. prefill)
+
+---
+
+## Quickstart (3 Commands)
+
+Requires Docker + NVIDIA Container Toolkit (`CUDA 13.0+` driver on `sm_121a` DGX Spark or `SM_ARCH=sm_120a` Blackwell GPUs). No host CUDA toolkit, vLLM, or PyTorch container required (`~2.5 GB` image build):
+
+```bash
+git clone https://github.com/aldrise/aldrise-qwen4-spark.git && cd aldrise-qwen4-spark
+./scripts/setup_and_download.sh     # Builds aldrise-qwen4:latest + pulls 30.5 GiB (32.7 GB) HF weight bundle
+./scripts/serve_tp1.sh              # Starts 1M-context C++ engine + OpenAI SSE server on :8014
+```
+
+Verify your server in ~30 seconds with the 8-gate hardware & streaming regression suite:
+
+```bash
+python3 eval/aldrise_quickgate.py --url http://127.0.0.1:8014 --quick
+```
+
+> **Blackwell Desktop / Workstation GPUs (`RTX 5090` / `RTX PRO 6000`):** Build with `SM_ARCH=sm_120a ./scripts/setup_and_download.sh`. Set `MAX_CTX` in `./scripts/serve_tp1.sh` according to available VRAM (e.g., `MAX_CTX=131072` on `32 GB` cards uses `~1.27 GiB` KV+QSA).
+
+---
+
+## Measured Quality & Speed (`1× NVIDIA DGX Spark`, `TP=1`, `B=1`)
+
+All benchmarks below were measured on the **exact same default `28.86 GiB` `ALDRISE V5.8.5` configuration** (`8-bit` FP8 Dense / `81×` Hyper-Connections / `40×` Shared Experts + `3.25-bpw` Hadamard-64 QTIP `256`-Expert MoE + `4-bit` Block-32 Gaussian PLE + `3-bit` `Q4-DSpark-16` drafter) under **`0-TV` exact speculative verification** (`2-Phase` target sampling: `T_think = 0.93 → T_code = 0.60`, `presence_penalty = 0.0`, `top_k = 20`, `top_p = 0.95`, `T_draft <= 0.50`):
+
+| Evaluation Suite | Tasks | Metric | `ALDRISE V5.8.5` (`26.16 GiB` Target) | `1× Spark` E2E Speed | Notes |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **`HumanEval` / `EvalPlus HumanEval+`** | `164` | `pass@1` | **`93.9%` (`154/164`) / `87.8%` (`144/164`)** | **`445.4 tok/s`** | Official base + `80×` stricter `EvalPlus` contracts (`enable_thinking=False`) |
+| **`MBPP` / `EvalPlus MBPP+`** | `378` | `pass@1` | **`88.4%` (`334/378`) / `75.9%` (`287/378`)** | **`194.2 tok/s`** | Official `MBPP` + `35×` stricter `EvalPlus` test suite |
+| **`AIME 2025`** | `30` | `pass@1` | **`80.0%` (`24/30`)** | **`247.5 tok/s`** | Olympiad math (`reasoning_effort="high"`, `28K` cap, `0` truncations) |
+| **`GPQA-Diamond`** | `198` | `pass@1` | **`75.3%` (`149/198`)** | **`178.7 tok/s`** | Graduate physics/chemistry/biology under strict `12,288`-token budget |
+| **Custom Multi-Domain Python / C++20 / SQL Suite** | `81` | `pass@1` | **`72.8%`** *(`69.1–76.5%` 2-seed)* | **`280–299 tok/s`** | Outscores our `41.69 GiB` BF16-Dense + NVFP4-MoE baseline (`65.4%` @ `147.1 tok/s`) |
+| **Custom High-Effort Competitive Algorithms Suite** | `36` | `pass@1` | **`63.9%` (`23/36`)** | **`268.9 tok/s`** | Within 1 problem of `41.69 GiB` BF16-Dense (`66.7%` [`24/36`] @ `134.8 tok/s`) |
+| **Cold Multi-Requirement Python / C++20 / JS Generation** | `37` | E2E `tok/s` | `100%` structural pass | **`309.4 tok/s`** | `0%` prefix reuse (`327.2 tok/s` across 18 cold C++20 tasks; `410.7 tok/s` peak) |
+
+---
+
+## Long-Context Scaling (`1K → 1,000,000` Tokens) & File Edits
+
+| Workload / Context Length | Cold Prefill (`tok/s`) | Cold TTFT | Warm Cache TTFT | Cold Decode (`tok/s`) | Active KV + QSA RAM |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Short Cold Code (`< 1K`)** | `880–1,870` | `0.08–0.15 s` | **`14.9 ms`** | **`309.4`** *(`327.2` C++20, `445.4` HE+)* | `< 0.02 GiB` |
+| **File & Repo Edits (`2K–16K`, `Dual-SAM v2.1`)** | `3,441–3,653` | `0.55–4.76 s` | **`14.9–16.0 ms`** | **`1,539.1 – 1,845.7`** *(`T=0.6` `0-TV`)* | `0.02–0.16 GiB` |
+| **`4K` / `16K` Long-Context** | **`3,652.9` / `3,440.8`** | `1.12 s` / `4.76 s` | **`14.9–16.0 ms`** | **`211.5` / `214.5`** | `0.04` / `0.16 GiB` |
+| **`64K` / `128K` Long-Context** | **`3,701.6` / `3,679.2`** *(`3,942` @ 137K)* | `17.70 s` / `35.63 s` | **`16.4–96.0 ms`** | **`164.5–257` / `218.1`** | `0.64` / `1.27 GiB` |
+| **`256K` / `512K` Long-Context** | **`3,549.7` / `3,275.1`** | `73.85 s` / `160.08 s` | **`66–120 ms`** | **`220.3` / `189.7`** | `2.54` / `5.09 GiB` |
+| **`1M` (`999,646` Tokens, `100%` Needle Recall)** | **`2,803.8`** | `356.54 s` | **`116.9 ms`** | **`122.2`** *(cold)* / **`174.0`** *(warm)* | **`10.18 GiB`** |
+
+## Concurrency Scaling (`1 → 64` Streams on `1× DGX Spark`)
+
+Launch multi-stream serving by setting `MAX_BATCH=64 ./scripts/serve_tp1.sh`:
+
+| Concurrent Streams | `1` | `2` | `4` | `8` | `16` | `32` | `64` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Aggregate Decode (`tok/s`)** | `205.8–309.4` | **`285.9`** | **`401.5`** | **`562.0`** | **`774.4`** | **`1,289.8`** | **`1,895.6`** |
+| **E2E Wall (`tok/s` incl. prefill)** | `191.4–299.1` | `271.1` | `372.6` | `505.9` | `670.9` | `1,047.5` | **`1,433.7`** |
+| **Per-Stream Active (`tok/s`)** | `213.7–309.4` | **`145.7`** | **`106.3`** | **`73.5`** | **`50.5`** | **`41.6`** | **`29.1`** |
+
+---
+
+## Memory Architecture (`128 GB` Unified Memory Budget)
+
+| Component | Precision / Layout | Active Footprint |
+| :--- | :--- | :---: |
+| **Dense Spine (`Attn` + `GDN` + `81×` Hyper-Connections + `40×` Shared Experts + `LM Head`)** | `8-bit` FP8 `E4M3` (`m16n8k32` zero-spill Tensor Core) + `1-bit` Sign-Sketch `LM Head` Pass-1 | `4.54 GiB` |
+| **Routed MoE (`40` Layers × `256` Experts, Top-8)** | `3.25-bpw` Hadamard-64 `QTIP` (`W13: 7.72 GiB` + `W2: 4.36 GiB`) | `12.08 GiB` |
+| **Per-Layer Embeddings (`20B` `PLE` Table)** | `4-bit` Block-32 Gaussian Lloyd-Max LUT + FP8 Scales (`0` disk mmap) | `9.54 GiB` |
+| **`Q4-DSpark-16` + `WideEngram-56` Block-Diffusion Drafter** | `3-bit` Hadamard-32 Backbone + `INT8` DP4A Markov Head + `32K` Hot Sub-Vocab | `2.70 GiB` |
+| **Subtotal: Target + Drafter Resident Weights** | — | **`28.86 GiB`** |
+| **`30×` Gated DeltaNet Recurrent State** | Constant `O(1)` `[32, 128, 128]` FP32 State (independent of context length) | `0.06 GiB` (`58.6 MiB`) |
+| **`10×` Full-Attention `1,048,576`-Token KV + QSA Index** | `10.00 GiB` `FP8 E4M3` KV (`10,240 B/tok`) + `0.18 GiB` `NVFP4` QSA Summary Index | `10.18 GiB` |
+| **Total Active Footprint at Full `1,048,576`-Token Capacity** | **Leaves `~88 GiB` free on a `128 GB` DGX Spark** | **`39.04 GiB`** |
+
+---
+
+## Key Architectural Innovations
+
+1. **Asymmetric `8-Bit` Spine vs. `3.25-bpw` Rotated Experts:** Keeps the shared dense spine (`Attn`, `GDN`, `81×` Hyper-Connections, and `40×` always-active Shared Experts) in custom zero-spill `8-bit` FP8 Tensor-Core kernels while rotating the `256` sparse routed experts into `3.25-bpw` Hadamard-64 `QTIP` (`16- bit` shift-register Viterbi trellis decoding in registers).
+2. **`0-TV` Proposal-Temperature Decoupling + `2-Phase` Target Sampling:** Capping the drafter's proposal temperature (`--draft-temp-cap 0.50`) while running exact Leviathan–Chen rejection verification against the target's true temperature (`T_think = 0.93 → T_code = 0.60`) accelerates stochastic `<think>` reasoning by up to **`+52.6%`** with **zero Total-Variation (`0-TV`) divergence** from the target model's output distribution.
+3. **`Dual-SAM v2.1` Dirac Point-Mass Suffix Verification (`M` up to `160`):** Zero-VRAM C++17 suffix automaton + exact intrusive reverse-chain hash index over prompt and generated tokens, verifying up to `160` edit tokens in a single GPU pass even at non-greedy `T = 0.6`.
+4. **256-CTA Ozaki Chunk-64 WY Tensor-Core Gated DeltaNet & Exact Tree-WY Rollback:** Evaluates `Qwen4`'s 30 linear-attention layers on Tensor Cores during prefill (`3,441–3,942 tok/s`) and verifies/rolls back multi-token speculative drafts in a single fused kernel without copying `58.6 MiB` of recurrent state.
+5. **Union-Deduplicated `NVFP4` `1M` QSA + Adaptive 32-Slot (`512-tok` + `P-1`) Prefix Cache:** Eliminates linear KV-bandwidth decay out to `256K–1M` tokens and delivers `14.9–116.9 ms` warm TTFT across multi-turn agentic coding sessions.
+6. **Zero-PyTorch Unix-Socket Binary IPC & Live Streaming Tool-Call State Machine:** Streams OpenAI `delta.reasoning_content`, `delta.content`, and incremental `delta.tool_calls` (`75–102 ms` max inter-chunk gap) with `~111 ms` stream-cancel GPU release.
+
+See the full engineering breakdown, kernel diagrams, and ablation studies at **[aldrise.com](https://aldrise.com)**.
+
+---
+
+## Configuration & OpenAI API Usage
+
+`./scripts/serve_tp1.sh` exposes a drop-in OpenAI `/v1/chat/completions` and `/v1/completions` endpoint on `:8014`:
+
+```bash
+curl http://127.0.0.1:8014/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "Qwen/Qwen4-35B-A3B",
+    "messages": [{"role": "user", "content": "Write a lock-free MPMC ring buffer in C++20."}],
+    "stream": true
+  }'
+```
+
+Common environment overrides for `./scripts/serve_tp1.sh`:
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `PORT` | `8014` | HTTP listen port for the OpenAI-compatible FastAPI/Uvicorn server |
+| `MAX_CTX` | `1048576` | Maximum context length (`4096` to `1048576`) |
+| `MAX_BATCH` | `1` | Max concurrent streams (`1` for lowest single-user latency; up to `64` for high-throughput serving) |
+| `ALDRISE_MODEL_DIR` | `~/.cache/aldrise/Qwen4-35B-A3B-ALDRISE-SM121` | Local path to the downloaded Hugging Face weight bundle |
+
+Stop the running containers cleanly at any time with `./scripts/serve_tp1.sh --stop`.
+
+---
+
+## Acknowledgments & References
+
+Built upon **`Qwen4-35B-A3B`** by the **Qwen Team** (`Apache-2.0`), **Tseng et al. (2024)** (*QTIP: Quantization with Trellises and Incoherence Processing*), **Chee et al. (2023)** (*QuIP* / LDLQ), **Leviathan et al. (2023) & Chen et al. (2023)** (*Speculative Decoding*), **Saxena (2023) & He et al. (2024)** (*Prompt Lookup / REST*), **Tang et al. (2024)** (*Quest*), and **`DFlash` / `RadixArk`** block-diffusion drafting.
+
+## License
+
+Copyright 2026 Aldridge Research in Intelligent Systems Engineering (ALDRISE). Released under the [Apache-2.0 License](./LICENSE).
