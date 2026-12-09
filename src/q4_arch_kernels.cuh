@@ -435,12 +435,15 @@ q4_hc_combine_norm_winj_pf_k(
     if (tid < 4) {
         s_iw[tid] = __bfloat162float(inj_io[m * 4 + tid]);
     }
-    const uint4 yv = eng_ld_cs_u4(reinterpret_cast<const uint4*>(y_in + static_cast<int64_t>(m) * 2048) + tid);
-    // Preload ALL 4 stream blocks (64 B/thread) with evict-first ld.cs so h_io never evicts L2-hot hn_fp8!
+    const uint4* y_ptr = reinterpret_cast<const uint4*>(y_in + static_cast<int64_t>(m) * 2048) + tid;
+    const uint4 yv = (M > 512) ? eng_ld_cs_u4(y_ptr) : *y_ptr;
+    // For M > 512 prefill (h_io > 8 MiB), stream h_io with evict-first ld.cs/st.cs so it never evicts L2-hot hn_fp8;
+    // for M <= 512 batched decode (h_io <= 8 MiB << 24 MiB L2), keep h_io L2-resident across all 81 HC stages!
     uint4 hv_all[4];
     #pragma unroll
     for (int b = 0; b < 4; ++b) {
-        hv_all[b] = eng_ld_cs_u4(reinterpret_cast<const uint4*>(h_io + static_cast<int64_t>(m) * 8192 + b * 2048) + tid);
+        const uint4* h_ptr = reinterpret_cast<const uint4*>(h_io + static_cast<int64_t>(m) * 8192 + b * 2048) + tid;
+        hv_all[b] = (M > 512) ? eng_ld_cs_u4(h_ptr) : *h_ptr;
     }
     const __nv_bfloat162* yb = reinterpret_cast<const __nv_bfloat162*>(&yv);
     const float2 yf0 = __bfloat1622float2(yb[0]);
@@ -470,7 +473,9 @@ q4_hc_combine_norm_winj_pf_k(
                 sq = fmaf(nf.x, nf.x, fmaf(nf.y, nf.y, sq));
             }
         }
-        eng_st_cs_u4(reinterpret_cast<uint4*>(h_io + static_cast<int64_t>(m) * 8192 + b * 2048) + tid, out_h[b]);
+        uint4* h_dst = reinterpret_cast<uint4*>(h_io + static_cast<int64_t>(m) * 8192 + b * 2048) + tid;
+        if (M > 512) eng_st_cs_u4(h_dst, out_h[b]);
+        else         *h_dst = out_h[b];
         if (do_norm) {
             sq = eng_warp_sum(sq);
             if (lane == 0) sw[b][wid] = sq;

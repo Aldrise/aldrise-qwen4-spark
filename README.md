@@ -1,8 +1,8 @@
-# ALDRISE Engine V5.9 — `Qwen4-35B-A3B` for NVIDIA DGX Spark (`sm_121a` / `sm_120a`)
+# ALDRISE Engine V5.9.1 — `Qwen4-35B-A3B` for NVIDIA DGX Spark (`sm_121a` / `sm_120a`)
 
-[**Technical Report (`aldrise.com`)**](https://aldrise.com/releases/v5-8-5/) · [**Weights (`ALDRISE/Qwen4-35B-A3B-ALDRISE-SM121`)**](https://huggingface.co/ALDRISE/Qwen4-35B-A3B-ALDRISE-SM121) · [**X / Twitter (`@AldriseAI`)**](https://x.com/AldriseAI) · [**License (`Apache-2.0`)**](./LICENSE)
+[**V5.9.1 Release (`aldrise.com`)**](https://aldrise.com/releases/v5-9/) · [**Architecture Paper (`V5.8.5`)**](https://aldrise.com/releases/v5-8-5/) · [**Weights (`ALDRISE/Qwen4-35B-A3B-ALDRISE-SM121`)**](https://huggingface.co/ALDRISE/Qwen4-35B-A3B-ALDRISE-SM121) · [**X / Twitter (`@AldriseAI`)**](https://x.com/AldriseAI) · [**License (`Apache-2.0`)**](./LICENSE)
 
-**ALDRISE Engine** (`V5.9`) is ALDRISE's standalone C++17 / CUDA 13 inference engine and zero-PyTorch OpenAI-compatible SSE runtime, paired here with the **`Qwen4-35B-A3B-ALDRISE-SM121`** weight distribution and **`ALDRISE QuickGate`** 8-gate validation suite for **NVIDIA DGX Spark (`GB10`, `sm_121a`, `273 GB/s` unified LPDDR5x)** and Blackwell workstations (`SM_ARCH=sm_120a`).
+**ALDRISE Engine** (`V5.9.1`) is ALDRISE's standalone C++17 / CUDA 13 inference engine and zero-PyTorch OpenAI-compatible SSE runtime, paired here with the **`Qwen4-35B-A3B-ALDRISE-SM121`** weight distribution and **`ALDRISE QuickGate`** 8-gate validation suite for **NVIDIA DGX Spark (`GB10`, `sm_121a`, `273 GB/s` unified LPDDR5x)** and Blackwell workstations (`SM_ARCH=sm_120a`).
 
 Running in a single default configuration (**`26.16 GiB` quantized target weights + `2.70 GiB` `Q4-DSpark-16` drafter = `28.86 GiB` resident weights**, zero disk offload, exact `0-TV` speculative verification w.r.t. the quantized target distribution), one DGX Spark delivers:
 
@@ -12,7 +12,7 @@ Running in a single default configuration (**`26.16 GiB` quantized target weight
 - **`1,539–1,846 tok/s`** file & repository edits *(high-overlap editing workload, reported separately from cold synthesis; `Dual-SAM v2.1`, `T=0.60` `0-TV` exact w.r.t. quantized target, `55.8–82.4` tokens accepted per GPU step, **`14.9–16.0 ms`** warm TTFT)*
 - **`7,065–7,975 tok/s`** cold prefill (`8K–262K`, `1.59×` faster than `V5.8.5` via L2-resident 8-warp `PF64_8W` QTIP MoE + fused SMEM FP16 Hadamard-64 + single-wave `V32` Chunk-64 WY GDN) and **`208.3–233.3 tok/s`** flat cold long-context decode out to `256K`
 - **Native `1,048,576`-token (`1M`) context capacity** (`10.18 GiB` FP8 KV+QSA + `0.06 GiB` FP32 GDN state = **`39.10 GiB` total active RAM** at `1M` capacity, leaving `~88 GiB` free on one Spark; `116.9 ms` exact-prefix warm TTFT, `122.2 tok/s` cold decode, verbatim `1M` passcode addressing check)
-- **`1,895.6 tok/s`** aggregate decode across **`64` concurrent streams** on a single Spark (`1,433.7 tok/s` E2E wall incl. prefill)
+- **`2,013.3 tok/s`** aggregate decode across **`64` concurrent streams** on a single Spark (`1,510.4 tok/s` E2E wall incl. prefill; `+6.2%` over `V5.8.5` via L2-resident `M <= 512` fused Hyper-Connection transitions & dynamic `M_TILE=16` batched QTIP tiling)
 
 ---
 
@@ -38,9 +38,9 @@ python3 eval/aldrise_quickgate.py --url http://127.0.0.1:8014 --quick
 
 ## Measured Quality & Speed (`1× NVIDIA DGX Spark`, `TP=1`, `B=1`)
 
-All benchmarks below were measured on the **exact same default `28.86 GiB` `ALDRISE V5.9` configuration** (`8-bit` FP8 Dense / `81×` Hyper-Connections / `40×` Shared Experts + `3.25-bpw` Hadamard-64 QTIP `256`-Expert MoE + `4-bit` Block-32 Gaussian PLE + `3-bit` `Q4-DSpark-16` drafter) under **`0-TV` exact speculative verification** (`2-Phase` target sampling: `T_think = 0.93 → T_code = 0.60`, `presence_penalty = 0.0`, `top_k = 20`, `top_p = 0.95`, `T_draft <= 0.50`):
+All benchmarks below were measured on the **exact same default `28.86 GiB` `ALDRISE V5.9.1` configuration** (`8-bit` FP8 Dense / `81×` Hyper-Connections / `40×` Shared Experts + `3.25-bpw` Hadamard-64 QTIP `256`-Expert MoE + `4-bit` Block-32 Gaussian PLE + `3-bit` `Q4-DSpark-16` drafter) under **`0-TV` exact speculative verification** (`2-Phase` target sampling: `T_think = 0.93 → T_code = 0.60`, `presence_penalty = 0.0`, `top_k = 20`, `top_p = 0.95`, `T_draft <= 0.50`):
 
-| Evaluation Suite | Tasks | Metric | `ALDRISE V5.9` (`26.16 GiB` Target) | `1× Spark` E2E Speed | Notes |
+| Evaluation Suite | Tasks | Metric | `ALDRISE V5.9.1` (`26.16 GiB` Target) | `1× Spark` E2E Speed | Notes |
 | :--- | :---: | :---: | :---: | :---: | :--- |
 | **`SparkModelBench` (`sparkmodelbench-v1`, 7 Lanes)** | `7 lanes` | `SPARKINDEX` | **`#1` (`96.7 / 100.0`, `75.0 / 75.0` speed+fidelity)** | **`7,975` pf · `228.6` code · `121.2` prose · `416.3` struct** | `CALIBRATED` (`+0.0086` `32K ΔNLL`), `24/24` 2-hop needles, `17.17 s` Stag. `C4`, `433.6` `C8` |
 | **`HumanEval` / `EvalPlus HumanEval+`** | `164` | `pass@1` | **`93.9%` (`154/164`) / `87.8%` (`144/164`)** | **`445.4 tok/s`** | Official base + `80×` stricter `EvalPlus` contracts (`enable_thinking=False`) |
@@ -70,9 +70,9 @@ Launch multi-stream serving by setting `MAX_BATCH=64 ./scripts/serve_tp1.sh`:
 
 | Concurrent Streams | `1` | `2` | `4` | `8` | `16` | `32` | `64` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Aggregate Decode (`tok/s`)** | `205.8–309.4` | **`285.9`** | **`401.5`** | **`562.0`** | **`774.4`** | **`1,289.8`** | **`1,895.6`** |
-| **E2E Wall (`tok/s` incl. prefill)** | `191.4–299.1` | `271.1` | `372.6` | `505.9` | `670.9` | `1,047.5` | **`1,433.7`** |
-| **Per-Stream Active (`tok/s`)** | `213.7–309.4` | **`145.7`** | **`106.3`** | **`73.5`** | **`50.5`** | **`41.6`** | **`29.1`** |
+| **Aggregate Decode (`tok/s`)** | `205.8–309.4` | **`285.9`** | **`401.5`** | **`562.0`** | **`774.4`** | **`1,289.8`** | **`2,013.3`** |
+| **E2E Wall (`tok/s` incl. prefill)** | `191.4–299.1` | `271.1` | `372.6` | `505.9` | `670.9` | `1,047.5` | **`1,510.4`** |
+| **Per-Stream Active (`tok/s`)** | `213.7–309.4` | **`145.7`** | **`106.3`** | **`73.5`** | **`50.5`** | **`41.6`** | **`31.5`** |
 
 ---
 

@@ -4402,10 +4402,12 @@ struct Q4Engine {
             static const int s_pf64_moe      = []() { const char* e = getenv("Q4_PF64_MOE"); return e ? atoi(e) : 1; }();
             static const int s_pf128_moe     = []() { const char* e = getenv("Q4_PF128_MOE"); return e ? atoi(e) : 0; }();
             const int large_mt = (env_qtip_mt > 0) ? env_qtip_mt : 32;
-            const int qtip_mt_s1 = is_dec ? ((M <= 8) ? 8 : ((M <= 16) ? 16 : ((M <= 24) ? 24 : large_mt))) : (env_qtip_mt > 0 ? env_qtip_mt : 32);
-            const int qtip_mt_s2 = is_dec ? ((M <= 8) ? 8 : ((M <= 16) ? 16 : ((M <= 24) ? 24 : large_mt))) : (env_qtip_mt > 0 ? env_qtip_mt : 32);
-            const int qtip_pf_z  = (!is_dec && M >= 256) ? ((M >= 1024) ? s_qtip_pf_split : std::max(1, s_qtip_pf_split / 2)) : 1;
-            const bool use_pf128 = (s_pf128_moe > 0 && s_pf64_moe > 0 && !is_dec && M >= 512);
+            const int batch_def_mt = (batch_B > 1 && M <= 384) ? 16 : 32;
+            const int qtip_mt_s1 = is_dec ? ((M <= 8) ? 8 : ((M <= 16) ? 16 : ((M <= 24) ? 24 : large_mt))) : (env_qtip_mt > 0 ? env_qtip_mt : batch_def_mt);
+            const int qtip_mt_s2 = is_dec ? ((M <= 8) ? 8 : ((M <= 16) ? 16 : ((M <= 24) ? 24 : large_mt))) : (env_qtip_mt > 0 ? env_qtip_mt : batch_def_mt);
+            const int qtip_pf_z  = (!is_dec && batch_B <= 1 && M >= 256) ? ((M >= 1024) ? s_qtip_pf_split : std::max(1, s_qtip_pf_split / 2)) : 1;
+            const bool use_pf128 = (s_pf128_moe > 0 && s_pf64_moe > 0 && !is_dec && batch_B <= 1 && M >= 512);
+            const bool use_pf64  = (!use_pf128 && s_pf64_moe > 0 && !is_dec && batch_B <= 1 && M >= 512 && ly.use_w13_qtip && ly.use_w2_qtip);
             const int n_pf64_slots  = (M * Q4Plan::TOP_K) / 64 + 256;
             const int n_pf128_slots = (M * Q4Plan::TOP_K) / 128 + 256;
             const bool moe_inter_bf16 = (!is_dec && use_had64_s1 && use_had64_s2);
@@ -4466,7 +4468,7 @@ struct Q4Engine {
                     moe_build_pf_tiles_k<128><<<1, 256, 0, stream>>>(
                         moe_num_active, moe_active_exps, moe_exp_counts, d_moe_pf_tiles, n_pf128_slots);
                     launch_moe_qtip_s1_pf128_tc(ly, n_pf128_slots, moe_inter_bf16, (s_fuse_moe_had64 > 0) ? moe_inter_had_h2 : nullptr);
-                } else if (s_pf64_moe > 0 && !is_dec && M >= 128 && ly.use_w2_qtip) {
+                } else if (use_pf64) {
                     moe_build_pf_tiles_k<64><<<1, 256, 0, stream>>>(
                         moe_num_active, moe_active_exps, moe_exp_counts, d_moe_pf_tiles, n_pf64_slots);
                     set_l2_persist_window(x_had_h2, static_cast<size_t>(M) * 2048, stream);
@@ -4562,7 +4564,7 @@ struct Q4Engine {
                 if (!is_dec) {
                     static const int s_fuse_moe_had64_s2 = []() { const char* e = getenv("Q4_FUSE_MOE_HAD64"); return e ? atoi(e) : 1; }();
                     const bool pf128_fused_had64 = (s_fuse_moe_had64_s2 > 0 && use_pf128 && ly.use_w13_qtip);
-                    const bool pf64_fused_had64  = (s_fuse_moe_had64_s2 > 0 && !use_pf128 && s_pf64_moe > 0 && M >= 128 && ly.use_w13_qtip);
+                    const bool pf64_fused_had64  = (s_fuse_moe_had64_s2 > 0 && use_pf64);
                     if (!pf128_fused_had64 && !pf64_fused_had64) {
                         if (moe_inter_bf16) {
                             eng_launch_pdl(dim3(std::min(4096, M * Q4Plan::TOP_K)), 256, 0, stream, q4_moe_inter_had64_prerot_bf16_k,
@@ -4583,7 +4585,7 @@ struct Q4Engine {
                         } else {
                             launch_moe_qtip_s2_pf128_tc(ly, n_pf128_slots, false, pf128_fused_had64);
                         }
-                    } else if (s_pf64_moe > 0 && M >= 128 && ly.use_w13_qtip) {
+                    } else if (use_pf64) {
                         if (use_sh_fp8_fast) {
                             lt.run(ly.sh_w13_fp8, x_fp8, sh_gu_bf16, M, 2 * d.shared_inter, 2048, ly.sh_w13_fp8_s, stream);
                             q4_shared_bf16_swiglu_to_fp8_k<<<(M * d.shared_inter + 255) / 256, 256, 0, stream>>>(sh_gu_bf16, sh_act_fp8, M, d.shared_inter);
@@ -9304,7 +9306,7 @@ int main(int argc, char** argv) {
     }
     eng.init_runtime();
     if (eng.rank == 0 && (eng.has_phase_temp_cfg() || eng.draft_temp_cap > 0.0f)) {
-        fprintf(stderr, "[q4_engine] V5.8.5 Hardened Phase-Aware Sampling + 0-TV Drafter Cap + Post-Think Cycle Guard active: temp_think=%.2f temp_code=%.2f thermal_kick=%.2f (steps=%d) draft_temp_cap=%.2f\n",
+        fprintf(stderr, "[q4_engine] V5.9.1 Hardened Phase-Aware Sampling + 0-TV Drafter Cap + Post-Think Cycle Guard active: temp_think=%.2f temp_code=%.2f thermal_kick=%.2f (steps=%d) draft_temp_cap=%.2f\n",
                 eng.temp_think, eng.temp_code, eng.thermal_kick_temp, eng.thermal_kick_steps, eng.draft_temp_cap);
     }
 

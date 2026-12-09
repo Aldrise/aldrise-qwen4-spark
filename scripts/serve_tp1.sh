@@ -26,6 +26,11 @@ if lscpu 2>/dev/null | grep -qi "Cortex-X925"; then
   CPUSET_ARGS=(--cpuset-cpus="${CPUSET_PCORES:-5-9,15-19}")
 fi
 
+BATCH_STATE_ARGS=()
+if (( MAX_BATCH >= 16 )); then
+  BATCH_STATE_ARGS=(--gdn-state-int8 --qsa-k-bf16)
+fi
+
 docker rm -f aldrise_q4_http aldrise_q4_engine 2>/dev/null || true
 rm -f "$SOCK_PATH"
 
@@ -50,7 +55,7 @@ docker run -d --name aldrise_q4_engine \
   --tree-mode linear --tree-m 12 --dspark-bs 12 --draft-temp-cap 0.50 \
   --sam-lib /app/bin/libdual_sam_v2.so \
   --sam-min-match 6 --sam-bypass-m 160 --moe-sam-ecap 32 \
-  --gdn-treewy --cuda-graph --rsm standard \
+  --gdn-treewy "${BATCH_STATE_ARGS[@]}" --cuda-graph --rsm standard \
   --ipc-sock "${SOCK_PATH}"
 
 for _ in $(seq 1 180); do
