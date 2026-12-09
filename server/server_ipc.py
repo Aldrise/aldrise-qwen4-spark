@@ -30,12 +30,12 @@ from transformers import AutoTokenizer
 import uvicorn
 
 # Matches IpcReqHdr in q4_engine.cu:
-# uint32 max_tokens, float temp, float top_p, int32 top_k, uint64 seed, uint32 eos_id, uint32 rsm_mode, uint32 prompt_len
-REQ_HDR_FMT = "<IffiQIIIf"
+# uint32 max_tokens, float temp, float top_p, int32 top_k, uint64 seed, uint32 eos_id, uint32 rsm_mode, uint32 prompt_len, float presence_penalty, uint64 cache_salt, uint32 flags
+REQ_HDR_FMT = "<IffiQIIIfQI"
 TOK_PKT_FMT = "<iff"        # int32 tok_id (-1 = DONE), float prefill_ms, float step_ms
 TOK_PKT_SIZE = struct.calcsize(TOK_PKT_FMT)
-# Matches IpcStatsPkt in q4_engine.cu: 6 int32s + 24 accepted_per_pos int32s = 30 int32s (120 bytes)
-STATS_PKT_FMT = "<30i"
+# Matches IpcStatsPkt in q4_engine.cu: 6 int32s + 32 accepted_per_pos int32s = 38 int32s (152 bytes)
+STATS_PKT_FMT = "<38i"
 STATS_PKT_SIZE = struct.calcsize(STATS_PKT_FMT)
 
 
@@ -153,10 +153,10 @@ class EngineMetrics:
 
 
 class PriorityBatchSlotPool:
-    """Concurrency-`max_batch` 2-tier priority slot pool (up to 4 simultaneous live IPC connections)."""
+    """Concurrency-`max_batch` 2-tier priority slot pool (up to 64 simultaneous live IPC connections)."""
 
     def __init__(self, max_batch: int = 1):
-        self.max_batch = max(1, min(4, int(max_batch)))
+        self.max_batch = max(1, min(64, int(max_batch)))
         self._cond = threading.Condition()
         self._active = 0
         self._waiters: list[tuple[int, int, threading.Event]] = []
@@ -795,6 +795,15 @@ def create_app(
             return True
         return False
 
+    def _hash_cache_salt(req: dict[str, Any]) -> int:
+        cs = req.get("cache_salt")
+        if cs is None:
+            return 0
+        cs_s = str(cs)
+        if not cs_s:
+            return 0
+        return int.from_bytes(hashlib.blake2b(cs_s.encode("utf-8"), digest_size=8).digest(), "little") | 1
+
     def _start_ipc_batch_queue(
         prompt_ids: list[int],
         max_tokens: int,
@@ -806,10 +815,14 @@ def create_app(
         priority: int = 0,
         yield_ms: float = 0.0,
         presence_penalty: float = 0.0,
+        req_eos_id: int | None = None,
+        cache_salt_u64: int = 0,
+        flags: int = 0,
     ):
         q: queue.Queue = queue.Queue()
         cancelled = threading.Event()
         sock_box: list[socket.socket | None] = [None]
+        eff_eos = int(req_eos_id) if req_eos_id is not None else eos_id
 
         def _abort_ipc_sock() -> None:
             cancelled.set()
@@ -838,7 +851,20 @@ def create_app(
                     s.connect(sock_path)
                     sock_box[0] = s
                     try:
-                        hdr = struct.pack(REQ_HDR_FMT, max_tokens, float(temp), float(top_p), int(top_k), int(seed), eos_id, int(rsm_mode), len(prompt_ids), float(presence_penalty))
+                        hdr = struct.pack(
+                            REQ_HDR_FMT,
+                            max_tokens,
+                            float(temp),
+                            float(top_p),
+                            int(top_k),
+                            int(seed),
+                            eff_eos & 0xFFFFFFFF,
+                            int(rsm_mode),
+                            len(prompt_ids),
+                            float(presence_penalty),
+                            int(cache_salt_u64) & 0xFFFFFFFFFFFFFFFF,
+                            int(flags) & 0xFFFFFFFF,
+                        )
                         payload = struct.pack(f"<{len(prompt_ids)}i", *prompt_ids)
                         s.sendall(hdr + payload)
                         s.settimeout(0.05)
@@ -880,13 +906,39 @@ def create_app(
                             if cancelled.is_set():
                                 raise ConnectionAbortedError("Client disconnected")
                             try:
-                                chunk = s.recv(max(152, STATS_PKT_SIZE) - len(rx_buf))
+                                chunk = s.recv(max(4096, STATS_PKT_SIZE - len(rx_buf)))
                             except socket.timeout:
                                 continue
                             if not chunk:
                                 raise ConnectionError("IPC socket closed before stats")
                             rx_buf.extend(chunk)
                         vals = struct.unpack_from(STATS_PKT_FMT, rx_buf, 0)
+                        del rx_buf[:STATS_PKT_SIZE]
+                        prompt_lps: list[float] | None = None
+                        if flags & 1:
+                            while len(rx_buf) < 4:
+                                if cancelled.is_set():
+                                    raise ConnectionAbortedError("Client disconnected")
+                                try:
+                                    chunk = s.recv(65536)
+                                except socket.timeout:
+                                    continue
+                                if not chunk:
+                                    raise ConnectionError("IPC socket closed before n_lps")
+                                rx_buf.extend(chunk)
+                            (n_lps,) = struct.unpack_from("<I", rx_buf, 0)
+                            need_lp_bytes = 4 + 4 * n_lps
+                            while len(rx_buf) < need_lp_bytes:
+                                if cancelled.is_set():
+                                    raise ConnectionAbortedError("Client disconnected")
+                                try:
+                                    chunk = s.recv(min(262144, need_lp_bytes - len(rx_buf)))
+                                except socket.timeout:
+                                    continue
+                                if not chunk:
+                                    raise ConnectionError("IPC socket closed before prompt_lps")
+                                rx_buf.extend(chunk)
+                            prompt_lps = list(struct.unpack_from(f"<{n_lps}f", rx_buf, 4)) if n_lps > 0 else []
                         stats = {
                             "prefill_ms": prefill_ms,
                             "decode_ms": step_ms,
@@ -899,6 +951,7 @@ def create_app(
                             "prefix_hits": vals[4],
                             "sam_bypass_steps": vals[5],
                             "accepted_per_pos": list(vals[6:30]),
+                            "prompt_lps": prompt_lps,
                         }
                     finally:
                         sock_box[0] = None
@@ -938,10 +991,14 @@ def create_app(
         priority: int = 0,
         yield_ms: float = 0.0,
         presence_penalty: float = 0.0,
+        req_eos_id: int | None = None,
+        cache_salt_u64: int = 0,
+        flags: int = 0,
     ):
         q, abort_fn = _start_ipc_batch_queue(
             prompt_ids, max_tokens, temp, top_p, top_k, seed, rsm_mode,
             priority=priority, yield_ms=yield_ms, presence_penalty=presence_penalty,
+            req_eos_id=req_eos_id, cache_salt_u64=cache_salt_u64, flags=flags,
         )
         try:
             while True:
@@ -968,10 +1025,14 @@ def create_app(
         priority: int = 0,
         yield_ms: float = 0.0,
         presence_penalty: float = 0.0,
+        req_eos_id: int | None = None,
+        cache_salt_u64: int = 0,
+        flags: int = 0,
     ):
         q, abort_fn = _start_ipc_batch_queue(
             prompt_ids, max_tokens, temp, top_p, top_k, seed, rsm_mode,
             priority=priority, yield_ms=yield_ms, presence_penalty=presence_penalty,
+            req_eos_id=req_eos_id, cache_salt_u64=cache_salt_u64, flags=flags,
         )
         try:
             while True:
@@ -981,7 +1042,7 @@ def create_app(
                     if await raw_request.is_disconnected():
                         abort_fn()
                         return
-                    await asyncio.sleep(0.003)
+                    await asyncio.sleep(0.0005)
                     continue
                 if code is None:
                     break
@@ -1007,10 +1068,14 @@ def create_app(
         priority: int = 0,
         yield_ms: float = 0.0,
         presence_penalty: float = 0.0,
+        req_eos_id: int | None = None,
+        cache_salt_u64: int = 0,
+        flags: int = 0,
     ):
         for code, payload in stream_ipc_token_batches(
             prompt_ids, max_tokens, temp, top_p, top_k, seed, rsm_mode,
             priority=priority, yield_ms=yield_ms, presence_penalty=presence_penalty,
+            req_eos_id=req_eos_id, cache_salt_u64=cache_salt_u64, flags=flags,
         ):
             if code < 0:
                 yield (-1, payload)
@@ -1041,6 +1106,16 @@ def create_app(
             "object": "list",
             "data": [{"id": served_model_name, "object": "model", "owned_by": "aldrise-q4-engine"}],
         }
+
+    @app.post("/tokenize")
+    @app.post("/v1/tokenize")
+    def tokenize_endpoint(req: dict[str, Any] = Body(...)):
+        prompt = req.get("prompt") if "prompt" in req else req.get("content", "")
+        add_special = bool(req.get("add_special_tokens", req.get("add_special", False)))
+        if isinstance(prompt, list):
+            prompt = "".join(str(p) for p in prompt if isinstance(p, str))
+        ids = [int(x) for x in _tok_encode(str(prompt), add_special_tokens=add_special)]
+        return {"tokens": ids, "count": len(ids), "n_tokens": len(ids), "max_model_len": max_ctx}
 
     def _build_usage(plen: int, glen: int, st: dict[str, Any]) -> dict[str, Any]:
         cached = int(st.get("prefix_hits", 0))
@@ -1073,16 +1148,37 @@ def create_app(
         max_tokens = _extract_max_tokens(req, 4096)
         temp, top_p, top_k, seed, rsm_mode, presence_penalty = _extract_sampling(req)
         stream = bool(req.get("stream", False))
-        skip_special = bool(req.get("skip_special_tokens", True))
+        ignore_eos = bool(req.get("ignore_eos", False))
+        req_eos = 0x7FFFFFFF if ignore_eos else eos_id
+        skip_special = False if (ignore_eos and "skip_special_tokens" not in req) else bool(req.get("skip_special_tokens", True))
+        cache_salt_u64 = _hash_cache_salt(req)
+        want_echo = bool(req.get("echo", False))
+        raw_plp = req.get("prompt_logprobs", None)
+        want_prompt_lp_field = raw_plp is not None
+        if want_prompt_lp_field:
+            if isinstance(raw_plp, bool):
+                raise HTTPException(status_code=400, detail="prompt_logprobs must be an integer >= 0")
+            try:
+                plp_k = int(raw_plp)
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=400, detail="prompt_logprobs must be an integer >= 0")
+            if plp_k < 0:
+                raise HTTPException(status_code=400, detail="prompt_logprobs must be >= 0")
+            if plp_k > 0:
+                raise HTTPException(status_code=501, detail="top-N prompt_logprobs > 0 is not supported; use prompt_logprobs=0")
+        want_lps = (want_echo and req.get("logprobs") is not None) or want_prompt_lp_field
+        flags = 1 if want_lps else 0
         req_id = f"cmpl-{uuid.uuid4().hex[:16]}"
         created = int(time.time())
 
         if isinstance(prompt, list) and prompt and isinstance(prompt[0], int):
             prompt_ids = [int(x) for x in prompt]
+            prompt_str_orig = None
         else:
             if isinstance(prompt, list):
                 prompt = prompt[0] if prompt else ""
-            prompt_ids = _tok_encode(str(prompt), add_special_tokens=False)
+            prompt_str_orig = str(prompt)
+            prompt_ids = [int(x) for x in _tok_encode(prompt_str_orig, add_special_tokens=bool(req.get("add_special_tokens", False)))]
         if not prompt_ids:
             prompt_ids = [eos_id]
         if len(prompt_ids) >= max_ctx:
@@ -1095,19 +1191,42 @@ def create_app(
         if not stream:
             gen_ids = []
             stats: dict[str, Any] = {}
-            for tid, st in stream_ipc_tokens(prompt_ids, max_tokens, temp, top_p, top_k, seed, rsm_mode, presence_penalty=presence_penalty):
+            for tid, st in stream_ipc_tokens(
+                prompt_ids, max_tokens, temp, top_p, top_k, seed, rsm_mode,
+                presence_penalty=presence_penalty, req_eos_id=req_eos,
+                cache_salt_u64=cache_salt_u64, flags=flags,
+            ):
                 if tid < 0:
                     stats = st or {}
                 else:
                     gen_ids.append(tid)
             metrics.record(len(prompt_ids), len(gen_ids), stats, saw_batch=bool(stats.get("saw_batch", False)))
-            text = _tok_decode(gen_ids, skip_special_tokens=skip_special)
+            gen_text = _tok_decode(gen_ids, skip_special_tokens=skip_special)
+            if want_echo:
+                p_txt = prompt_str_orig if prompt_str_orig is not None else _tok_decode(prompt_ids, skip_special_tokens=False)
+                text = p_txt + gen_text
+            else:
+                text = gen_text
+            fin_reason = "stop" if (not ignore_eos and gen_ids and gen_ids[-1] in (eos_id, 248044, 248046)) else "length"
+            choice_obj: dict[str, Any] = {"index": 0, "text": text, "finish_reason": fin_reason}
+            if want_lps:
+                plps = stats.get("prompt_lps") or []
+                if want_echo and req.get("logprobs") is not None:
+                    tok_lps: list[float | None] = [None] + [
+                        float(x) for x in plps[1:len(prompt_ids) + len(gen_ids)]
+                    ]
+                    choice_obj["logprobs"] = {"token_logprobs": tok_lps}
+                if want_prompt_lp_field:
+                    choice_obj["prompt_logprobs"] = [None] + [
+                        {str(prompt_ids[i]): {"logprob": float(plps[i])}}
+                        for i in range(1, min(len(prompt_ids), len(plps)))
+                    ]
             return JSONResponse({
                 "id": req_id,
                 "object": "text_completion",
                 "created": created,
                 "model": req.get("model", served_model_name),
-                "choices": [{"index": 0, "text": text, "finish_reason": "stop" if (gen_ids and gen_ids[-1] == eos_id) else "length"}],
+                "choices": [choice_obj],
                 "usage": _build_usage(len(prompt_ids), len(gen_ids), stats),
             })
 
@@ -1115,11 +1234,19 @@ def create_app(
             gen_ids = []
             async for code, payload in stream_ipc_token_batches_async(
                 raw_request, prompt_ids, max_tokens, temp, top_p, top_k, seed, rsm_mode,
-                presence_penalty=presence_penalty,
+                presence_penalty=presence_penalty, req_eos_id=req_eos,
+                cache_salt_u64=cache_salt_u64,
             ):
                 if code < 0:
                     stats = payload or {}
                     metrics.record(len(prompt_ids), len(gen_ids), stats, saw_batch=bool(stats.get("saw_batch", False)))
+                    fin_reason = "stop" if (not ignore_eos and gen_ids and gen_ids[-1] in (eos_id, 248044, 248046)) else "length"
+                    fin_chunk = {
+                        "id": req_id, "object": "text_completion", "created": created,
+                        "model": req.get("model", served_model_name),
+                        "choices": [{"index": 0, "text": "", "finish_reason": fin_reason}],
+                    }
+                    yield f"data: {json.dumps(fin_chunk)}\n\n"
                     usage_chunk = {
                         "id": req_id, "object": "text_completion", "created": created,
                         "model": req.get("model", served_model_name), "choices": [],
@@ -1131,6 +1258,8 @@ def create_app(
                 for tid in payload:
                     gen_ids.append(tid)
                     delta = _tok_decode([tid], skip_special_tokens=skip_special)
+                    if not delta and ignore_eos:
+                        delta = " "
                     chunk = {
                         "id": req_id, "object": "text_completion", "created": created,
                         "model": req.get("model", served_model_name),
@@ -1245,10 +1374,15 @@ def create_app(
         max_tokens = max(1, min(max_tokens, max_ctx - len(prompt_ids)))
         temp, top_p, top_k, seed, rsm_mode, presence_penalty = _extract_sampling(req)
         stream = bool(req.get("stream", False))
+        ignore_eos = bool(req.get("ignore_eos", False))
+        req_eos = 0x7FFFFFFF if ignore_eos else eos_id
+        cache_salt_u64 = _hash_cache_salt(req)
         req_id = f"chatcmpl-{uuid.uuid4().hex[:16]}"
         created = int(time.time())
         req_priority = 1 if is_title_gen else 0
         req_yield_ms = 50.0 if is_title_gen else 0.0
+        eff_re = re_raw or str(tpl_kwargs.get("reasoning_effort", "")).strip().lower()
+        chat_flags = 2 if eff_re == "low" else 0
 
         if not stream:
             gen_ids = []
@@ -1256,6 +1390,7 @@ def create_app(
             for tid, st in stream_ipc_tokens(
                 prompt_ids, max_tokens, temp, top_p, top_k, seed, rsm_mode,
                 priority=req_priority, yield_ms=req_yield_ms, presence_penalty=presence_penalty,
+                req_eos_id=req_eos, cache_salt_u64=cache_salt_u64, flags=chat_flags,
             ):
                 if tid < 0:
                     stats = st or {}
@@ -1267,11 +1402,11 @@ def create_app(
             msg: dict[str, Any] = {"role": "assistant", "content": content_clean}
             if reasoning is not None:
                 msg["reasoning_content"] = reasoning
-            if tool_calls:
+            if tool_calls and not ignore_eos:
                 msg["tool_calls"] = tool_calls
                 finish_reason = "tool_calls"
             else:
-                finish_reason = "stop" if (gen_ids and gen_ids[-1] in (eos_id, 248044, 248046)) else "length"
+                finish_reason = "stop" if (not ignore_eos and gen_ids and gen_ids[-1] in (eos_id, 248044, 248046)) else "length"
             return JSONResponse({
                 "id": req_id, "object": "chat.completion", "created": created,
                 "model": req.get("model", served_model_name),
@@ -1286,8 +1421,8 @@ def create_app(
             utf8_buf: list[int] = []
             tc_utf8_buf: list[int] = []
             model_out = req.get("model", served_model_name)
-            tc_streamer = _IncrementalToolStreamer(tools, req_id, created, model_out) if tools else None
-            stop_set = (eos_id, 248044, 248046)
+            tc_streamer = _IncrementalToolStreamer(tools, req_id, created, model_out) if (tools and not ignore_eos) else None
+            stop_set = () if ignore_eos else (eos_id, 248044, 248046)
 
             def _make_delta_sse(delta_str: str, is_think_phase: bool) -> str:
                 delta_obj = {"reasoning_content": delta_str} if is_think_phase else {"content": delta_str}
@@ -1338,6 +1473,7 @@ def create_app(
             async for code, payload in stream_ipc_token_batches_async(
                 raw_request, prompt_ids, max_tokens, temp, top_p, top_k, seed, rsm_mode,
                 priority=req_priority, yield_ms=req_yield_ms, presence_penalty=presence_penalty,
+                req_eos_id=req_eos, cache_salt_u64=cache_salt_u64, flags=chat_flags,
             ):
                 if code < 0:
                     for frm in _flush_utf8_buf(force=True):
@@ -1400,6 +1536,14 @@ def create_app(
                     t != think_start_id and t != think_end_id and (tc_streamer is None or t != tool_call_start_id)
                     for t in burst
                 ):
+                    if not gen_ids and len(burst) >= 2:
+                        gen_ids.append(burst[0])
+                        if not in_think:
+                            content_ids.append(burst[0])
+                        utf8_buf.append(burst[0])
+                        for frm in _flush_utf8_buf():
+                            yield frm
+                        burst = burst[1:]
                     gen_ids.extend(burst)
                     if not in_think:
                         content_ids.extend(burst)

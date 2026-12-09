@@ -664,7 +664,7 @@ def gate_5_prefix_cache(base_url: str, model: str, api_key: str | None) -> GateR
     sys_msg = {
         "role": "system",
         "content": (
-            "You are a precise code assistant. Secret config keys:\n"
+            "You are a precise code assistant. Project build constants:\n"
             "ALPHA_CODE=7731\nBETA_CODE=4492\n\nRepository index:\n" + repo_doc
         ),
     }

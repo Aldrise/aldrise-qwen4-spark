@@ -12,7 +12,7 @@ FROM nvidia/cuda:${CUDA_TAG}-base-ubuntu24.04
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 python3-pip libcublas-13-0 libibverbs1 ca-certificates curl && \
     pip3 install --no-cache-dir --break-system-packages \
-      fastapi uvicorn transformers tiktoken huggingface_hub && \
+      fastapi uvicorn transformers tiktoken huggingface_hub jinja2 && \
     rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=builder /src/build/ /app/bin/

@@ -48,9 +48,9 @@ __constant__ int64_t c_num_attn_slots = 10;
     } \
 } while (0)
 
-static constexpr int ENG_MAX_PREFILL_CHUNK = 2048;
+static constexpr int ENG_MAX_PREFILL_CHUNK = 32768;
 static constexpr int ENG_LEGACY_SMEM_TOK_CAP = 1024;
-static constexpr int ENG_QSA_SCORE_BATCH = 64;
+static constexpr int ENG_QSA_SCORE_BATCH = 512;
 static constexpr int ENG_MAX_SPEC_M = 192;
 static constexpr int ENG_MAX_TREE_M = 64;
 static constexpr int ENG_MAX_TREEWY_M = 32;
@@ -3054,6 +3054,76 @@ __device__ __forceinline__ uint2 eng_f4_to_u2(const float f[4]) {
     uint2 u;
     memcpy(&u, b, 8);
     return u;
+}
+
+__global__ void __launch_bounds__(128, 8)
+gdn_conv1d_silu_prefill_k(
+    const __nv_bfloat16* __restrict__ qkvz,
+    const __nv_bfloat16* __restrict__ w,            // [4, qkv_dim] transposed coalesced!
+    const __nv_bfloat16* __restrict__ conv_state,   // [3, qkv_dim] read-only!
+    __nv_bfloat16* __restrict__ qkv_out,
+    int M, int qkv_dim, int qkvz_stride
+) {
+    const int qkv_dim4 = qkv_dim >> 2;
+    const int qkvz_stride4 = qkvz_stride >> 2;
+    const int c4 = blockIdx.x * 128 + threadIdx.x;
+    const int t0 = blockIdx.y * 16;
+    if (c4 >= qkv_dim4 || t0 >= M) return;
+    const int t_end = min(M, t0 + 16);
+
+    const uint2* w4 = reinterpret_cast<const uint2*>(w);
+    float w0[4], w1[4], w2[4], w3[4];
+    eng_u2_to_f4(w4[0 * qkv_dim4 + c4], w0);
+    eng_u2_to_f4(w4[1 * qkv_dim4 + c4], w1);
+    eng_u2_to_f4(w4[2 * qkv_dim4 + c4], w2);
+    eng_u2_to_f4(w4[3 * qkv_dim4 + c4], w3);
+
+    const uint2* cs4 = reinterpret_cast<const uint2*>(conv_state);
+    const uint2* qkvz4 = reinterpret_cast<const uint2*>(qkvz);
+    uint2* qkv_out4 = reinterpret_cast<uint2*>(qkv_out);
+
+    auto load_hist = [&](int idx, float dst[4]) {
+        uint2 u = (idx >= 0) ? qkvz4[static_cast<int64_t>(idx) * qkvz_stride4 + c4]
+                             : cs4[(idx + 3) * qkv_dim4 + c4];
+        eng_u2_to_f4(u, dst);
+    };
+    float s0[4], s1[4], s2[4];
+    load_hist(t0 - 3, s0);
+    load_hist(t0 - 2, s1);
+    load_hist(t0 - 1, s2);
+
+    for (int t = t0; t < t_end; ++t) {
+        uint2 u_x = qkvz4[static_cast<int64_t>(t) * qkvz_stride4 + c4];
+        float fx[4], fy[4];
+        eng_u2_to_f4(u_x, fx);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float y = w0[i] * s0[i] + w1[i] * s1[i] + w2[i] * s2[i] + w3[i] * fx[i];
+            fy[i] = eng_silu(y);
+            s0[i] = s1[i]; s1[i] = s2[i]; s2[i] = fx[i];
+        }
+        qkv_out4[static_cast<int64_t>(t) * qkv_dim4 + c4] = eng_f4_to_u2(fy);
+    }
+}
+
+__global__ void gdn_conv1d_commit_state_k(
+    const __nv_bfloat16* __restrict__ qkvz,
+    __nv_bfloat16* __restrict__ conv_state,
+    int M, int qkv_dim, int qkvz_stride
+) {
+    const int qkv_dim4 = qkv_dim >> 2;
+    const int qkvz_stride4 = qkvz_stride >> 2;
+    const int c4 = blockIdx.x * 128 + threadIdx.x;
+    if (c4 >= qkv_dim4 || M < 3) return;
+    const uint2* qkvz4 = reinterpret_cast<const uint2*>(qkvz);
+    uint2* cs4 = reinterpret_cast<uint2*>(conv_state);
+    float f0[4], f1[4], f2[4];
+    eng_u2_to_f4(qkvz4[static_cast<int64_t>(M - 3) * qkvz_stride4 + c4], f0);
+    eng_u2_to_f4(qkvz4[static_cast<int64_t>(M - 2) * qkvz_stride4 + c4], f1);
+    eng_u2_to_f4(qkvz4[static_cast<int64_t>(M - 1) * qkvz_stride4 + c4], f2);
+    cs4[0 * qkv_dim4 + c4] = eng_f4_to_u2(f0);
+    cs4[1 * qkv_dim4 + c4] = eng_f4_to_u2(f1);
+    cs4[2 * qkv_dim4 + c4] = eng_f4_to_u2(f2);
 }
 
 __global__ void gdn_conv1d_silu_rollback_k(

@@ -4,6 +4,7 @@ MODEL_DIR="${ALDRISE_MODEL_DIR:-$HOME/.cache/aldrise/Qwen4-35B-A3B-ALDRISE-SM121
 PORT="${PORT:-8014}"
 MAX_CTX="${MAX_CTX:-1048576}"
 MAX_BATCH="${MAX_BATCH:-1}"
+PREFILL_CHUNK="${PREFILL_CHUNK:-4096}"
 IMAGE="${ALDRISE_IMAGE:-aldrise-qwen4:latest}"
 SOCK_PATH="/dev/shm/aldrise_q4.sock"
 
@@ -12,6 +13,11 @@ if [[ "${1:-}" == "--stop" ]]; then
   rm -f "$SOCK_PATH"
   echo "[ALDRISE] Stopped containers."
   exit 0
+fi
+
+if [[ ! -d "${MODEL_DIR}/base_dense_bf16" ]]; then
+  echo "[ALDRISE] ERROR: Weights not found at ${MODEL_DIR}/base_dense_bf16 (set ALDRISE_MODEL_DIR or run ./scripts/setup_and_download.sh)." >&2
+  exit 1
 fi
 
 # Auto-detect NVIDIA GB10 Cortex-X925 P-cores on DGX Spark; omit pinning on x86_64 workstations
@@ -40,7 +46,7 @@ docker run -d --name aldrise_q4_engine \
   --moe-qtip-w13 /weights/q4_qtip_w13_optA_tp1.bin \
   --moe-qtip-w2  /weights/q4_qtip_w2_353b_tp1.bin \
   --temp-think 0.93 --thermal-kick 1.05 \
-  --max-ctx "${MAX_CTX}" --max-batch "${MAX_BATCH}" \
+  --max-ctx "${MAX_CTX}" --max-batch "${MAX_BATCH}" --prefill-chunk "${PREFILL_CHUNK}" \
   --tree-mode linear --tree-m 12 --dspark-bs 12 --draft-temp-cap 0.50 \
   --sam-lib /app/bin/libdual_sam_v2.so \
   --sam-min-match 6 --sam-bypass-m 160 --moe-sam-ecap 32 \

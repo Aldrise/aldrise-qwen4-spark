@@ -1176,58 +1176,58 @@ __global__ void q4_moe_inter_had64_prerot_bf16_k(
     int N_rows,
     int inter_dim = 512
 ) {
-    const int row = blockIdx.x;
-    if (row >= N_rows) { ENG_PDL_TRIGGER(); return; }
     const int tid  = threadIdx.x; // 0..255
     const int wid  = tid >> 5;    // 0..7
     const int lane = tid & 31;
     const int n_w  = inter_dim >> 6;
 
     ENG_PDL_WAIT();
-    float a = 0.0f, b = 0.0f;
-    if (wid < n_w) {
-        const __half* pin = reinterpret_cast<const __half*>(inter_in_raw) + static_cast<int64_t>(row) * inter_dim + wid * 64;
-        a = __half2float(pin[lane]);
-        b = __half2float(pin[32 + lane]);
-    }
-
-    float am = fmaxf(fabsf(a), fabsf(b));
-    #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
     __shared__ float s_am[8];
-    if (lane == 0) s_am[wid] = am;
-    __syncthreads();
-    if (wid == 0) {
-        float m = (lane < 8) ? s_am[lane] : 0.0f;
-        #pragma unroll
-        for (int o = 4; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-        if (lane == 0) {
-            inter_amax[row] = m;
-            s_am[0] = 1.0f / fmaxf(m * (1.0f / 256.0f), 1e-6f);
+    for (int row = blockIdx.x; row < N_rows; row += gridDim.x) {
+        float a = 0.0f, b = 0.0f;
+        if (wid < n_w) {
+            const __half* pin = reinterpret_cast<const __half*>(inter_in_raw) + static_cast<int64_t>(row) * inter_dim + wid * 64;
+            a = __half2float(pin[lane]);
+            b = __half2float(pin[32 + lane]);
         }
-    }
-    __syncthreads();
-    const float inv = s_am[0];
 
-    if (wid < n_w) {
+        float am = fmaxf(fabsf(a), fabsf(b));
         #pragma unroll
-        for (int s = 1; s < 32; s <<= 1) {
-            float ao = __shfl_xor_sync(0xffffffffu, a, s);
-            float bo = __shfl_xor_sync(0xffffffffu, b, s);
-            a = (lane & s) ? (ao - a) : (a + ao);
-            b = (lane & s) ? (bo - b) : (b + bo);
+        for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+        if (lane == 0) s_am[wid] = am;
+        __syncthreads();
+        if (wid == 0) {
+            float m = (lane < 8) ? s_am[lane] : 0.0f;
+            #pragma unroll
+            for (int o = 4; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+            if (lane == 0) {
+                inter_amax[row] = m;
+                s_am[0] = 1.0f / fmaxf(m * (1.0f / 256.0f), 1e-6f);
+            }
         }
-        const float na = (a + b) * 0.125f * inv;
-        const float nb = (a - b) * 0.125f * inv;
-        const float ap = __shfl_xor_sync(0xffffffffu, na, 1);
-        const float bp = __shfl_xor_sync(0xffffffffu, nb, 1);
-        if ((lane & 1) == 0) {
-            __half2* dst = inter_had_h2 + static_cast<int64_t>(row) * (inter_dim >> 1) + wid * 32;
-            dst[lane >> 1]      = __floats2half2_rn(na, ap);
-            dst[16 + (lane >> 1)] = __floats2half2_rn(nb, bp);
+        __syncthreads();
+        const float inv = s_am[0];
+
+        if (wid < n_w) {
+            #pragma unroll
+            for (int s = 1; s < 32; s <<= 1) {
+                float ao = __shfl_xor_sync(0xffffffffu, a, s);
+                float bo = __shfl_xor_sync(0xffffffffu, b, s);
+                a = (lane & s) ? (ao - a) : (a + ao);
+                b = (lane & s) ? (bo - b) : (b + bo);
+            }
+            const float na = (a + b) * 0.125f * inv;
+            const float nb = (a - b) * 0.125f * inv;
+            const float ap = __shfl_xor_sync(0xffffffffu, na, 1);
+            const float bp = __shfl_xor_sync(0xffffffffu, nb, 1);
+            if ((lane & 1) == 0) {
+                __half2* dst = inter_had_h2 + static_cast<int64_t>(row) * (inter_dim >> 1) + wid * 32;
+                dst[lane >> 1]      = __floats2half2_rn(na, ap);
+                dst[16 + (lane >> 1)] = __floats2half2_rn(nb, bp);
+            }
         }
+        __syncthreads();
     }
-    __syncthreads();
     ENG_PDL_TRIGGER();
 }
 
@@ -1886,10 +1886,13 @@ q4_hc_wup_sigmoid_mean_had64_fp8_tc_k(
     __nv_bfloat16* __restrict__ tap_feats,        // nullable [M, 10240]
     int tap_idx,
     float ws_up,
-    int M
+    int M,
+    int tap_min_row = 0
 ) {
-    const int m0    = blockIdx.x * 32;
-    const int blk64 = blockIdx.y; // 0..31 (one exact Had-64 block)
+    // Swapped L2-resident grid: dim3(32, (M + 31) / 32) -> all 32 blk64 CTAs for m0..m0+31 run concurrently!
+    // Working set = 2.00 MiB W_up_fp8 (100% L2-pinned!) + 0.25 MiB hn_fp8[m0..m0+31] (eliminates 33.5 MiB > 24 MiB cyclic LRU thrash!)
+    const int blk64 = blockIdx.x; // 0..31 (one exact Had-64 block)
+    const int m0    = blockIdx.y * 32;
     const int m_cnt = min(32, M - m0);
     if (m_cnt <= 0) return;
 
@@ -2046,7 +2049,7 @@ q4_hc_wup_sigmoid_mean_had64_fp8_tc_k(
         const int64_t x_m = static_cast<int64_t>(m_g) * 2048;
         x_bf16[x_m + ch0] = bf_a;
         x_bf16[x_m + ch1] = bf_b;
-        if (tap_feats && tap_idx >= 0) {
+        if (tap_feats && tap_idx >= 0 && m_g >= tap_min_row) {
             const int64_t t_off = static_cast<int64_t>(m_g) * Q4Plan::DRAFT_FC_IN_DIM + tap_idx * 2048;
             tap_feats[t_off + ch0] = bf_a;
             tap_feats[t_off + ch1] = bf_b;
