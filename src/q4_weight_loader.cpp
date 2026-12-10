@@ -1976,9 +1976,11 @@ bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, 
             }
         }
 
-        // Routed MoE: 256 Experts in Native NVFP4 Paired Half-Warp uint4 (skipping W13/W2 halves replaced by QTIP, 2-bit, or Half-MoE!)
-        const bool skip_nvfp4_w13 = use_qtip_w13 || use_moe_2bit || ly.skip_routed_moe;
-        const bool skip_nvfp4_w2  = use_qtip_w2  || use_moe_2bit || ly.skip_routed_moe;
+        // Routed MoE: 256 Experts in Native NVFP4 Paired Half-Warp uint4 (skipping W13/W2 halves replaced by QTIP, 2-bit, or Half-MoE, unless --disagg-nvfp4-prefill keeps NVFP4 in RAM for mxf4nvf4 prefill!)
+        static const bool s_env_disagg_nvfp4 = []() { const char* e = getenv("Q4_LOAD_DISAGG_NVFP4"); return e && atoi(e) != 0; }();
+        const bool keep_nvfp4_pf  = opts.disagg_nvfp4_prefill || s_env_disagg_nvfp4;
+        const bool skip_nvfp4_w13 = (!keep_nvfp4_pf && (use_qtip_w13 || use_moe_2bit)) || ly.skip_routed_moe;
+        const bool skip_nvfp4_w2  = (!keep_nvfp4_pf && (use_qtip_w2  || use_moe_2bit)) || ly.skip_routed_moe;
         if (!skip_nvfp4_w13 || !skip_nvfp4_w2) {
             std::vector<uint4>    h_w13_q(skip_nvfp4_w13 ? 0 : (256ull * e13_elems));
             std::vector<uint16_t> h_w13_s(skip_nvfp4_w13 ? 0 : (256ull * e13_elems));

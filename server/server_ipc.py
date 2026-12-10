@@ -1593,6 +1593,524 @@ def create_app(
 
         return StreamingResponse(sse_gen(), media_type="text/event-stream")
 
+    # =========================================================================
+    # Wave A6: Native Anthropic Messages API (/v1/messages & /v1/messages/count_tokens)
+    # Zero-proxy support for Claude Code (ANTHROPIC_BASE_URL=http://<spark>:8014 claude)
+    # =========================================================================
+    def _convert_anthropic_request(req: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None, dict[str, Any], bool]:
+        oai_msgs: list[dict[str, Any]] = []
+        sys_raw = req.get("system")
+        if isinstance(sys_raw, str) and sys_raw:
+            oai_msgs.append({"role": "system", "content": sys_raw})
+        elif isinstance(sys_raw, list):
+            sys_parts = [
+                str(b.get("text", ""))
+                for b in sys_raw
+                if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
+            ]
+            sys_joined = "\n\n".join(p for p in sys_parts if p)
+            if sys_joined:
+                oai_msgs.append({"role": "system", "content": sys_joined})
+
+        raw_msgs = req.get("messages")
+        if not isinstance(raw_msgs, list):
+            raise HTTPException(status_code=400, detail={"type": "error", "error": {"type": "invalid_request_error", "message": "messages array required"}})
+
+        for m in raw_msgs:
+            if not isinstance(m, dict):
+                continue
+            role = str(m.get("role", "user"))
+            content = m.get("content")
+            if content is None:
+                oai_msgs.append({"role": role, "content": ""})
+                continue
+            if isinstance(content, str):
+                oai_msgs.append({"role": role, "content": content})
+                continue
+            if not isinstance(content, list):
+                oai_msgs.append({"role": role, "content": json.dumps(content, ensure_ascii=False)})
+                continue
+
+            if role == "assistant":
+                txt_parts: list[str] = []
+                think_parts: list[str] = []
+                tcs: list[dict[str, Any]] = []
+                for blk in content:
+                    if not isinstance(blk, dict):
+                        continue
+                    bt = blk.get("type")
+                    if bt == "text":
+                        txt_parts.append(str(blk.get("text", "")))
+                    elif bt == "thinking":
+                        think_parts.append(str(blk.get("thinking", "")))
+                    elif bt == "tool_use":
+                        inp = blk.get("input", {})
+                        if isinstance(inp, str):
+                            try:
+                                parsed_inp = json.loads(inp) if inp.strip() else {}
+                                inp_dict = parsed_inp if isinstance(parsed_inp, dict) else {"value": parsed_inp}
+                            except Exception:
+                                inp_dict = {}
+                        elif isinstance(inp, dict):
+                            inp_dict = inp
+                        else:
+                            inp_dict = {}
+                        tcs.append({
+                            "id": str(blk.get("id") or f"toolu_{uuid.uuid4().hex[:16]}"),
+                            "type": "function",
+                            "function": {"name": str(blk.get("name", "")), "arguments": inp_dict},
+                        })
+                amsg: dict[str, Any] = {"role": "assistant", "content": "".join(txt_parts)}
+                if think_parts:
+                    amsg["reasoning_content"] = "".join(think_parts)
+                if tcs:
+                    amsg["tool_calls"] = tcs
+                oai_msgs.append(amsg)
+            else:
+                user_parts: list[str] = []
+                emitted_tool = False
+                for blk in content:
+                    if not isinstance(blk, dict):
+                        continue
+                    bt = blk.get("type")
+                    if bt == "tool_result":
+                        trc = blk.get("content")
+                        if isinstance(trc, str):
+                            tr_txt = trc
+                        elif isinstance(trc, list):
+                            tr_txt = "\n".join(
+                                str(sb.get("text", ""))
+                                for sb in trc
+                                if isinstance(sb, dict) and sb.get("type") == "text"
+                            )
+                        elif trc is None:
+                            tr_txt = ""
+                        else:
+                            tr_txt = json.dumps(trc, ensure_ascii=False)
+                        if blk.get("is_error") and tr_txt and not tr_txt.startswith("Error:"):
+                            tr_txt = f"Error: {tr_txt}"
+                        oai_msgs.append({
+                            "role": "tool",
+                            "tool_call_id": str(blk.get("tool_use_id", "")),
+                            "content": tr_txt,
+                        })
+                        emitted_tool = True
+                    elif bt == "text":
+                        user_parts.append(str(blk.get("text", "")))
+                if user_parts or not emitted_tool:
+                    oai_msgs.append({"role": "user", "content": "\n".join(user_parts)})
+
+        oai_tools: list[dict[str, Any]] = []
+        raw_tools = req.get("tools")
+        if isinstance(raw_tools, list):
+            for t in raw_tools:
+                if not isinstance(t, dict):
+                    continue
+                tname = str(t.get("name", "")).strip()
+                if not tname:
+                    continue
+                schema = t.get("input_schema")
+                if not isinstance(schema, dict):
+                    schema = {"type": "object", "properties": {}}
+                oai_tools.append({
+                    "type": "function",
+                    "function": {
+                        "name": tname,
+                        "description": str(t.get("description", "")),
+                        "parameters": schema,
+                    },
+                })
+
+        tpl_kwargs: dict[str, Any] = {"tokenize": False, "add_generation_prompt": True}
+        think_cfg = req.get("thinking")
+        want_thinking = False
+        budget_toks = 0
+        if isinstance(think_cfg, dict):
+            ttype = str(think_cfg.get("type", "disabled")).lower()
+            want_thinking = ttype in ("enabled", "adaptive")
+            budget_toks = int(think_cfg.get("budget_tokens") or 0)
+        elif "enable_thinking" in req and req["enable_thinking"] is not None:
+            want_thinking = bool(req["enable_thinking"])
+
+        is_title_gen = _is_title_gen_request(oai_msgs, oai_tools or None)
+        if is_title_gen and not isinstance(think_cfg, dict):
+            want_thinking = False
+
+        tpl_kwargs["enable_thinking"] = want_thinking
+        if is_qwen4_native:
+            if not want_thinking:
+                tpl_kwargs["reasoning_effort"] = "off"
+            elif 0 < budget_toks <= 2048:
+                tpl_kwargs["reasoning_effort"] = "low"
+            else:
+                tpl_kwargs["reasoning_effort"] = "high"
+        if oai_tools:
+            tpl_kwargs["tools"] = oai_tools
+
+        return oai_msgs, (oai_tools if oai_tools else None), tpl_kwargs, want_thinking
+
+    @app.post("/v1/messages/count_tokens")
+    def anthropic_count_tokens(req: dict[str, Any] = Body(...)):
+        oai_msgs, _, tpl_kwargs, _ = _convert_anthropic_request(req)
+        prompt_ids, _ = _tok_chat_encode(oai_msgs, tpl_kwargs)
+        return JSONResponse({"input_tokens": len(prompt_ids)})
+
+    @app.post("/v1/messages")
+    def anthropic_messages(raw_request: Request, req: dict[str, Any] = Body(...)):
+        oai_msgs, oai_tools, tpl_kwargs, want_thinking = _convert_anthropic_request(req)
+        prompt_ids, prompt_ends_with_think = _tok_chat_encode(oai_msgs, tpl_kwargs)
+        if len(prompt_ids) >= max_ctx:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "type": "error",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": f"prompt is too long: {len(prompt_ids)} tokens >= {max_ctx} maximum",
+                    },
+                },
+            )
+        is_title_gen = _is_title_gen_request(oai_msgs, oai_tools)
+        max_tokens = _extract_max_tokens(req, 16384)
+        if is_title_gen:
+            max_tokens = min(max_tokens, 64)
+        max_tokens = max(1, min(max_tokens, max_ctx - len(prompt_ids)))
+        temp, top_p, top_k, seed, rsm_mode, presence_penalty = _extract_sampling(req)
+        stream = bool(req.get("stream", False))
+        stop_seqs = [str(s) for s in (req.get("stop_sequences") or []) if isinstance(s, str) and s]
+        cache_salt_u64 = _hash_cache_salt(req)
+        msg_id = f"msg_{uuid.uuid4().hex[:24]}"
+        model_out = str(req.get("model") or served_model_name)
+        req_priority = 1 if is_title_gen else 0
+        req_yield_ms = 50.0 if is_title_gen else 0.0
+        chat_flags = 2 if str(tpl_kwargs.get("reasoning_effort", "")).lower() == "low" else 0
+
+        if not stream:
+            gen_ids: list[int] = []
+            stats: dict[str, Any] = {}
+            for tid, st in stream_ipc_tokens(
+                prompt_ids, max_tokens, temp, top_p, top_k, seed, rsm_mode,
+                priority=req_priority, yield_ms=req_yield_ms, presence_penalty=presence_penalty,
+                req_eos_id=eos_id, cache_salt_u64=cache_salt_u64, flags=chat_flags,
+            ):
+                if tid < 0:
+                    stats = st or {}
+                else:
+                    gen_ids.append(tid)
+            metrics.record(len(prompt_ids), len(gen_ids), stats, saw_batch=bool(stats.get("saw_batch", False)))
+            reasoning, content_raw = _split_qwen3_reasoning(gen_ids, prompt_ends_with_think, preserve_tool_tags=bool(oai_tools))
+            content_clean, tool_calls = _parse_tool_calls(content_raw, oai_tools)
+
+            matched_stop: str | None = None
+            if stop_seqs and content_clean:
+                best_pos: int | None = None
+                for ss in stop_seqs:
+                    p = content_clean.find(ss)
+                    if p != -1 and (best_pos is None or p < best_pos):
+                        best_pos = p
+                        matched_stop = ss
+                if best_pos is not None:
+                    content_clean = content_clean[:best_pos]
+
+            blocks: list[dict[str, Any]] = []
+            if want_thinking and reasoning:
+                blocks.append({"type": "thinking", "thinking": reasoning, "signature": "aldrise-qwen4-local"})
+            if content_clean or (not blocks and not tool_calls):
+                blocks.append({"type": "text", "text": content_clean or ""})
+            if tool_calls:
+                for idx_tc, tc in enumerate(tool_calls):
+                    fn = tc.get("function", {})
+                    raw_args = fn.get("arguments", "{}")
+                    if isinstance(raw_args, str):
+                        try:
+                            inp_obj = json.loads(raw_args) if raw_args.strip() else {}
+                        except Exception:
+                            inp_obj = {}
+                    elif isinstance(raw_args, dict):
+                        inp_obj = raw_args
+                    else:
+                        inp_obj = {}
+                    blocks.append({
+                        "type": "tool_use",
+                        "id": f"toolu_{uuid.uuid4().hex[:20]}_{idx_tc}",
+                        "name": str(fn.get("name", "")),
+                        "input": inp_obj if isinstance(inp_obj, dict) else {"value": inp_obj},
+                    })
+
+            hit_eos = bool(gen_ids and gen_ids[-1] in (eos_id, 248044, 248046))
+            if tool_calls:
+                stop_reason = "tool_use"
+            elif matched_stop is not None:
+                stop_reason = "stop_sequence"
+            elif hit_eos:
+                stop_reason = "end_turn"
+            else:
+                stop_reason = "max_tokens"
+
+            cache_hits = min(len(prompt_ids), max(0, int(stats.get("prefix_hits", 0))))
+            return JSONResponse({
+                "id": msg_id,
+                "type": "message",
+                "role": "assistant",
+                "model": model_out,
+                "content": blocks,
+                "stop_reason": stop_reason,
+                "stop_sequence": matched_stop,
+                "usage": {
+                    "input_tokens": max(0, len(prompt_ids) - cache_hits),
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": cache_hits,
+                    "output_tokens": len(gen_ids),
+                },
+            })
+
+        async def anthropic_sse_gen():
+            def _ev(ev_name: str, payload_obj: dict[str, Any]) -> str:
+                return f"event: {ev_name}\ndata: {json.dumps(payload_obj, ensure_ascii=False)}\n\n"
+
+            yield _ev("message_start", {
+                "type": "message_start",
+                "message": {
+                    "id": msg_id,
+                    "type": "message",
+                    "role": "assistant",
+                    "model": model_out,
+                    "content": [],
+                    "stop_reason": None,
+                    "stop_sequence": None,
+                    "usage": {
+                        "input_tokens": len(prompt_ids),
+                        "cache_creation_input_tokens": 0,
+                        "cache_read_input_tokens": 0,
+                        "output_tokens": 0,
+                    },
+                },
+            })
+
+            gen_ids: list[int] = []
+            in_think = prompt_ends_with_think
+            utf8_buf: list[int] = []
+            tc_utf8_buf: list[int] = []
+            stop_set = (eos_id, 248044, 248046)
+
+            # Block lifecycle state: None | "thinking" | "text" | "tool_use"
+            open_blk_kind: str | None = None
+            open_blk_idx: int = -1
+            next_blk_idx: int = 0
+            saw_tool_use = False
+            matched_stop: str | None = None
+            text_accum = ""
+
+            class _AnthropicToolStreamer(_IncrementalToolStreamer):
+                def _make_tc_start_sse(self_tc, fname: str) -> str:
+                    nonlocal open_blk_kind, open_blk_idx, next_blk_idx, saw_tool_use
+                    frames_s: list[str] = []
+                    if open_blk_kind == "thinking":
+                        frames_s.append(_ev("content_block_delta", {
+                            "type": "content_block_delta", "index": open_blk_idx,
+                            "delta": {"type": "signature_delta", "signature": "aldrise-qwen4-local"},
+                        }))
+                        frames_s.append(_ev("content_block_stop", {"type": "content_block_stop", "index": open_blk_idx}))
+                    elif open_blk_kind in ("text", "tool_use"):
+                        frames_s.append(_ev("content_block_stop", {"type": "content_block_stop", "index": open_blk_idx}))
+                    open_blk_idx = next_blk_idx
+                    next_blk_idx += 1
+                    open_blk_kind = "tool_use"
+                    saw_tool_use = True
+                    call_id = f"toolu_{uuid.uuid4().hex[:20]}_{self_tc.tc_index}"
+                    frames_s.append(_ev("content_block_start", {
+                        "type": "content_block_start",
+                        "index": open_blk_idx,
+                        "content_block": {"type": "tool_use", "id": call_id, "name": fname, "input": {}},
+                    }))
+                    return "".join(frames_s)
+
+                def _make_tc_args_sse(self_tc, args_delta: str) -> str:
+                    if not args_delta or open_blk_kind != "tool_use":
+                        return ""
+                    return _ev("content_block_delta", {
+                        "type": "content_block_delta",
+                        "index": open_blk_idx,
+                        "delta": {"type": "input_json_delta", "partial_json": args_delta},
+                    })
+
+                def _make_content_fallback_sse(self_tc, text_delta: str) -> str:
+                    return "".join(_emit_piece(text_delta, False))
+
+            tc_streamer = _AnthropicToolStreamer(oai_tools, msg_id, int(time.time()), model_out) if oai_tools else None
+
+            def _close_open_block() -> list[str]:
+                nonlocal open_blk_kind, open_blk_idx
+                if open_blk_kind is None:
+                    return []
+                out_f: list[str] = []
+                if open_blk_kind == "thinking":
+                    out_f.append(_ev("content_block_delta", {
+                        "type": "content_block_delta", "index": open_blk_idx,
+                        "delta": {"type": "signature_delta", "signature": "aldrise-qwen4-local"},
+                    }))
+                out_f.append(_ev("content_block_stop", {"type": "content_block_stop", "index": open_blk_idx}))
+                open_blk_kind = None
+                return out_f
+
+            def _emit_piece(piece: str, is_think_phase: bool) -> list[str]:
+                nonlocal open_blk_kind, open_blk_idx, next_blk_idx, text_accum, matched_stop
+                if not piece:
+                    return []
+                if is_think_phase and not want_thinking:
+                    return []
+                target_kind = "thinking" if is_think_phase else "text"
+                if not is_think_phase and stop_seqs:
+                    text_accum += piece
+                    for ss in stop_seqs:
+                        p = text_accum.find(ss)
+                        if p != -1:
+                            matched_stop = ss
+                            keep_len = max(0, len(piece) - (len(text_accum) - p))
+                            piece = piece[:keep_len]
+                            break
+                if not piece:
+                    return []
+                out_f: list[str] = []
+                if open_blk_kind != target_kind:
+                    out_f.extend(_close_open_block())
+                    open_blk_idx = next_blk_idx
+                    next_blk_idx += 1
+                    open_blk_kind = target_kind
+                    blk_init = {"type": "thinking", "thinking": ""} if is_think_phase else {"type": "text", "text": ""}
+                    out_f.append(_ev("content_block_start", {
+                        "type": "content_block_start", "index": open_blk_idx, "content_block": blk_init,
+                    }))
+                delta_obj = {"type": "thinking_delta", "thinking": piece} if is_think_phase else {"type": "text_delta", "text": piece}
+                out_f.append(_ev("content_block_delta", {
+                    "type": "content_block_delta", "index": open_blk_idx, "delta": delta_obj,
+                }))
+                return out_f
+
+            def _decode_utf8(buf: list[int], force: bool = False) -> list[str]:
+                if not buf:
+                    return []
+                s_out = _tok_decode(buf, skip_special_tokens=True)
+                if not force and s_out.endswith("\ufffd") and len(buf) < 6:
+                    return []
+                buf.clear()
+                return [s_out] if s_out else []
+
+            def _flush_utf8(force: bool = False) -> list[str]:
+                frames: list[str] = []
+                for s in _decode_utf8(utf8_buf, force=force):
+                    frames.extend(_emit_piece(s, in_think))
+                return frames
+
+            def _flush_tc(force: bool = False) -> list[str]:
+                if tc_streamer is None:
+                    return []
+                frames: list[str] = []
+                for s in _decode_utf8(tc_utf8_buf, force=force):
+                    for f in tc_streamer.feed_text(s):
+                        if f:
+                            frames.append(f)
+                return frames
+
+            async for code, payload in stream_ipc_token_batches_async(
+                raw_request, prompt_ids, max_tokens, temp, top_p, top_k, seed, rsm_mode,
+                priority=req_priority, yield_ms=req_yield_ms, presence_penalty=presence_penalty,
+                req_eos_id=eos_id, cache_salt_u64=cache_salt_u64, flags=chat_flags,
+            ):
+                if code < 0:
+                    for frm in _flush_utf8(force=True):
+                        yield frm
+                    for frm in _flush_tc(force=True):
+                        yield frm
+                    stats = payload or {}
+                    metrics.record(len(prompt_ids), len(gen_ids), stats, saw_batch=bool(stats.get("saw_batch", False)))
+                    hit_eos = bool(gen_ids and gen_ids[-1] in stop_set)
+                    if tc_streamer is not None:
+                        tc_end_frames, tc_all_clean, tc_fb = tc_streamer.finish()
+                        for frm in tc_end_frames:
+                            if frm:
+                                yield frm
+                        if tc_streamer.started_calls == 0 and tc_fb:
+                            for frm in _emit_piece(tc_fb, False):
+                                yield frm
+                        if tc_all_clean and hit_eos:
+                            saw_tool_use = True
+                    if next_blk_idx == 0:
+                        yield _ev("content_block_start", {
+                            "type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""},
+                        })
+                        yield _ev("content_block_stop", {"type": "content_block_stop", "index": 0})
+                    else:
+                        for frm in _close_open_block():
+                            yield frm
+
+                    if saw_tool_use:
+                        stop_reason = "tool_use"
+                    elif matched_stop is not None:
+                        stop_reason = "stop_sequence"
+                    elif hit_eos:
+                        stop_reason = "end_turn"
+                    else:
+                        stop_reason = "max_tokens"
+
+                    cache_hits = min(len(prompt_ids), max(0, int(stats.get("prefix_hits", 0))))
+                    yield _ev("message_delta", {
+                        "type": "message_delta",
+                        "delta": {"stop_reason": stop_reason, "stop_sequence": matched_stop},
+                        "usage": {
+                            "output_tokens": len(gen_ids),
+                            "cache_read_input_tokens": cache_hits,
+                        },
+                    })
+                    yield _ev("message_stop", {"type": "message_stop"})
+                    break
+
+                for tid in payload:
+                    if matched_stop is not None:
+                        break
+                    gen_ids.append(tid)
+                    if tc_streamer is not None and tc_streamer.in_block:
+                        if tid == tool_call_end_id:
+                            for frm in _flush_tc(force=True):
+                                yield frm
+                            for frm in tc_streamer.end_block():
+                                if frm:
+                                    yield frm
+                            for frm in _close_open_block():
+                                yield frm
+                            continue
+                        if tid in stop_set:
+                            for frm in _flush_tc(force=True):
+                                yield frm
+                            continue
+                        tc_utf8_buf.append(tid)
+                        continue
+                    if tid == think_start_id:
+                        for frm in _flush_utf8(force=True):
+                            yield frm
+                        in_think = True
+                        continue
+                    if tid == think_end_id:
+                        for frm in _flush_utf8(force=True):
+                            yield frm
+                        in_think = False
+                        continue
+                    if not in_think and tc_streamer is not None and tid == tool_call_start_id:
+                        for frm in _flush_utf8(force=True):
+                            yield frm
+                        for frm in _close_open_block():
+                            yield frm
+                        tc_streamer.start_block()
+                        continue
+                    if tid not in stop_set:
+                        utf8_buf.append(tid)
+                for frm in _flush_utf8():
+                    yield frm
+                for frm in _flush_tc():
+                    yield frm
+
+        return StreamingResponse(anthropic_sse_gen(), media_type="text/event-stream")
+
     return app
 
 

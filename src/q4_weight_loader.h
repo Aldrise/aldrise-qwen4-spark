@@ -43,6 +43,7 @@ struct LoadOptions {
     std::string moe_tail_qtip_w2_path = "";  // Multi-Copy Mipmap Tail QTIP W2 (e.g. MIP-1 2.68b or MIP-2 Trellis 2.03b)
     std::string moe_2bit_path = "";     // ALDRISE-LOD Bit-LOD: Packed 2.0-bit Lloyd-Max Had-64 Cholesky-LDLQ routed MoE!
     std::string lod_patch_path = "";    // ALDRISE-LOD Unified Patch: Folded Shared-Expert LoRA + Distilled Routers + Half-MoE skip!
+    bool disagg_nvfp4_prefill = false;  // Wave A3: Keep native NVFP4 MoE weights resident in unified RAM for 479-TFLOPS mxf4nvf4 prefill alongside 3.25-bpw QTIP decode!
     bool lm_pass1_1bit = false;       // Tiered 32K+384spec 3-bit Hot + 1.008-bit Cold Had-32 Pass-1 lm_head + Exact BF16 refine
     bool lm_pass1_nvfp4 = false;      // NVFP4 Pass-1 lm_head + Exact BF16 refine
     std::string lm_hot_vocab_path = "";

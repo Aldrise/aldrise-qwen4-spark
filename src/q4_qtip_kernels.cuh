@@ -1678,10 +1678,13 @@ moe_qtip_stage2_tc_k(
 //   - 4 warps split N (128 gate+up cols/CTA) and cooperatively load 1 shared s_X[64][68]
 //     (4x fewer global X gathers, 2x fewer HYB-2048 LUT decodes, 0 cross-warp reductions!)
 // ============================================================================
+#ifndef Q4_MOE_PF_TILE_DEFINED
+#define Q4_MOE_PF_TILE_DEFINED
 struct MoePfTile {
     int32_t aidx;
     int32_t c0;
 };
+#endif
 
 template <int M_TILE = 64>
 __global__ void moe_build_pf_tiles_k(
