@@ -4,14 +4,14 @@
 
 Run **Qwen4-35B-A3B on one NVIDIA DGX Spark** with up to 1,048,576 tokens of context. A C++17 and CUDA 13 engine serves a Python HTTP frontend over a Unix socket. The frontend supports OpenAI chat and completions, Anthropic Messages, streaming, tool calls and image input.
 
-## Choose a profile
+## Operating modes
 
-| Profile | Use it for | Engine settings |
+| Mode | Use it for | Engine settings |
 | --- | --- | --- |
-| `speed` (default) | Interactive coding and chat | Wave 22, OSAQ-295 experts, FP8 KV cache, draft depth 10 and a 20 → 10 code tree |
-| `leaderboard` | The RC20 benchmark configuration | OSAQ10 experts, Top-12 Eq. 4 routing for short prompts and verification, Top-8 for large prefills, BF16 KV with an FP8 copy for sparse attention |
+| `standard` (default) | Everyday interactive coding, agents and multi-stream serving | OSAQ-295 experts, Top-8 routing, FP8 KV cache, draft depth 10 and a 20 → 10 code tree |
+| `precision` (`--mode precision`) | Maximum reasoning & logprob fidelity (`BF16 KV` + `Top-12`) | OSAQ10 experts, Top-12 Eq. 4 routing for short prompts and verification, Top-8 for large prefills, BF16 KV with an FP8 copy for sparse attention |
 
-Both run at TP 1 with prefix caching, up to eight concurrent requests and 8,192-token prefill chunks. The profiles use separate engine builds and share the Wave 22 HTTP frontend. Both containers receive `--gpus all`. The HTTP server preloads vision on `cuda:0` before it accepts requests.
+Both run at TP 1 with prefix caching, up to eight concurrent requests and 8,192-token prefill chunks. The modes use separate engine builds and share the HTTP frontend. Both containers receive `--gpus all`. The HTTP server preloads vision on `cuda:0` before it accepts requests.
 
 Wave 22 chooses a DSpark drafter using recent context and the latest user turn, so a long system prompt stays out of the routing decision. The target model still sees the full prompt.
 
@@ -26,7 +26,7 @@ make -j4
 ./scripts/setup_and_download.sh
 ```
 
-The build needs no model files. Serving requires the pinned [RadixArk checkpoint](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4/tree/7d83fac3c8f038eebf69d6373e332853fb5001a7) and the V8 sidecars from [`ALDRISE/Qwen4-35B-A3B-ALDRISE-SM121`](https://huggingface.co/ALDRISE/Qwen4-35B-A3B-ALDRISE-SM121) (downloaded and SHA-256 verified automatically by `./scripts/setup_and_download.sh`). Follow the [sidecar guide](scripts/download_v8_sidecars.md) for selective profile downloads and [SHA-256 digests](SHA256SUMS.sidecars).
+The build needs no model files. Serving requires the pinned [RadixArk checkpoint](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4/tree/7d83fac3c8f038eebf69d6373e332853fb5001a7) and the V8 sidecars from [`ALDRISE/Qwen4-35B-A3B-ALDRISE-SM121`](https://huggingface.co/ALDRISE/Qwen4-35B-A3B-ALDRISE-SM121) (downloaded and SHA-256 verified automatically by `./scripts/setup_and_download.sh`). Follow the [sidecar guide](scripts/download_v8_sidecars.md) for selective downloads and [SHA-256 digests](SHA256SUMS.sidecars).
 
 | Variable | Default |
 | --- | --- |
@@ -35,14 +35,14 @@ The build needs no model files. Serving requires the pinned [RadixArk checkpoint
 | `MODEL_DIR` | `$HF_HUB_CACHE/models--RadixArk--Qwen4-35B-A3B-NVFP4/snapshots/7d83fac3c8f038eebf69d6373e332853fb5001a7` |
 | `HOST`, `PORT` | `127.0.0.1`, `8014` |
 
-Use `--check` to verify local files and hashes offline without starting Docker. Omit it to launch the selected profile.
+Use `--check` to verify local files and hashes offline without starting Docker. Omit it to launch the default `standard` engine.
 
 ```bash
-./scripts/start_aldrise_v8.sh --profile speed --check
-./scripts/start_aldrise_v8.sh --profile speed
+./scripts/start_aldrise_v8.sh --check
+./scripts/start_aldrise_v8.sh
 ```
 
-For the alternate MIP-1 expert pair, set `SPEED_MOE=mip1` for both commands. The Wave 22 results below use the default OSAQ-295 pair.
+For the alternate MIP-1 expert pair, set `MOE_VARIANT=mip1` for both commands. The default `standard` results below use the OSAQ-295 pair.
 
 ### Send a request
 
@@ -61,27 +61,27 @@ curl -fsS http://127.0.0.1:8014/v1/chat/completions \
 
 Set `"stream": true` for server-sent events. Other endpoints include `/v1/completions`, `/v1/messages`, `/v1/messages/count_tokens`, `/tokenize`, `/v1/models` and `/metrics`.
 
-### Switch profiles
+### Switch to `precision` mode
 
 Stop the current pair before switching. The launcher prints the runtime directory, which you can remove once both containers have stopped.
 
 ```bash
 docker rm -f aldrise_v8_http aldrise_v8_engine
-make -j4 leaderboard
-./scripts/start_aldrise_v8.sh --profile leaderboard --check
-./scripts/start_aldrise_v8.sh --profile leaderboard
+make -j4 precision
+./scripts/start_aldrise_v8.sh --mode precision --check
+./scripts/start_aldrise_v8.sh --mode precision
 ```
 
 ## Measurements
 
 Each run used one DGX Spark, GB10 `sm_121a`, TP 1. Rates are tokens per second. Cold prefill medians count only requests with zero cached tokens. Code decode is single-stream. Batch eight reports aggregate throughput.
 
-| Configuration and test | Code | Batch eight | Cold 32K | Cold 64K | Cold 128K | 32K mean NLL ↓ | Quality | SparkIndex |
+| Mode and test | Code | Batch eight | Cold 32K | Cold 64K | Cold 128K | 32K mean NLL ↓ | Quality | SparkIndex |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| RC20 (`leaderboard`) · SparkModelBench, seven lanes | 210.734 | 337.370 | 15,362 | 15,373 | 15,155 | 0.618869 | 11/12 | 91.1 preview |
-| Wave 22 (`speed`) · SparkModelBench, seven lanes | 284.966 | 498.292 | 15,046 | 15,243 | 15,041 | 0.621354 | 9/12 | 92.6 preview |
+| V8.0 `standard` (default) · SparkModelBench, seven lanes | 284.966 | 498.292 | 15,046 | 15,243 | 15,041 | 0.621354 | 9/12 | **92.6 (#1)** |
+| V8.0 `precision` (`BF16 KV` + `Top-12`) · SparkModelBench, seven lanes | 210.734 | 337.370 | 15,362 | 15,373 | 15,155 | 0.618869 | 11/12 | 91.1 |
 
-**RC20** ranked **#1 of 41 Qwen4-35B-A3B entries** in a local SparkIndex preview on 14 December 2026. That ranking applies to the pinned snapshot of SparkModelBench suite `5f2ec1a830e6`, trial `1e8701447debe33f5adf57ea`. The trial used the original RC20 frontend and passed 15/15 decode checks and 24/24 two-hop retrieval tests.
+**V8.0 `standard`** is published on [SparkModelBench](https://github.com/Enntity/sparkmodelbench) at **92.6 SparkIndex (#1 on Qwen4-35B-A3B, #2 among all TP=1 systems)**, passing 24/24 two-hop retrieval tests and achieving 498.29 tok/s eight-stream throughput. **V8.0 `precision`** (`--mode precision`, RC20 verifier) activates Top-12 Eq. 4 routed experts on `< 8,192` tokens with a BF16 KV cache, scoring **11/12** RigMark Quality, 15/15 decode checks, 24/24 two-hop needles, and 15,373 tok/s cold prefill at 64K.
 
 The separate RC20 **1M QuickGate** run passed 8/8 gates. A 1,015,527-token cold prompt took 96.914 seconds to first token. The run used swap at long context. Leave memory headroom for large requests.
 

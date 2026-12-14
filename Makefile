@@ -52,7 +52,8 @@ clean:
 
 .PHONY: all rdma clean
 
-# RC20 is a separate verifier. Keep its headers and intermediates isolated.
-.PHONY: leaderboard
-leaderboard:
-	$(MAKE) -C profiles/leaderboard BUILD_DIR="$(abspath $(BUILD_DIR))/leaderboard"
+# Optional BF16-KV + Top-12 Eq. 4 precision verifier (isolated headers/intermediates).
+.PHONY: precision leaderboard
+precision:
+	$(MAKE) -C modes/precision BUILD_DIR="$(abspath $(BUILD_DIR))/precision"
+leaderboard: precision

@@ -3,12 +3,12 @@
 set -euo pipefail
 repo=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 fail() { echo "ALDRISE: $*" >&2; exit 1; }
-usage() { echo 'Usage: scripts/start_aldrise_v8.sh [--profile speed|leaderboard] [--check]'; }
-profile=speed
+usage() { echo 'Usage: scripts/start_aldrise_v8.sh [--mode standard|precision] [--check]'; }
+mode=standard
 check=0
 while (($#)); do
   case $1 in
-    --profile) (($# >= 2)) || fail "Missing profile"; profile=$2; shift 2 ;;
+    --mode|--profile) (($# >= 2)) || fail "Missing mode"; mode=$2; shift 2 ;;
     --check) check=1; shift ;;
     --help|-h) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
@@ -19,14 +19,15 @@ cpp=/cal/aldrise_q4_dspark24_v20_deep_98k_q3
 web=/cal/aldrise_q4_dspark24_v20_webpy_98k_q3
 text=/cal/aldrise_q4_dspark24_v20_think_98k_q3
 go=/cal/aldrise_q4_dspark24_v20_go_98k_q3
-case $profile in
-  speed)
+case $mode in
+  standard|default|speed)
+    mode=standard
     bin=$repo/build
     envfile=$repo/unified_decode.env
-    case ${SPEED_MOE:-osaq295} in
+    case ${MOE_VARIANT:-${SPEED_MOE:-osaq295}} in
       osaq295) w13=q4_qtip_w13_osaq295_tp1.bin; w2=q4_qtip_w2_osaq295_tp1.bin ;;
       mip1) w13=q4_qtip_w13_mip1_266b_tp1.bin; w2=q4_qtip_w2_mip1_268b_tp1.bin ;;
-      *) fail 'SPEED_MOE must be osaq295 or mip1' ;;
+      *) fail 'MOE_VARIANT must be osaq295 or mip1' ;;
     esac
     # D=10 and 20 -> 10 come from Q4_W22_DEPTHS and Q4_W16_TRIALS.
     policy=(--prefix-cache --kv-dtype fp8 --dense-qtip-keep-out 0
@@ -35,18 +36,19 @@ case $profile in
       --dspark-pool "cpp=$cpp,web=$web,py=$web,prose=$text,go=$go" --tree-m 16
       --sam-graft-min-match 3 --template-sam-bypass-run 10 --template-sam-bypass-m 24)
     ;;
-  leaderboard)
-    bin=$repo/build/leaderboard
-    envfile=$repo/profiles/leaderboard/engine.env
+  precision|leaderboard)
+    mode=precision
+    bin=$repo/build/precision
+    envfile=$repo/modes/precision/engine.env
     w13=q4_qtip_w13_w21_osaq10_tp1.bin
     w2=q4_qtip_w2_w21_osaq10_tp1.bin
-    # RC20 enables the prefix cache by default and accepts only the negative switch.
+    # Enables the prefix cache by default and accepts only the negative switch.
     policy=(--moe-short-topk 12 --kv-dtype bf16 --dense-qtip-keep-out 4
       --v8-tree-fill 0 --v8-cascade 0 --draft-temp-cap 0.50 --dspark16-dir "$text"
       --dspark-pool "prose=$text,cpp=$cpp,py=$web,go=$go,web=$web" --tree-m 24
       --sam-adaptive --template-sam-bypass-run 18 --template-sam-bypass-m 48)
     ;;
-  *) fail "Unknown profile $profile" ;;
+  *) fail "Unknown mode $mode" ;;
 esac
 
 host=${HOST:-127.0.0.1}
@@ -65,9 +67,9 @@ else
   mount=$snapshot
   model=/hf
 fi
-[[ -s $bin/q4_engine && -s $bin/libdual_sam_v2.so ]] || fail "Build the $profile profile first"
+[[ -s $bin/q4_engine && -s $bin/libdual_sam_v2.so ]] || fail "Build the $mode engine first"
 [[ -s $envfile && -s $repo/server/server_ipc.py ]] || fail 'Incomplete checkout'
-python3 -B "$repo/scripts/check_v8_assets.py" "$profile" "$w13" "$w2" "$cal" "$mount" "$snapshot"
+python3 -B "$repo/scripts/check_v8_assets.py" "$mode" "$w13" "$w2" "$cal" "$mount" "$snapshot"
 if ((check)); then exit 0; fi
 
 # No process or container is replaced. On startup failure remove only our own IDs.
@@ -136,7 +138,7 @@ done
 docker logs "$engine_id" > "$runtime/engine-start.log" 2>&1
 grep -F 'DSpark pool active: 4' "$runtime/engine-start.log"
 grep -F 'scratch_rows=8192' "$runtime/engine-start.log"
-if [[ $profile == leaderboard ]]; then
+if [[ $mode == precision ]]; then
   for stamp in 'Top-12 Eq.4 index mode=2' 'all phases 24->14->10' \
                'W11 FP8 QSA at M>=8192, BF16 KV' 'deferred PF128 shared gate 1'; do
     grep -F "$stamp" "$runtime/engine-start.log"
@@ -152,7 +154,7 @@ for ((n=0; n<180; n++)); do
     docker logs "$http_id" > "$runtime/http-start.log" 2>&1
     grep -F 'Preloaded Qwen4ExpVisionModel on cuda:0' "$runtime/http-start.log"
     trap - EXIT INT TERM
-    echo "ALDRISE $profile ready at http://$probe:$port/v1"
+    echo "ALDRISE V8.0 ($mode) ready at http://$probe:$port/v1"
     exit 0
   fi
   sleep 1

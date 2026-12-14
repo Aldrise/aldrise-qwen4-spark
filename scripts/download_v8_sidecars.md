@@ -23,15 +23,15 @@ Obtain the V8 sidecars from [`ALDRISE/Qwen4-35B-A3B-ALDRISE-SM121`](https://hugg
 ./scripts/setup_and_download.sh
 ```
 
-## Choose a profile
+## Operating modes
 
-All profiles use the shared files and four specialist directories below. Add the corresponding files for one row. Keep each pair of routed-expert weights together.
+Both modes use the shared files and four specialist directories below. Add the corresponding files for one row. Keep each pair of routed-expert weights together.
 
-| Profile | Sidecar size | Routed experts | Other profile files |
+| Mode | Sidecar size | Routed experts | Mode-specific files |
 | --- | ---: | --- | --- |
-| `speed` (default) | 34.28 GiB | `q4_qtip_w13_osaq295_tp1.bin`, `q4_qtip_w2_osaq295_tp1.bin` | Speed files |
-| `speed` with `SPEED_MOE=mip1` | 33.40 GiB | `q4_qtip_w13_mip1_266b_tp1.bin`, `q4_qtip_w2_mip1_268b_tp1.bin` | Speed files |
-| `leaderboard` | 34.56 GiB | `q4_qtip_w13_w21_osaq10_tp1.bin`, `q4_qtip_w2_w21_osaq10_tp1.bin` | `poe.f32`, `wide.f32` |
+| `standard` (default) | 34.28 GiB | `q4_qtip_w13_osaq295_tp1.bin`, `q4_qtip_w2_osaq295_tp1.bin` | Standard files |
+| `standard` with `MOE_VARIANT=mip1` | 33.40 GiB | `q4_qtip_w13_mip1_266b_tp1.bin`, `q4_qtip_w2_mip1_268b_tp1.bin` | Standard files |
+| `precision` (`--mode precision`) | 34.56 GiB | `q4_qtip_w13_w21_osaq10_tp1.bin`, `q4_qtip_w2_w21_osaq10_tp1.bin` | `poe.f32`, `wide.f32` |
 
 **Shared files**
 
@@ -56,7 +56,7 @@ q4_dspark16_markov_int8.bin
 vocab_q4_dspark_98304.bin
 ```
 
-**Speed files**
+**Standard files**
 
 ```text
 q4_lm_cert_pca32.bin
@@ -74,12 +74,12 @@ manifest="$PWD/SHA256SUMS.sidecars"
 (cd "$QUANT_CAL" && sha256sum --strict -c "$manifest")
 ```
 
-For a single profile, run the corresponding command after `make -j4` for speed or `make -j4 leaderboard` for RC20. These checks start no service.
+For a single mode, run the corresponding command after `make -j4` (default `standard`) or `make -j4 precision`. These checks start no service.
 
 ```bash
-./scripts/start_aldrise_v8.sh --profile speed --check
-SPEED_MOE=mip1 ./scripts/start_aldrise_v8.sh --profile speed --check
-./scripts/start_aldrise_v8.sh --profile leaderboard --check
+./scripts/start_aldrise_v8.sh --check
+MOE_VARIANT=mip1 ./scripts/start_aldrise_v8.sh --check
+./scripts/start_aldrise_v8.sh --mode precision --check
 ```
 
 If a digest fails, replace the named file with the matching V8 artifact and repeat the check. Regenerating the manifest would discard the release integrity check.

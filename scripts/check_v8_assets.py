@@ -13,17 +13,17 @@ def check_file(root, path):
         file.read(1)
 
 
-def selected_files(profile, w13, w2):
+def selected_files(mode, w13, w2):
     files = ["q4_ple_4bit_tp1.bin", "q4_dense_qtip_allk7_tp1.bin", "vocab_q4_32768_hot.bin",
              "q4_lt_algos_sm121.bin", "q4_slot_sam_corpus_v4_clean.ssam3", "spancast_v28.tc3",
              "models/mix5_fp16.bin", "models/mix13_fp16.bin", w13, w2]
-    if profile == "speed":
+    if mode in ("standard", "default", "speed"):
         files.extend(["q4_lm_cert_pca32.bin", "models/mix12.bin", "models/mix12_longcode_fp16.bin",
                       "models/mix16.bin"])
-    elif profile == "leaderboard":
+    elif mode in ("precision", "leaderboard"):
         files.extend(["poe.f32", "wide.f32"])
     else:
-        raise ValueError(f"Unknown profile {profile}")
+        raise ValueError(f"Unknown mode {mode}")
     for domain in ("deep", "think", "webpy", "go"):
         files.extend(f"aldrise_q4_dspark24_v20_{domain}_98k_q3/{file}" for file in (
             "config.json", "model.safetensors", "vocab_q4_dspark_98304.bin",
