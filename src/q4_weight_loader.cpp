@@ -3,6 +3,7 @@
 // and RadixArk/Qwen4-35B-A3B-Dflash2 (5L GQA-8 SWA-2048, BF16/FP8/NVFP4/3-bit).
 
 #include "q4_weight_loader.h"
+#include "q4_lm_cert_pca32_format.h"
 #include "include/dense_qtip_loader.h"
 #include "qtip_moe_loader.h"
 #include "include/q4_hc_qtip_loader.h"
@@ -19,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <thread>
@@ -28,6 +30,20 @@
 namespace q4_eng {
 
 namespace {
+
+// Create the writable loader cache directory (running UID) and report failures
+// instead of silently dropping every cache write.
+static bool wl_ensure_cache_dir(const std::string& dir) {
+    if (dir.empty()) return true;
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec && !std::filesystem::is_directory(dir)) {
+        fprintf(stderr, "[q4_weight_loader] WARNING: cannot create cache dir '%s': %s (cache writes disabled)\n",
+                dir.c_str(), ec.message().c_str());
+        return false;
+    }
+    return true;
+}
 
 #define WL_CUDA_CHECK(call) do { \
     cudaError_t _e = (call); \
@@ -42,6 +58,14 @@ static inline float bf16_to_f32_host(uint16_t bits) {
     float f;
     memcpy(&f, &u, sizeof(f));
     return f;
+}
+
+static inline uint16_t f32_to_bf16_rn_host(float f) {
+    uint32_t u;
+    memcpy(&u, &f, sizeof(u));
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FC0u;
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
 }
 
 static inline uint8_t f32_to_fp8_e4m3_host(float x) {
@@ -715,6 +739,13 @@ static bool load_hyper_conn(
         std::vector<__half> rs_up(Q4Plan::HC_HIDDEN);
         if (!hc_qtip->load_proj(qtip_blk, qtip_dn_slot, q_dn.data(), rs_dn.data()) ||
             !hc_qtip->load_proj(qtip_blk, qtip_up_slot, q_up.data(), rs_up.data())) return false;
+        hc.w6_hc = (kb_dn==7 && kb_up==7) ? w6hc::mode() : 0;
+        if (hc.w6_hc) {
+            w6hc::convert(q_dn,hc_qtip->lut_hyb2048(),8192,hc.w6_hc);
+            w6hc::convert(q_up,hc_qtip->lut_hyb2048(),256,hc.w6_hc);
+            if (qtip_blk==40) fprintf(stderr,"[W6_HC] mode=%d K7 replacement per matrix=%zu bytes\n",
+                                      hc.w6_hc,q_dn.size()*sizeof(uint4));
+        }
         if (!gpu_alloc_copy(&hc.w_down_qtip_q,  q_dn.data(),  q_dn.size(),  total_bytes)) return false;
         if (!gpu_alloc_copy(&hc.w_down_qtip_rs, rs_dn.data(), rs_dn.size(), total_bytes)) return false;
         if (!gpu_alloc_copy(&hc.w_up_qtip_q,    q_up.data(),  q_up.size(),  total_bytes)) return false;
@@ -731,7 +762,7 @@ static void free_hc(HyperConnWeights& hc) {
     f(hc.w_down_fp8); f(hc.w_up_fp8);
     f(hc.w_down_q); f(hc.w_down_s); f(hc.w_up_q); f(hc.w_up_s);
     f(hc.w_down_qtip_q); f(hc.w_down_qtip_rs); f(hc.w_up_qtip_q); f(hc.w_up_qtip_rs);
-    hc.w_down_qtip_bits = 0; hc.w_up_qtip_bits = 0;
+    hc.w6_hc = 0; hc.w_down_qtip_bits = 0; hc.w_up_qtip_bits = 0;
 }
 
 static uint64_t fnv1a_bytes(const void* data, size_t nbytes) {
@@ -775,6 +806,8 @@ void TargetModelWeights::free_all() {
     f(lm_head_bf16); has_lm_head_bf16 = false;
     f(lm_head_fp8);
     f(lm_head_q); f(lm_head_s);
+    f(lm_cert_v_bf16); f(lm_cert_c_bf16); f(lm_cert_c_fp8); f(lm_cert_c_sc_f32); f(lm_cert_r_f32); f(lm_cert_r_fp8_f32);
+    has_lm_cert_pca32 = false;
     f(lm_head_q3_hot); f(lm_head_s3_hot);
     f(lm_head_q1); f(lm_head_rs1);
     f(lm_head_hot_ids); f(lm_head_cold_ids);
@@ -838,10 +871,17 @@ void DrafterModelWeights::free_all() {
     f(fc_w); f(fc_w_fp8); f(fc_w_q); f(fc_w_s); f(fc_w_q3); f(fc_w_s3);
     f(hidden_norm_w); f(norm_w);
     f(d_sub_ids); f(fc_hc4_w); f(fc_hc4_q3); f(fc_hc4_s3);
+    f(all_kv_q3); f(all_kv_s3); f(all_kv_ws2_3b);
     f(lm32k_q); f(lm32k_s); f(lm32k_fp8); f(sel_succ_i8); f(sel_succ_fp8); f(sel_succ_sc);
     for (int i = 0; i < 8; ++i) f(eng_tables[i]);
     f(eng_q_proj); f(eng_k_proj); f(eng_q_proj_56); f(eng_k_proj_56);
-    is_dspark16 = false; has_engram56 = false; draft_vocab_size = 0;
+    f(ptr_bridge); f(ptr_bridge_norm);
+    f(macro_lengths); f(macro_first); f(macro_prev); f(macro_tokens);
+    f(macro_ctx_keys); f(macro_ctx_idiom); f(macro_ctx_prec);
+    f(macro_w1h); f(macro_b1h); f(macro_w1t); f(macro_w1p);
+    f(macro_w1d); f(macro_w1c); f(macro_w1r); f(macro_w2);
+    is_dspark16 = false; has_engram56 = false; has_pointer_bridge = false; has_macro_forge = false;
+    draft_vocab_size = 0; macro_num_idioms = 0; macro_num_ctx = 0;
     for (int d = 0; d < Q4Plan::DRAFT_NUM_LAYERS; ++d) {
         auto& ly = layers[d];
         f(ly.input_ln_w); f(ly.post_attn_ln_w); f(ly.q_norm_w); f(ly.k_norm_w);
@@ -942,6 +982,7 @@ bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, 
     if (opts.lm_pass1_1bit) {
         struct Lm1CacheHdr { uint64_t magic; uint64_t lm_fp64; uint64_t hot_hash; int32_t V; int32_t hot_total; };
         static constexpr uint64_t LM1_MAGIC = 0x51344C4D314202ULL;
+        wl_ensure_cache_dir(opts.cache_dir);
         const std::string lm1_path = (d.tp_size == 1)
             ? (opts.cache_dir + "/q4_lm1bit_tp1.bin")
             : (opts.cache_dir + "/q4_lm1bit_tp" + std::to_string(d.tp_size) + "_r" + std::to_string(d.rank) + ".bin");
@@ -1097,6 +1138,9 @@ bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, 
                 ofs.write(reinterpret_cast<const char*>(h_lm_rs1.data()),   rs1_cnt * sizeof(__half));
                 ofs.flush();
                 if (ofs.good()) { ofs.close(); rename((lm1_path + ".tmp").c_str(), lm1_path.c_str()); }
+                else { fprintf(stderr, "[q4_weight_loader] WARNING: failed writing LM 1-bit cache %s\n", lm1_path.c_str()); }
+            } else {
+                fprintf(stderr, "[q4_weight_loader] WARNING: cannot open LM 1-bit cache %s for writing\n", (lm1_path + ".tmp").c_str());
             }
         }
         if (!gpu_alloc_copy(&out.lm_head_q3_hot,   h_lm_q3h.data(),   h_lm_q3h.size(),   out.total_gpu_bytes)) return false;
@@ -1105,7 +1149,8 @@ bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, 
         if (!gpu_alloc_copy(&out.lm_head_q1,       h_lm_q1.data(),    h_lm_q1.size(),    out.total_gpu_bytes)) return false;
         if (!gpu_alloc_copy(&out.lm_head_rs1,      h_lm_rs1.data(),   h_lm_rs1.size(),   out.total_gpu_bytes)) return false;
         if (!gpu_alloc_copy(&out.lm_head_cold_ids, h_cold_ids.data(), h_cold_ids.size(), out.total_gpu_bytes)) return false;
-    } else if (opts.lm_pass1_nvfp4) {
+    }
+    if ((!opts.lm_pass1_1bit && opts.lm_pass1_nvfp4) || !opts.lm_cert_pca32_path.empty()) {
         const size_t lm_cnt = static_cast<size_t>(d.vocab_local / 32) * 64 * 32;
         std::vector<uint4> h_q(lm_cnt);
         std::vector<uint16_t> h_s(lm_cnt);
@@ -1114,6 +1159,75 @@ bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, 
             lm_bf_src, 2048, d.vocab_off, d.vocab_local, 0, 2048, 0, false, 0, h_q.data(), h_s.data(), opts.num_threads, g_ws2);
         if (!gpu_alloc_copy(&out.lm_head_q, h_q.data(), h_q.size(), out.total_gpu_bytes)) return false;
         if (!gpu_alloc_copy(&out.lm_head_s, h_s.data(), h_s.size(), out.total_gpu_bytes)) return false;
+
+        if (!opts.lm_cert_pca32_path.empty()) {
+            q4_lm_cert::MappedQ4LmCertPca32Store cert_store;
+            if (!cert_store.open_file(opts.lm_cert_pca32_path.c_str(), lm_fp64)) {
+                fprintf(stderr, "[q4_weight_loader] FATAL: failed to open or validate LM cert PCA-32 '%s' (expected lm_fp64=0x%016llx)\n",
+                        opts.lm_cert_pca32_path.c_str(), static_cast<unsigned long long>(lm_fp64));
+                return false;
+            }
+            const auto& ch = cert_store.header();
+            if (static_cast<int>(ch.vocab_size) != Q4Plan::VOCAB_SIZE || std::fabs(ch.nvfp4_ws2 - out.lm_head_ws2) > 1e-4f) {
+                fprintf(stderr, "[q4_weight_loader] FATAL: LM cert PCA-32 header mismatch (V=%u vs %d, ws2=%.8f vs %.8f)\n",
+                        ch.vocab_size, Q4Plan::VOCAB_SIZE, ch.nvfp4_ws2, out.lm_head_ws2);
+                return false;
+            }
+            const auto* v_ptr = reinterpret_cast<const __nv_bfloat16*>(cert_store.v_bf16_ptr());
+            const auto* c_ptr = reinterpret_cast<const __nv_bfloat16*>(cert_store.c_bf16_ptr(static_cast<size_t>(d.vocab_off)));
+            const float* r_ptr = cert_store.r_f32_ptr(static_cast<size_t>(d.vocab_off));
+            if (!v_ptr || !c_ptr || !r_ptr) return false;
+            const size_t rk = static_cast<size_t>(ch.rank);
+            if (!gpu_alloc_copy(&out.lm_cert_v_bf16, v_ptr, static_cast<size_t>(2048) * rk, out.total_gpu_bytes)) return false;
+            if (!gpu_alloc_copy(&out.lm_cert_c_bf16, c_ptr, static_cast<size_t>(d.vocab_local) * rk, out.total_gpu_bytes)) return false;
+            if (!gpu_alloc_copy(&out.lm_cert_r_f32,  r_ptr, static_cast<size_t>(d.vocab_local), out.total_gpu_bytes)) return false;
+            {
+                const uint16_t* c_u16 = reinterpret_cast<const uint16_t*>(c_ptr);
+                std::vector<uint8_t> h_c_fp8(static_cast<size_t>(d.vocab_local) * rk);
+                std::vector<float>   h_c_sc(static_cast<size_t>(d.vocab_local), 0.0f);
+                std::vector<float>   h_r_fp8(static_cast<size_t>(d.vocab_local), 0.0f);
+                parallel_for(d.vocab_local, opts.num_threads, [&](int j) {
+                    const uint16_t* row_bf = c_u16 + static_cast<size_t>(j) * rk;
+                    float amax = 0.0f;
+                    double c_norm_sq = 0.0;
+                    for (size_t k = 0; k < rk; ++k) {
+                        const float v = bf16_to_f32_host(row_bf[k]);
+                        const float av = std::fabs(v);
+                        if (av > amax) amax = av;
+                        c_norm_sq += static_cast<double>(v) * static_cast<double>(v);
+                    }
+                    const float sc = (amax > 0.0f) ? (amax / 448.0f) : 0.0f;
+                    const float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+                    uint8_t* dst_q = h_c_fp8.data() + static_cast<size_t>(j) * rk;
+                    double err_sq = 0.0;
+                    for (size_t k = 0; k < rk; ++k) {
+                        const float v = bf16_to_f32_host(row_bf[k]);
+                        const uint8_t q8 = (sc > 0.0f) ? f32_to_fp8_e4m3_host(v * inv_sc) : 0u;
+                        dst_q[k] = q8;
+                        const double v_hat = static_cast<double>(sc) * static_cast<double>(fp8_e4m3_to_f32_host(q8));
+                        const double diff = static_cast<double>(v) - v_hat;
+                        err_sq += diff * diff;
+                    }
+                    h_c_sc[j] = sc;
+                    // Outward-rounded Cauchy-Schwarz certificate radius including exact FP8 row residual + normalized FP16 (u / ||h||) MMA slack:
+                    // |C_bf16[j] * u - ||h|| * (sc * C_fp8[j]) * half(u / ||h||)| <= (||err||_2 + ||C_hat||_2 * 2^-11 * sqrt(rk)) * ||h||_2
+                    const double err_norm = std::sqrt(err_sq);
+                    const double c_hat_norm = std::sqrt(c_norm_sq) + err_norm;
+                    const double fp16_u_l2_bound = 0.00048828125 * std::sqrt(static_cast<double>(rk)) * 1.05;
+                    const double delta_fp8 = (err_norm + c_hat_norm * fp16_u_l2_bound) * 1.005;
+                    h_r_fp8[j] = static_cast<float>(static_cast<double>(r_ptr[j]) + delta_fp8) * 1.0001f;
+                });
+                if (!gpu_alloc_copy(&out.lm_cert_c_fp8,     h_c_fp8.data(), h_c_fp8.size(), out.total_gpu_bytes)) return false;
+                if (!gpu_alloc_copy(&out.lm_cert_c_sc_f32,  h_c_sc.data(),  h_c_sc.size(),  out.total_gpu_bytes)) return false;
+                if (!gpu_alloc_copy(&out.lm_cert_r_fp8_f32, h_r_fp8.data(), h_r_fp8.size(), out.total_gpu_bytes)) return false;
+            }
+            out.has_lm_cert_pca32 = true;
+            out.lm_cert_rank = static_cast<int>(ch.rank);
+            if (opts.verbose) {
+                fprintf(stderr, "[q4_weight_loader] Loaded Certified PCA-%u LM-Head (%s, FP8-TC ready): rank=%u safety=%.4f ws2=%.8f\n",
+                        ch.rank, opts.lm_cert_pca32_path.c_str(), ch.rank, ch.safety_mult, ch.nvfp4_ws2);
+            }
+        }
     }
 
     // 3. Layer-1 PLE N-gram Embedding (128 FP8 shards -> one contiguous 20.48 GB GPU buffer!)
@@ -1267,12 +1381,14 @@ bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, 
     const bool use_dense_qtip = !opts.dense_qtip_path.empty();
     const bool use_qtip_w13   = !opts.moe_qtip_w13_path.empty();
     const bool use_qtip_w2    = !opts.moe_qtip_w2_path.empty();
+    const bool use_sh_qtip_w13_override = !opts.moe_shared_qtip_w13_path.empty();
     const bool use_tail_qtip_w13 = !opts.moe_tail_qtip_w13_path.empty();
     const bool use_tail_qtip_w2  = !opts.moe_tail_qtip_w2_path.empty();
     const bool use_moe_2bit   = !opts.moe_2bit_path.empty();
     const bool use_lod_patch  = !opts.lod_patch_path.empty();
     q36_qtip::MappedDenseQtipStore dense_qtip_store;
     q36_qtip::MappedQtipMoeStore   qtip_w13_store;
+    q36_qtip::MappedQtipMoeStore   qtip_sh_w13_store;
     q36_qtip::MappedQtipMoeStore   qtip_w2_store;
     q36_qtip::MappedQtipMoeStore   qtip_tail_w13_store;
     q36_qtip::MappedQtipMoeStore   qtip_tail_w2_store;
@@ -1361,7 +1477,7 @@ bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, 
         }
     }
     if (use_qtip_w13) {
-        if (!qtip_w13_store.open_file(opts.moe_qtip_w13_path.c_str(), q36_qtip::QTIP_KIND_W13)) {
+        if (!qtip_w13_store.open_file(opts.moe_qtip_w13_path.c_str(), q36_qtip::QTIP_KIND_W13, opts.moe_qtip_safe25b, true)) {
             fprintf(stderr, "[q4_weight_loader] FATAL: failed to open --moe-qtip-w13: %s\n", opts.moe_qtip_w13_path.c_str());
             return false;
         }
@@ -1373,8 +1489,20 @@ bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, 
         out.has_moe_qtip_w13 = true;
         if (opts.verbose) fprintf(stderr, "[q4_weight_loader] Opened --moe-qtip-w13: %s\n", opts.moe_qtip_w13_path.c_str());
     }
+    if (use_sh_qtip_w13_override) {
+        if (!qtip_sh_w13_store.open_file(opts.moe_shared_qtip_w13_path.c_str(), q36_qtip::QTIP_KIND_W13, opts.moe_qtip_safe25b)) {
+            fprintf(stderr, "[q4_weight_loader] FATAL: failed to open --moe-shared-qtip-w13: %s\n", opts.moe_shared_qtip_w13_path.c_str());
+            return false;
+        }
+        if (qtip_lut_host && std::memcmp(qtip_lut_host, qtip_sh_w13_store.lut_hyb2048(), 256 * sizeof(uint32_t)) != 0) {
+            fprintf(stderr, "[q4_weight_loader] FATAL: HYB-2048 LUT mismatch with --moe-shared-qtip-w13!\n");
+            return false;
+        }
+        qtip_lut_host = qtip_sh_w13_store.lut_hyb2048();
+        if (opts.verbose) fprintf(stderr, "[q4_weight_loader] Opened --moe-shared-qtip-w13 (Shared-Expert W13 Override): %s\n", opts.moe_shared_qtip_w13_path.c_str());
+    }
     if (use_qtip_w2) {
-        if (!qtip_w2_store.open_file(opts.moe_qtip_w2_path.c_str(), q36_qtip::QTIP_KIND_W2)) {
+        if (!qtip_w2_store.open_file(opts.moe_qtip_w2_path.c_str(), q36_qtip::QTIP_KIND_W2, opts.moe_qtip_safe25b, true)) {
             fprintf(stderr, "[q4_weight_loader] FATAL: failed to open --moe-qtip-w2: %s\n", opts.moe_qtip_w2_path.c_str());
             return false;
         }
@@ -1387,7 +1515,7 @@ bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, 
         if (opts.verbose) fprintf(stderr, "[q4_weight_loader] Opened --moe-qtip-w2: %s\n", opts.moe_qtip_w2_path.c_str());
     }
     if (use_tail_qtip_w13) {
-        if (!qtip_tail_w13_store.open_file(opts.moe_tail_qtip_w13_path.c_str(), q36_qtip::QTIP_KIND_W13)) {
+        if (!qtip_tail_w13_store.open_file(opts.moe_tail_qtip_w13_path.c_str(), q36_qtip::QTIP_KIND_W13, opts.moe_qtip_safe25b)) {
             fprintf(stderr, "[q4_weight_loader] FATAL: failed to open --moe-tail-qtip-w13: %s\n", opts.moe_tail_qtip_w13_path.c_str());
             return false;
         }
@@ -1400,7 +1528,7 @@ bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, 
         if (opts.verbose) fprintf(stderr, "[q4_weight_loader] Opened --moe-tail-qtip-w13 (Multi-Copy Mipmap): %s\n", opts.moe_tail_qtip_w13_path.c_str());
     }
     if (use_tail_qtip_w2) {
-        if (!qtip_tail_w2_store.open_file(opts.moe_tail_qtip_w2_path.c_str(), q36_qtip::QTIP_KIND_W2)) {
+        if (!qtip_tail_w2_store.open_file(opts.moe_tail_qtip_w2_path.c_str(), q36_qtip::QTIP_KIND_W2, opts.moe_qtip_safe25b)) {
             fprintf(stderr, "[q4_weight_loader] FATAL: failed to open --moe-tail-qtip-w2: %s\n", opts.moe_tail_qtip_w2_path.c_str());
             return false;
         }
@@ -1528,13 +1656,68 @@ bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, 
                     ly.gdn_qkv_qtip_bits = static_cast<int>(kb_qkv);
                     ly.gdn_z_qtip_bits = static_cast<int>(kb_z);
                 }
-                const uint32_t kb_o = dense_qtip_store.proj_bits_x2(layer, q36_qtip::DENSE_PROJ_GDN_OUT);
-                std::vector<uint4> q_o(q36_qtip::MappedDenseQtipStore::expected_proj_q_u4s(2048, z_dim, kb_o));
-                std::vector<__half> rs_o(2048);
-                if (!dense_qtip_store.load_gdn_out(layer, d.gdn_hv_off, d.gdn_hv, q_o.data(), rs_o.data())) return false;
-                if (!gpu_alloc_copy(&ly.gdn_w_out_qtip_q, q_o.data(), q_o.size(), out.total_gpu_bytes)) return false;
-                if (!gpu_alloc_copy(&ly.gdn_w_out_qtip_rs, rs_o.data(), rs_o.size(), out.total_gpu_bytes)) return false;
-                ly.gdn_out_qtip_bits = static_cast<int>(kb_o);
+                static const int s_env_keep_out_gdn = []() {
+                    const char* e = getenv("Q4_QTIP_KEEP_OUT");
+                    return e ? atoi(e) : 0;
+                }();
+                const int eff_keep_out_gdn = (opts.dense_qtip_keep_out > 0) ? opts.dense_qtip_keep_out : s_env_keep_out_gdn;
+                auto upload_w8g32_gdn = [&]() -> bool {
+                    if (z_dim != 4096) return gpu_alloc_copy(&ly.gdn_w_out_bf16, h_out_loc.data(), h_out_loc.size(), out.total_gpu_bytes);
+                    std::vector<int8_t> q8(2048ull * 4096ull);
+                    std::vector<uint16_t> sc(2048ull * 128ull);
+                    parallel_for(2048, opts.num_threads, [&](int r) {
+                        const uint16_t* row = h_out_loc.data() + static_cast<size_t>(r) * 4096ull;
+                        int8_t* qr = q8.data() + static_cast<size_t>(r) * 4096ull;
+                        uint16_t* sr = sc.data() + static_cast<size_t>(r) * 128ull;
+                        for (int g = 0; g < 128; ++g) {
+                            float amax = 0.0f;
+                            for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(bf16_to_f32_host(row[g * 32 + i])));
+                            const uint16_t sb = f32_to_bf16_rn_host(amax / 127.0f);
+                            sr[g] = sb;
+                            const float sf = bf16_to_f32_host(sb);
+                            const float inv = (sf > 0.0f) ? (1.0f / sf) : 0.0f;
+                            for (int i = 0; i < 32; ++i) {
+                                int qi = static_cast<int>(std::lrintf(bf16_to_f32_host(row[g * 32 + i]) * inv));
+                                qr[g * 32 + i] = static_cast<int8_t>(std::max(-127, std::min(127, qi)));
+                            }
+                        }
+                    });
+                    return gpu_alloc_copy(&ly.gdn_w_out_w8g32, q8.data(), q8.size(), out.total_gpu_bytes) &&
+                           gpu_alloc_copy(&ly.gdn_w_out_w8g32_sc, sc.data(), sc.size(), out.total_gpu_bytes);
+                };
+                static const bool w11_k7_override=[] {
+                    const char* e=std::getenv("Q4_W11_GDN_K7_OVERRIDE");
+                    return e && std::atoi(e)==1;
+                }();
+                const bool w11_k7_model=eff_keep_out_gdn==2 && w11_k7_override;
+                if (w11_k7_model && layer==0)
+                    std::fprintf(stderr,"[W11 GDN] explicit model override: keep-out 2 replaces FP8 GDN outputs with K7, attention remains FP8\n");
+                if (eff_keep_out_gdn < 2 || w11_k7_model) {
+                    const uint32_t kb_o = dense_qtip_store.proj_bits_x2(layer, q36_qtip::DENSE_PROJ_GDN_OUT);
+                    if (w11_k7_model && kb_o!=7) {
+                        std::fprintf(stderr,"[W11 GDN] expected K7 GDN weights, layer=%d bits_x2=%u\n",layer,kb_o);
+                        return false;
+                    }
+                    std::vector<uint4> q_o(q36_qtip::MappedDenseQtipStore::expected_proj_q_u4s(2048, z_dim, kb_o));
+                    std::vector<__half> rs_o(2048);
+                    if (!dense_qtip_store.load_gdn_out(layer, d.gdn_hv_off, d.gdn_hv, q_o.data(), rs_o.data())) return false;
+                    if (!gpu_alloc_copy(&ly.gdn_w_out_qtip_q, q_o.data(), q_o.size(), out.total_gpu_bytes)) return false;
+                    if (!gpu_alloc_copy(&ly.gdn_w_out_qtip_rs, rs_o.data(), rs_o.size(), out.total_gpu_bytes)) return false;
+                    ly.gdn_out_qtip_bits = static_cast<int>(kb_o);
+                } else if (eff_keep_out_gdn == 3 && ly.gdn_w_out_bf16 == nullptr) {
+                    if (!gpu_alloc_copy(&ly.gdn_w_out_bf16, h_out_loc.data(), h_out_loc.size(), out.total_gpu_bytes)) return false;
+                } else if (eff_keep_out_gdn >= 4 && ly.gdn_w_out_w8g32 == nullptr) {
+                    if (!upload_w8g32_gdn()) return false;
+                }
+            } else {
+                static const int s_env_keep_out_gdn_nq = []() {
+                    const char* e = getenv("Q4_QTIP_KEEP_OUT");
+                    return e ? atoi(e) : 0;
+                }();
+                const int eff_keep_out_gdn = (opts.dense_qtip_keep_out > 0) ? opts.dense_qtip_keep_out : s_env_keep_out_gdn_nq;
+                if (eff_keep_out_gdn == 3 && ly.gdn_w_out_bf16 == nullptr) {
+                    if (!gpu_alloc_copy(&ly.gdn_w_out_bf16, h_out_loc.data(), h_out_loc.size(), out.total_gpu_bytes)) return false;
+                }
             }
 
             const uint16_t* sb_ptr = reinterpret_cast<const uint16_t*>(store.data_ptr(*t_b));
@@ -1682,13 +1865,57 @@ bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, 
                         ly.attn_v_qtip_bits = static_cast<int>(kb_v);
                     }
                 }
-                const uint32_t kb_o = dense_qtip_store.proj_bits_x2(layer, q36_qtip::DENSE_PROJ_ATTN_O);
-                std::vector<uint4> q_o(q36_qtip::MappedDenseQtipStore::expected_proj_q_u4s(2048, d.attn_o_in_dim, kb_o));
-                std::vector<__half> rs_o(2048);
-                if (!dense_qtip_store.load_attn_o(layer, d.attn_hq_off, d.attn_hq, q_o.data(), rs_o.data())) return false;
-                if (!gpu_alloc_copy(&ly.attn_w_o_qtip_q, q_o.data(), q_o.size(), out.total_gpu_bytes)) return false;
-                if (!gpu_alloc_copy(&ly.attn_w_o_qtip_rs, rs_o.data(), rs_o.size(), out.total_gpu_bytes)) return false;
-                ly.attn_o_qtip_bits = static_cast<int>(kb_o);
+                static const int s_env_keep_out_attn = []() {
+                    const char* e = getenv("Q4_QTIP_KEEP_OUT");
+                    return e ? atoi(e) : 0;
+                }();
+                const int eff_keep_out_attn = (opts.dense_qtip_keep_out > 0) ? opts.dense_qtip_keep_out : s_env_keep_out_attn;
+                auto upload_w8g32_attn = [&]() -> bool {
+                    if (d.attn_o_in_dim != 4096) return gpu_alloc_copy(&ly.attn_w_o_bf16, h_o_loc.data(), h_o_loc.size(), out.total_gpu_bytes);
+                    std::vector<int8_t> q8(2048ull * 4096ull);
+                    std::vector<uint16_t> sc(2048ull * 128ull);
+                    parallel_for(2048, opts.num_threads, [&](int r) {
+                        const uint16_t* row = h_o_loc.data() + static_cast<size_t>(r) * 4096ull;
+                        int8_t* qr = q8.data() + static_cast<size_t>(r) * 4096ull;
+                        uint16_t* sr = sc.data() + static_cast<size_t>(r) * 128ull;
+                        for (int g = 0; g < 128; ++g) {
+                            float amax = 0.0f;
+                            for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(bf16_to_f32_host(row[g * 32 + i])));
+                            const uint16_t sb = f32_to_bf16_rn_host(amax / 127.0f);
+                            sr[g] = sb;
+                            const float sf = bf16_to_f32_host(sb);
+                            const float inv = (sf > 0.0f) ? (1.0f / sf) : 0.0f;
+                            for (int i = 0; i < 32; ++i) {
+                                int qi = static_cast<int>(std::lrintf(bf16_to_f32_host(row[g * 32 + i]) * inv));
+                                qr[g * 32 + i] = static_cast<int8_t>(std::max(-127, std::min(127, qi)));
+                            }
+                        }
+                    });
+                    return gpu_alloc_copy(&ly.attn_w_o_w8g32, q8.data(), q8.size(), out.total_gpu_bytes) &&
+                           gpu_alloc_copy(&ly.attn_w_o_w8g32_sc, sc.data(), sc.size(), out.total_gpu_bytes);
+                };
+                if (eff_keep_out_attn < 1) {
+                    const uint32_t kb_o = dense_qtip_store.proj_bits_x2(layer, q36_qtip::DENSE_PROJ_ATTN_O);
+                    std::vector<uint4> q_o(q36_qtip::MappedDenseQtipStore::expected_proj_q_u4s(2048, d.attn_o_in_dim, kb_o));
+                    std::vector<__half> rs_o(2048);
+                    if (!dense_qtip_store.load_attn_o(layer, d.attn_hq_off, d.attn_hq, q_o.data(), rs_o.data())) return false;
+                    if (!gpu_alloc_copy(&ly.attn_w_o_qtip_q, q_o.data(), q_o.size(), out.total_gpu_bytes)) return false;
+                    if (!gpu_alloc_copy(&ly.attn_w_o_qtip_rs, rs_o.data(), rs_o.size(), out.total_gpu_bytes)) return false;
+                    ly.attn_o_qtip_bits = static_cast<int>(kb_o);
+                } else if ((eff_keep_out_attn == 3 || eff_keep_out_attn == 4) && ly.attn_w_o_bf16 == nullptr) {
+                    if (!gpu_alloc_copy(&ly.attn_w_o_bf16, h_o_loc.data(), h_o_loc.size(), out.total_gpu_bytes)) return false;
+                } else if (eff_keep_out_attn >= 5 && ly.attn_w_o_w8g32 == nullptr) {
+                    if (!upload_w8g32_attn()) return false;
+                }
+            } else {
+                static const int s_env_keep_out_attn_nq = []() {
+                    const char* e = getenv("Q4_QTIP_KEEP_OUT");
+                    return e ? atoi(e) : 0;
+                }();
+                const int eff_keep_out_attn = (opts.dense_qtip_keep_out > 0) ? opts.dense_qtip_keep_out : s_env_keep_out_attn_nq;
+                if ((eff_keep_out_attn == 3 || eff_keep_out_attn == 4) && ly.attn_w_o_bf16 == nullptr) {
+                    if (!gpu_alloc_copy(&ly.attn_w_o_bf16, h_o_loc.data(), h_o_loc.size(), out.total_gpu_bytes)) return false;
+                }
             }
             if (!gpu_alloc_copy(&ly.attn_q_norm_w, store.data_ptr(*t_qn),  256, out.total_gpu_bytes)) return false;
             if (!gpu_alloc_copy(&ly.attn_k_norm_w, store.data_ptr(*t_kn),  256, out.total_gpu_bytes)) return false;
@@ -1748,8 +1975,8 @@ bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, 
         }
 
         // Shared Expert (Exact BF16 in BF16 mode unless QTIP W13/W2 active; V5.8 FP8-Dense keeps Shared Expert in 8-bit FP8 unless Q4_QTIP_SHARED=1!)
-        static const bool s_force_qtip_sh = []() { const char* e = getenv("Q4_QTIP_SHARED"); return e && atoi(e) != 0; }();
-        const bool sh_prefer_fp8 = (opts.dense_mode == DenseMode::FP8 && !use_dense_qtip && !s_force_qtip_sh);
+        static const int s_qtip_sh_env = []() { const char* e = getenv("Q4_QTIP_SHARED"); return e ? atoi(e) : -1; }();
+        const bool sh_prefer_fp8 = (opts.dense_mode == DenseMode::FP8 && (s_qtip_sh_env == 0 || (s_qtip_sh_env < 0 && !use_dense_qtip)));
         const bool sh_use_folded = (lod_lm.has_sh_mlp != 0) || ly.skip_routed_moe;
         const bool sh_skip_qtip  = sh_use_folded || sh_prefer_fp8;
         const bool sh_need_nvfp4_w13 = (sh_skip_qtip || !use_qtip_w13) && (opts.dense_mode != DenseMode::BF16 || use_qtip_w2 || sh_use_folded);
@@ -1818,7 +2045,8 @@ bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, 
         // Routed + Shared MoE QTIP W13 (if --moe-qtip-w13 provided and layer not skipped by Half-MoE!)
         if (use_qtip_w13 && !ly.skip_routed_moe) {
             const uint32_t kb = qtip_w13_store.layer_bits_x2(layer);
-            const size_t rq_cnt = 256ull * n_blks * 128ull * static_cast<size_t>(2u * kb);
+            ly.indexed_w13 = qtip_w13_store.is_indexed();
+            const size_t rq_cnt = qtip_w13_store.routed_size_u4(layer, 256ull * n_blks * 128ull * static_cast<size_t>(2u * kb));
             const size_t rrs_cnt = 256ull * n_blks * 32ull;
             const size_t sq_cnt = static_cast<size_t>(n_blks) * 128ull * static_cast<size_t>(2u * kb);
             const size_t srs_cnt = static_cast<size_t>(n_blks) * 32ull;
@@ -1831,8 +2059,26 @@ bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, 
             if (!gpu_alloc_copy(&ly.moe_w13_qtip_q,  h_rq.data(),  h_rq.size(),  out.total_gpu_bytes)) return false;
             if (!gpu_alloc_copy(&ly.moe_w13_qtip_rs, h_rrs.data(), h_rrs.size(), out.total_gpu_bytes)) return false;
             if (!sh_skip_qtip) {
-                if (!gpu_alloc_copy(&ly.sh_w13_qtip_q,   h_sq.data(),  h_sq.size(),  out.total_gpu_bytes)) return false;
-                if (!gpu_alloc_copy(&ly.sh_w13_qtip_rs,  h_srs.data(), h_srs.size(), out.total_gpu_bytes)) return false;
+                if (use_sh_qtip_w13_override) {
+                    const uint32_t sh_kb = qtip_sh_w13_store.layer_bits_x2(layer);
+                    const size_t ov_rq_cnt = 256ull * n_blks * 128ull * static_cast<size_t>(2u * sh_kb);
+                    const size_t ov_rrs_cnt = 256ull * n_blks * 32ull;
+                    const size_t ov_sq_cnt = static_cast<size_t>(n_blks) * 128ull * static_cast<size_t>(2u * sh_kb);
+                    const size_t ov_srs_cnt = static_cast<size_t>(n_blks) * 32ull;
+                    std::vector<uint4>  ov_rq(ov_rq_cnt), ov_sq(ov_sq_cnt);
+                    std::vector<__half> ov_rrs(ov_rrs_cnt), ov_srs(ov_srs_cnt);
+                    if (!qtip_sh_w13_store.load_w13_layer_slice(layer, d.moe_inter_off, d.moe_inter, ov_rq.data(), ov_rrs.data(), ov_sq.data(), ov_srs.data())) {
+                        fprintf(stderr, "[q4_weight_loader] FATAL: qtip_sh_w13 load_w13_layer_slice(%d) failed!\n", layer);
+                        return false;
+                    }
+                    if (!gpu_alloc_copy(&ly.sh_w13_qtip_q,  ov_sq.data(),  ov_sq.size(),  out.total_gpu_bytes)) return false;
+                    if (!gpu_alloc_copy(&ly.sh_w13_qtip_rs, ov_srs.data(), ov_srs.size(), out.total_gpu_bytes)) return false;
+                    ly.qtip_sh_w13_bits_x2 = static_cast<int>(sh_kb);
+                } else {
+                    if (!gpu_alloc_copy(&ly.sh_w13_qtip_q,  h_sq.data(),  h_sq.size(),  out.total_gpu_bytes)) return false;
+                    if (!gpu_alloc_copy(&ly.sh_w13_qtip_rs, h_srs.data(), h_srs.size(), out.total_gpu_bytes)) return false;
+                    ly.qtip_sh_w13_bits_x2 = static_cast<int>(kb);
+                }
             }
             ly.use_w13_qtip = true;
             ly.qtip_w13_bits_x2 = static_cast<int>(kb);
@@ -1842,7 +2088,8 @@ bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, 
         if (use_qtip_w2 && !ly.skip_routed_moe) {
             const uint32_t kb = qtip_w2_store.layer_bits_x2(layer);
             const size_t g_down = d.moe_inter >> 4; // 32 (TP=1) or 16 (TP=2)
-            const size_t rq_cnt = 256ull * 64ull * g_down * static_cast<size_t>(2u * kb);
+            ly.indexed_w2 = qtip_w2_store.is_indexed();
+            const size_t rq_cnt = qtip_w2_store.routed_size_u4(layer, 256ull * 64ull * g_down * static_cast<size_t>(2u * kb));
             const size_t rrs_cnt = 256ull * 2048ull;
             const size_t sq_cnt = 64ull * g_down * static_cast<size_t>(2u * kb);
             const size_t srs_cnt = 2048ull;
@@ -2121,6 +2368,7 @@ bool load_drafter_weights(const std::string& drafter_dir, DrafterModelWeights& o
         return false;
     }
 
+    wl_ensure_cache_dir(cache_dir);
     const uint64_t fc_fp64 = fnv1a_bytes(store.data_ptr(*t_fc), 4096);
     struct Dr3CacheHdr { uint64_t magic; uint64_t fc_fp64; int32_t num_layers; int32_t fc_in; };
     static constexpr uint64_t DR3_MAGIC = 0x51344446323301ULL;
@@ -2359,9 +2607,18 @@ bool load_drafter_weights(const std::string& drafter_dir, DrafterModelWeights& o
 //   - INT8 DP4A Markov sel_succ_cb (8.52 MB from q4_dspark16_markov_int8.bin)
 //   - 8-Table 512K WideEngram-56 + Convs + Norms (from model.safetensors)
 // ============================================================================
-bool load_dspark16_weights(const std::string& dspark_dir, DrafterModelWeights& out, bool verbose, int num_threads, const std::string& base_model_dir) {
+bool load_dspark16_weights(const std::string& dspark_dir, DrafterModelWeights& out, bool verbose, int num_threads, const std::string& base_model_dir, const DrafterModelWeights* share) {
     auto t0 = std::chrono::steady_clock::now();
-    out.free_all();
+    if (share) {
+        // WT-29 specialist slot: alias the fully-loaded primary weights (frozen
+        // Engram tables, prefill projections, norms, lm_head, ...).  Only the
+        // q3_had32 backbone + INT8 Markov codebook below are re-allocated.
+        out = *share;
+        out.total_gpu_bytes = 0;
+    } else {
+        out.free_all();
+    }
+    out.dspark_src_dir = dspark_dir;
 
     // 1. Parse config.json
     std::string cfg_txt;
@@ -2374,23 +2631,42 @@ bool load_dspark16_weights(const std::string& dspark_dir, DrafterModelWeights& o
     if (parse_json_int_field(cfg_txt, "block_size", v))        out.block_size = v;
     if (parse_json_int_field(cfg_txt, "mask_token_id", v))     out.mask_token_id = v;
     if (parse_json_int_field(cfg_txt, "sliding_window", v))    out.sliding_window = v;
-    if (parse_json_int_field(cfg_txt, "draft_vocab_size", v))  out.draft_vocab_size = v;
+    if (!share && parse_json_int_field(cfg_txt, "draft_vocab_size", v)) out.draft_vocab_size = v;
     if (parse_json_int_field(cfg_txt, "selector_rank", v))     out.selector_rank = v;
     if (parse_json_int_field(cfg_txt, "engram_slots", v))      out.engram_slots_34 = v;
     if (parse_json_int_field(cfg_txt, "engram_slots_56", v))   out.engram_slots_56 = v;
     if (parse_json_int_field(cfg_txt, "engram_gate_dim", v))   out.engram_gate_dim = v;
+    if (parse_json_int_field(cfg_txt, "photon_sink_pins", v))  out.photon_sink_pins = v;
     for (int d = 0; d < Q4Plan::DRAFT_NUM_LAYERS; ++d) {
         out.layer_sliding_window[d] = out.sliding_window;
         out.layer_causal[d] = true; // Q4-DSpark-16 is causal across all 5 layers!
     }
 
-    // 2. Load sub-vocab mapping [32768] (+ optional V5.8.6 dynamic BPE-rank prose extension to 96K from target lm_head!)
     std::vector<int32_t> sub_ids;
-    if (!q4_dspark16::load_subvocab_bin(dspark_dir + "/vocab_q4_dspark_32768.bin", sub_ids)) {
-        fprintf(stderr, "[q4_weight_loader] FATAL: failed to load %s/vocab_q4_dspark_32768.bin\n", dspark_dir.c_str());
-        return false;
+    int base_mk_vsub = 0;
+    SafetensorsStore tgt_store_ext;
+    decltype(tgt_store_ext.get("lm_head.weight")) tgt_lm_meta = nullptr;
+    // 2. Load sub-vocab mapping per specialist (supports mixing native 98,304-row v15 with 32,768-row specialists in --dspark-pool!).
+    {
+        std::string vpath;
+        int cfg_vsub = 0;
+        if (parse_json_int_field(cfg_txt, "draft_vocab_size", cfg_vsub) && cfg_vsub > 0) {
+            vpath = dspark_dir + "/vocab_q4_dspark_" + std::to_string(cfg_vsub) + ".bin";
+            std::ifstream vf(vpath);
+            if (!vf) {
+                std::string alt = dspark_dir + "/vocab_q4_dspark_32768.bin";
+                fprintf(stderr, "[q4_weight_loader] WARN: %s missing; falling back to %s\n", vpath.c_str(), alt.c_str());
+                vpath = alt;
+            }
+        } else {
+            vpath = dspark_dir + "/vocab_q4_dspark_32768.bin";
+        }
+        if (!q4_dspark16::load_subvocab_bin(vpath, sub_ids)) {
+            fprintf(stderr, "[q4_weight_loader] FATAL: failed to load %s\n", vpath.c_str());
+            return false;
+        }
     }
-    const int base_mk_vsub = static_cast<int>(sub_ids.size());
+    base_mk_vsub = static_cast<int>(sub_ids.size());
     out.markov_vocab_size = base_mk_vsub;
 
     static const int s_ext_vocab_req = []() {
@@ -2398,8 +2674,6 @@ bool load_dspark16_weights(const std::string& dspark_dir, DrafterModelWeights& o
         return e ? atoi(e) : 98304;
     }();
     const int want_vsub = ((std::max(base_mk_vsub, std::min(131072, s_ext_vocab_req)) + 255) / 256) * 256;
-    SafetensorsStore tgt_store_ext;
-    decltype(tgt_store_ext.get("lm_head.weight")) tgt_lm_meta = nullptr;
     if (want_vsub > base_mk_vsub && !base_model_dir.empty() && tgt_store_ext.open_dir(base_model_dir)) {
         tgt_lm_meta = tgt_store_ext.get("lm_head.weight");
         if (tgt_lm_meta && tgt_lm_meta->dtype == "BF16") {
@@ -2427,7 +2701,24 @@ bool load_dspark16_weights(const std::string& dspark_dir, DrafterModelWeights& o
     std::unordered_map<std::string, const q4_dspark16::Q3LoadedTensor*> q3m;
     for (const auto& t : q3f.tensors) q3m[t.name] = &t;
 
-    auto upload_q3 = [&](const std::string& name, uint4** dq, uint32_t** ds, float& ws2) -> bool {
+    // WT-29: compare against slot-0 q3 tensors and alias bit-identical ones (e.g.
+    // prose shares 26/28 with the unified v10 checkpoint) so a 4-specialist pool
+    // stays within the +450 MiB VRAM budget.
+    q4_dspark16::Q3LoadedFile q3s{};
+    std::unordered_map<std::string, const q4_dspark16::Q3LoadedTensor*> q3sm;
+    const bool have_share_q3 = share && !share->dspark_src_dir.empty() && share->dspark_src_dir != dspark_dir &&
+        q4_dspark16::load_q3_bin(share->dspark_src_dir + "/q4_dspark16_3bit_had32.bin", q3s);
+    if (have_share_q3) for (const auto& t : q3s.tensors) q3sm[t.name] = &t;
+
+    auto share_q3_same = [&](const std::string& name) -> bool {
+        if (!have_share_q3) return false;
+        auto a = q3m.find(name), b = q3sm.find(name);
+        return a != q3m.end() && b != q3sm.end() &&
+               a->second->q3 == b->second->q3 && a->second->s3 == b->second->s3;
+    };
+
+    auto upload_q3 = [&](const std::string& name, uint4** dq, uint32_t** ds, float& ws2,
+                         uint4* shared_q = nullptr, uint32_t* shared_s = nullptr) -> bool {
         auto it = q3m.find(name);
         if (it == q3m.end()) {
             fprintf(stderr, "[q4_weight_loader] FATAL: missing %s in q4_dspark16_3bit_had32.bin\n", name.c_str());
@@ -2435,21 +2726,31 @@ bool load_dspark16_weights(const std::string& dspark_dir, DrafterModelWeights& o
         }
         const auto* t = it->second;
         ws2 = t->ws2;
+        if (shared_q && shared_s && share_q3_same(name)) {
+            *dq = shared_q;
+            *ds = shared_s;
+            return true;
+        }
         if (!gpu_alloc_copy(dq, t->q3.data(), (t->q3.size() * 4) / sizeof(uint4), out.total_gpu_bytes)) return false;
         if (!gpu_alloc_copy(ds, t->s3.data(), t->s3.size(), out.total_gpu_bytes)) return false;
         return true;
     };
 
-    if (!upload_q3("fc.weight", &out.fc_w_q3, &out.fc_w_s3, out.fc_w_ws2_3b)) return false;
+    if (!upload_q3("fc.weight", &out.fc_w_q3, &out.fc_w_s3, out.fc_w_ws2_3b,
+                   share ? share->fc_w_q3 : nullptr, share ? share->fc_w_s3 : nullptr)) return false;
     if (q3m.count("fc_hc4.weight")) {
-        if (!upload_q3("fc_hc4.weight", &out.fc_hc4_q3, &out.fc_hc4_s3, out.fc_hc4_ws2_3b)) return false;
+        if (!upload_q3("fc_hc4.weight", &out.fc_hc4_q3, &out.fc_hc4_s3, out.fc_hc4_ws2_3b,
+                       share ? share->fc_hc4_q3 : nullptr, share ? share->fc_hc4_s3 : nullptr)) return false;
     }
     for (int d = 0; d < Q4Plan::DRAFT_NUM_LAYERS; ++d) {
         auto& ly = out.layers[d];
         const std::string pfx = "layers." + std::to_string(d) + ".";
-        if (!upload_q3(pfx + "self_attn.qkv_proj.weight", &ly.w_qkv_q3, &ly.w_qkv_s3, ly.w_qkv_ws2_3b)) return false;
-        if (!upload_q3(pfx + "self_attn.o_proj.weight",   &ly.w_o_q3,   &ly.w_o_s3,   ly.w_o_ws2_3b))   return false;
-        if (!upload_q3(pfx + "mlp.down_proj.weight",      &ly.w_dn_q3,  &ly.w_dn_s3,  ly.w_dn_ws2_3b))  return false;
+        if (!upload_q3(pfx + "self_attn.qkv_proj.weight", &ly.w_qkv_q3, &ly.w_qkv_s3, ly.w_qkv_ws2_3b,
+                       share ? share->layers[d].w_qkv_q3 : nullptr, share ? share->layers[d].w_qkv_s3 : nullptr)) return false;
+        if (!upload_q3(pfx + "self_attn.o_proj.weight",   &ly.w_o_q3,   &ly.w_o_s3,   ly.w_o_ws2_3b,
+                       share ? share->layers[d].w_o_q3 : nullptr, share ? share->layers[d].w_o_s3 : nullptr))   return false;
+        if (!upload_q3(pfx + "mlp.down_proj.weight",      &ly.w_dn_q3,  &ly.w_dn_s3,  ly.w_dn_ws2_3b,
+                       share ? share->layers[d].w_dn_q3 : nullptr, share ? share->layers[d].w_dn_s3 : nullptr))  return false;
 
         // Concatenate gate_proj + up_proj into fused w_gu_q3/w_gu_s3 with w_gu_ws2_3b[2]!
         auto it_g = q3m.find(pfx + "mlp.gate_proj.weight");
@@ -2460,14 +2761,67 @@ bool load_dspark16_weights(const std::string& dspark_dir, DrafterModelWeights& o
         }
         ly.w_gu_ws2_3b[0] = it_g->second->ws2;
         ly.w_gu_ws2_3b[1] = it_u->second->ws2;
-        std::vector<uint32_t> q_gu(it_g->second->q3.size() + it_u->second->q3.size());
-        std::vector<uint32_t> s_gu(it_g->second->s3.size() + it_u->second->s3.size());
-        memcpy(q_gu.data(), it_g->second->q3.data(), it_g->second->q3.size() * 4);
-        memcpy(q_gu.data() + it_g->second->q3.size(), it_u->second->q3.data(), it_u->second->q3.size() * 4);
-        memcpy(s_gu.data(), it_g->second->s3.data(), it_g->second->s3.size() * 4);
-        memcpy(s_gu.data() + it_g->second->s3.size(), it_u->second->s3.data(), it_u->second->s3.size() * 4);
-        if (!gpu_alloc_copy(&ly.w_gu_q3, q_gu.data(), (q_gu.size() * 4) / sizeof(uint4), out.total_gpu_bytes)) return false;
-        if (!gpu_alloc_copy(&ly.w_gu_s3, s_gu.data(), s_gu.size(), out.total_gpu_bytes)) return false;
+        const bool gu_shared = share && share->layers[d].w_gu_q3 != nullptr &&
+            share_q3_same(pfx + "mlp.gate_proj.weight") && share_q3_same(pfx + "mlp.up_proj.weight");
+        if (gu_shared) {
+            ly.w_gu_q3 = share->layers[d].w_gu_q3;
+            ly.w_gu_s3 = share->layers[d].w_gu_s3;
+        } else {
+            std::vector<uint32_t> q_gu(it_g->second->q3.size() + it_u->second->q3.size());
+            std::vector<uint32_t> s_gu(it_g->second->s3.size() + it_u->second->s3.size());
+            memcpy(q_gu.data(), it_g->second->q3.data(), it_g->second->q3.size() * 4);
+            memcpy(q_gu.data() + it_g->second->q3.size(), it_u->second->q3.data(), it_u->second->q3.size() * 4);
+            memcpy(s_gu.data(), it_g->second->s3.data(), it_g->second->s3.size() * 4);
+            memcpy(s_gu.data() + it_g->second->s3.size(), it_u->second->s3.data(), it_u->second->s3.size() * 4);
+            if (!gpu_alloc_copy(&ly.w_gu_q3, q_gu.data(), (q_gu.size() * 4) / sizeof(uint4), out.total_gpu_bytes)) return false;
+            if (!gpu_alloc_copy(&ly.w_gu_s3, s_gu.data(), s_gu.size(), out.total_gpu_bytes)) return false;
+        }
+    }
+
+    // WT-9 Track A1: pack the 5 layers' KV-only [512, 2048] 3-bit slices into one
+    // contiguous [2560, 2048] matrix (rows dl*512 .. dl*512+511) so store_ctx_kv can
+    // run a single dense GEMM instead of 5 sequential ones.  Bit-identical layout:
+    // each source KV slice = n_blk 64..79 of w_qkv_q3 (16 blocks x 16 supergroups).
+    {
+        constexpr int DL = Q4Plan::DRAFT_NUM_LAYERS;
+        bool all_kv_shared = (share != nullptr && share->all_kv_q3 != nullptr && share->all_kv_s3 != nullptr && share->all_kv_ws2_3b != nullptr);
+        for (int d = 0; all_kv_shared && d < DL; ++d) {
+            if (!share_q3_same("layers." + std::to_string(d) + ".self_attn.qkv_proj.weight")) all_kv_shared = false;
+        }
+        if (all_kv_shared) {
+            out.all_kv_q3     = share->all_kv_q3;
+            out.all_kv_s3     = share->all_kv_s3;
+            out.all_kv_ws2_3b = share->all_kv_ws2_3b;
+        } else {
+            const size_t q_blk_u4  = 16ull * 3 * 32;   // uint4 per 32-row block
+            const size_t s_blk_u32 = 16ull * 32;       // uint32 per 32-row block
+            const size_t kv_blk_start = 2048ull / 32;  // first KV row block (64)
+            constexpr size_t kv_blk_cnt = 512 / 32;    // 16 blocks per layer
+            std::vector<uint4>    h_q(DL * kv_blk_cnt * q_blk_u4);
+            std::vector<uint32_t> h_s(DL * kv_blk_cnt * s_blk_u32);
+            std::vector<float>    h_ws(DL * kv_blk_cnt);
+            bool pack_ok = true;
+            for (int d = 0; d < DL; ++d) {
+                auto it = q3m.find("layers." + std::to_string(d) + ".self_attn.qkv_proj.weight");
+                if (it == q3m.end()) { pack_ok = false; break; }
+                const auto* t = it->second;
+                const uint4* srcq = reinterpret_cast<const uint4*>(t->q3.data());
+                const uint32_t* srcs = t->s3.data();
+                memcpy(h_q.data() + static_cast<size_t>(d) * kv_blk_cnt * q_blk_u4,
+                       srcq + kv_blk_start * q_blk_u4, kv_blk_cnt * q_blk_u4 * sizeof(uint4));
+                memcpy(h_s.data() + static_cast<size_t>(d) * kv_blk_cnt * s_blk_u32,
+                       srcs + kv_blk_start * s_blk_u32, kv_blk_cnt * s_blk_u32 * sizeof(uint32_t));
+                for (size_t b = 0; b < kv_blk_cnt; ++b)
+                    h_ws[static_cast<size_t>(d) * kv_blk_cnt + b] = out.layers[d].w_qkv_ws2_3b;
+            }
+            if (pack_ok) {
+                if (!gpu_alloc_copy(&out.all_kv_q3, h_q.data(), h_q.size(), out.total_gpu_bytes)) return false;
+                if (!gpu_alloc_copy(&out.all_kv_s3, h_s.data(), h_s.size(), out.total_gpu_bytes)) return false;
+                if (!gpu_alloc_copy(&out.all_kv_ws2_3b, h_ws.data(), h_ws.size(), out.total_gpu_bytes)) return false;
+            } else {
+                fprintf(stderr, "[q4_weight_loader] WARN: 5L KV pack unavailable (missing qkv q3 tensors)\n");
+            }
+        }
     }
 
     // 4. Load INT8 DP4A Markov sel_succ_cb [32768, 256] + FP32 row scales (8.52 MB!)
@@ -2476,6 +2830,7 @@ bool load_dspark16_weights(const std::string& dspark_dir, DrafterModelWeights& o
         fprintf(stderr, "[q4_weight_loader] FATAL: failed to load %s/q4_dspark16_markov_int8.bin\n", dspark_dir.c_str());
         return false;
     }
+    if (mk8.hdr.vocab_size != static_cast<uint32_t>(base_mk_vsub) || mk8.hdr.rank != 256) return false;
     out.selector_rank = static_cast<int>(mk8.hdr.rank);
     if (!gpu_alloc_copy(&out.sel_succ_i8, mk8.q8.data(), mk8.q8.size(), out.total_gpu_bytes)) return false;
     if (!gpu_alloc_copy(&out.sel_succ_sc, mk8.scales.data(), mk8.scales.size(), out.total_gpu_bytes)) return false;
@@ -2492,8 +2847,26 @@ bool load_dspark16_weights(const std::string& dspark_dir, DrafterModelWeights& o
     }
 
     // 5. Open model.safetensors for BF16 prefill projections, norms, convs, NVFP4 32K lm_head, Markov, and WideEngram-56!
-    SafetensorsStore store;
+    // V8 Fix: When `share != nullptr` (--dspark-pool), byte-compare against `share->dspark_src_dir/model.safetensors`:
+    // alias byte-identical tensors (e.g. 2.0 GiB frozen WideEngram-56 tables) at 0 VRAM cost, while authentically
+    // uploading any QAT-modified head/conv/norm/Markov tensors (preventing cross-checkpoint subspace mismatch!).
+    {
+    SafetensorsStore store, share_store;
     if (!store.open_dir(dspark_dir)) return false;
+    const bool have_share_st = share && !share->dspark_src_dir.empty() &&
+                               share->dspark_src_dir != dspark_dir && share_store.open_dir(share->dspark_src_dir);
+    auto st_same = [&](const char* name) -> bool {
+        if (!share) return false;
+        if (share->dspark_src_dir == dspark_dir) return true;
+        if (!have_share_st) return false;
+        const auto* a = store.get(name);
+        const auto* b = share_store.get(name);
+        if (!a || !b) return false;
+        const size_t nb_a = a->offset_end - a->offset_start;
+        const size_t nb_b = b->offset_end - b->offset_start;
+        if (nb_a != nb_b) return false;
+        return memcmp(store.data_ptr(*a), share_store.data_ptr(*b), nb_a) == 0;
+    };
 
     const auto* t_fc = store.get("fc.weight");
     const auto* t_hc4 = store.get("fc_hc4.weight");
@@ -2506,23 +2879,45 @@ bool load_dspark16_weights(const std::string& dspark_dir, DrafterModelWeights& o
         fprintf(stderr, "[q4_weight_loader] FATAL: missing core tensors in %s/model.safetensors\n", dspark_dir.c_str());
         return false;
     }
-    if (!gpu_alloc_copy(&out.fc_w,          store.data_ptr(*t_fc), 2048ull * Q4Plan::DRAFT_FC_IN_DIM, out.total_gpu_bytes)) return false;
-    if (t_hc4) {
-        if (!gpu_alloc_copy(&out.fc_hc4_w,  store.data_ptr(*t_hc4), 2048ull * Q4Plan::HC_HIDDEN, out.total_gpu_bytes)) return false;
+    if (!st_same("fc.weight")) {
+        if (!gpu_alloc_copy(&out.fc_w, store.data_ptr(*t_fc), 2048ull * Q4Plan::DRAFT_FC_IN_DIM, out.total_gpu_bytes)) return false;
     }
-    if (!gpu_alloc_copy(&out.hidden_norm_w, store.data_ptr(*t_hn), 2048, out.total_gpu_bytes)) return false;
-    if (!gpu_alloc_copy(&out.norm_w,        store.data_ptr(*t_nm), 2048, out.total_gpu_bytes)) return false;
-    if (!gpu_alloc_copy(&out.sel_hidden_proj, store.data_ptr(*t_shp), static_cast<size_t>(out.selector_rank) * 2048, out.total_gpu_bytes)) return false;
-    if (!gpu_alloc_copy(&out.sel_pred_cb,     store.data_ptr(*t_spc), static_cast<size_t>(Q4Plan::VOCAB_SIZE) * out.selector_rank, out.total_gpu_bytes)) return false;
+    if (t_hc4 && !st_same("fc_hc4.weight")) {
+        if (!gpu_alloc_copy(&out.fc_hc4_w, store.data_ptr(*t_hc4), 2048ull * Q4Plan::HC_HIDDEN, out.total_gpu_bytes)) return false;
+    }
+    if (!st_same("hidden_norm.weight")) {
+        if (!gpu_alloc_copy(&out.hidden_norm_w, store.data_ptr(*t_hn), 2048, out.total_gpu_bytes)) return false;
+    }
+    if (!st_same("norm.weight")) {
+        if (!gpu_alloc_copy(&out.norm_w, store.data_ptr(*t_nm), 2048, out.total_gpu_bytes)) return false;
+    }
+    if (!st_same("sel_hidden_proj.weight")) {
+        if (!gpu_alloc_copy(&out.sel_hidden_proj, store.data_ptr(*t_shp), static_cast<size_t>(out.selector_rank) * 2048, out.total_gpu_bytes)) return false;
+    }
+    if (!st_same("sel_pred_cb.weight")) {
+        if (!gpu_alloc_copy(&out.sel_pred_cb, store.data_ptr(*t_spc), static_cast<size_t>(Q4Plan::VOCAB_SIZE) * out.selector_rank, out.total_gpu_bytes)) return false;
+    }
+
+    // V7 Track 4A: optional learned full-vocab pointer bridge (identity-initialized square projector).
+    if (!share) {
+        const auto* t_bridge = store.get("ptr_bridge.weight");
+        const auto* t_bnorm  = store.get("ptr_bridge_norm.weight");
+        if (t_bridge && t_bnorm && t_bridge->shape.size() == 2 && t_bridge->shape[0] == 2048 && t_bridge->shape[1] == 2048) {
+            if (!gpu_alloc_copy(&out.ptr_bridge, store.data_ptr(*t_bridge), 2048ull * 2048, out.total_gpu_bytes)) return false;
+            if (!gpu_alloc_copy(&out.ptr_bridge_norm, store.data_ptr(*t_bnorm), 2048, out.total_gpu_bytes)) return false;
+            out.has_pointer_bridge = true;
+            out.pointer_bridge_dim = 2048;
+        }
+    }
 
     // Quantize Vsub lm_head [Vsub, 2048] BF16 -> warp-32 NVFP4 u4 (+71.2 MB at 96K -> 100% prose vocab coverage!)
     // Keep lm32k_fp8 at [base_mk_vsub, 2048] so B=2..64 batched Tensor-Core drafter has zero extra overhead!
-    {
+    if (!st_same("lm_head.weight")) {
         const int Vsub = out.draft_vocab_size;
         const uint16_t* base_lm_ptr = reinterpret_cast<const uint16_t*>(store.data_ptr(*t_lm));
         std::vector<uint16_t> h_ext_lm;
         const uint16_t* q_src_ptr = base_lm_ptr;
-        if (Vsub > base_mk_vsub && tgt_lm_meta != nullptr) {
+        if (Vsub > base_mk_vsub && tgt_lm_meta != nullptr && static_cast<int>(sub_ids.size()) >= Vsub) {
             const uint16_t* tgt_lm_ptr = reinterpret_cast<const uint16_t*>(tgt_store_ext.data_ptr(*tgt_lm_meta));
             h_ext_lm.resize(static_cast<size_t>(Vsub) * 2048);
             memcpy(h_ext_lm.data(), base_lm_ptr, static_cast<size_t>(base_mk_vsub) * 2048 * sizeof(uint16_t));
@@ -2543,10 +2938,12 @@ bool load_dspark16_weights(const std::string& dspark_dir, DrafterModelWeights& o
             0, Vsub, 0, 2048, 0, false, 0, h_q.data(), h_s.data(), num_threads);
         if (!gpu_alloc_copy(&out.lm32k_q, h_q.data(), h_q.size(), out.total_gpu_bytes)) return false;
         if (!gpu_alloc_copy(&out.lm32k_s, h_s.data(), h_s.size(), out.total_gpu_bytes)) return false;
-        std::vector<uint8_t> f_lm32(static_cast<size_t>(base_mk_vsub) * 2048);
-        out.lm32k_fp8_s = quantize_bf16_to_fp8_host_mt(
-            base_lm_ptr, base_mk_vsub, 2048, f_lm32.data(), num_threads);
-        if (!gpu_alloc_copy(&out.lm32k_fp8, f_lm32.data(), f_lm32.size(), out.total_gpu_bytes)) return false;
+        if (!share) {
+            std::vector<uint8_t> f_lm32(static_cast<size_t>(base_mk_vsub) * 2048);
+            out.lm32k_fp8_s = quantize_bf16_to_fp8_host_mt(
+                base_lm_ptr, base_mk_vsub, 2048, f_lm32.data(), num_threads);
+            if (!gpu_alloc_copy(&out.lm32k_fp8, f_lm32.data(), f_lm32.size(), out.total_gpu_bytes)) return false;
+        }
     }
 
     // Per-layer norms, convs, BF16 w_qkv (store_ctx_kv) + FP8 5L backbone (fast B=64 cuBLASLt TC!)
@@ -2572,41 +2969,57 @@ bool load_dspark16_weights(const std::string& dspark_dir, DrafterModelWeights& o
             fprintf(stderr, "[q4_weight_loader] FATAL: missing layer %d tensors in dspark16 safetensors\n", d);
             return false;
         }
-        if (!gpu_alloc_copy(&ly.input_ln_w,     store.data_ptr(*t_iln), 2048, out.total_gpu_bytes)) return false;
-        if (!gpu_alloc_copy(&ly.post_attn_ln_w, store.data_ptr(*t_pln), 2048, out.total_gpu_bytes)) return false;
-        if (!gpu_alloc_copy(&ly.q_norm_w,       store.data_ptr(*t_qn),  128,  out.total_gpu_bytes)) return false;
-        if (!gpu_alloc_copy(&ly.k_norm_w,       store.data_ptr(*t_kn),  128,  out.total_gpu_bytes)) return false;
+        if (!st_same((pfx + "input_layernorm.weight").c_str()))
+            if (!gpu_alloc_copy(&ly.input_ln_w, store.data_ptr(*t_iln), 2048, out.total_gpu_bytes)) return false;
+        if (!st_same((pfx + "post_attention_layernorm.weight").c_str()))
+            if (!gpu_alloc_copy(&ly.post_attn_ln_w, store.data_ptr(*t_pln), 2048, out.total_gpu_bytes)) return false;
+        if (!st_same((pfx + "self_attn.q_norm.weight").c_str()))
+            if (!gpu_alloc_copy(&ly.q_norm_w, store.data_ptr(*t_qn), 128, out.total_gpu_bytes)) return false;
+        if (!st_same((pfx + "self_attn.k_norm.weight").c_str()))
+            if (!gpu_alloc_copy(&ly.k_norm_w, store.data_ptr(*t_kn), 128, out.total_gpu_bytes)) return false;
 
-        std::vector<uint16_t> h_qkv(static_cast<size_t>(Q4Plan::DRAFT_QKV_DIM) * 2048);
-        memcpy(h_qkv.data(),                                 store.data_ptr(*t_q), 2048ull * 2048 * 2);
-        memcpy(h_qkv.data() + 2048ull * 2048,                store.data_ptr(*t_k),  256ull * 2048 * 2);
-        memcpy(h_qkv.data() + (2048ull + 256ull) * 2048,     store.data_ptr(*t_v),  256ull * 2048 * 2);
-        if (!gpu_alloc_copy(&ly.w_qkv, h_qkv.data(), h_qkv.size(), out.total_gpu_bytes)) return false;
+        const bool qkv_same = st_same((pfx + "self_attn.q_proj.weight").c_str()) &&
+                              st_same((pfx + "self_attn.k_proj.weight").c_str()) &&
+                              st_same((pfx + "self_attn.v_proj.weight").c_str());
+        if (!qkv_same) {
+            std::vector<uint16_t> h_qkv(static_cast<size_t>(Q4Plan::DRAFT_QKV_DIM) * 2048);
+            memcpy(h_qkv.data(),                                 store.data_ptr(*t_q), 2048ull * 2048 * 2);
+            memcpy(h_qkv.data() + 2048ull * 2048,                store.data_ptr(*t_k),  256ull * 2048 * 2);
+            memcpy(h_qkv.data() + (2048ull + 256ull) * 2048,     store.data_ptr(*t_v),  256ull * 2048 * 2);
+            if (!gpu_alloc_copy(&ly.w_qkv, h_qkv.data(), h_qkv.size(), out.total_gpu_bytes)) return false;
+            if (!share) {
+                std::vector<uint8_t> fqkv(static_cast<size_t>(Q4Plan::DRAFT_QKV_DIM) * 2048);
+                ly.w_qkv_fp8_s = quantize_bf16_to_fp8_host_mt(h_qkv.data(), Q4Plan::DRAFT_QKV_DIM, 2048, fqkv.data(), num_threads);
+                if (!gpu_alloc_copy(&ly.w_qkv_fp8, fqkv.data(), fqkv.size(), out.total_gpu_bytes)) return false;
+            }
+        }
+        if (!share) {
+            std::vector<uint8_t> fo(2048ull * 2048);
+            std::vector<uint16_t> h_gu(static_cast<size_t>(2 * Q4Plan::DRAFT_INTERMEDIATE) * 2048);
+            memcpy(h_gu.data(), store.data_ptr(*t_gp), static_cast<size_t>(Q4Plan::DRAFT_INTERMEDIATE) * 2048 * 2);
+            memcpy(h_gu.data() + static_cast<size_t>(Q4Plan::DRAFT_INTERMEDIATE) * 2048,
+                   store.data_ptr(*t_up), static_cast<size_t>(Q4Plan::DRAFT_INTERMEDIATE) * 2048 * 2);
+            std::vector<uint8_t> fgu(h_gu.size());
+            std::vector<uint8_t> fdn(2048ull * Q4Plan::DRAFT_INTERMEDIATE);
+            ly.w_o_fp8_s   = quantize_bf16_to_fp8_host_mt(reinterpret_cast<const uint16_t*>(store.data_ptr(*t_o)), 2048, 2048, fo.data(), num_threads);
+            ly.w_gu_fp8_s  = quantize_bf16_to_fp8_host_mt(h_gu.data(), 2 * Q4Plan::DRAFT_INTERMEDIATE, 2048, fgu.data(), num_threads);
+            ly.w_dn_fp8_s  = quantize_bf16_to_fp8_host_mt(reinterpret_cast<const uint16_t*>(store.data_ptr(*t_dn)), 2048, Q4Plan::DRAFT_INTERMEDIATE, fdn.data(), num_threads);
+            if (!gpu_alloc_copy(&ly.w_o_fp8,   fo.data(),   fo.size(),   out.total_gpu_bytes)) return false;
+            if (!gpu_alloc_copy(&ly.w_gu_fp8,  fgu.data(),  fgu.size(),  out.total_gpu_bytes)) return false;
+            if (!gpu_alloc_copy(&ly.w_dn_fp8,  fdn.data(),  fdn.size(),  out.total_gpu_bytes)) return false;
+        }
 
-        std::vector<uint8_t> fqkv(static_cast<size_t>(Q4Plan::DRAFT_QKV_DIM) * 2048);
-        std::vector<uint8_t> fo(2048ull * 2048);
-        std::vector<uint16_t> h_gu(static_cast<size_t>(2 * Q4Plan::DRAFT_INTERMEDIATE) * 2048);
-        memcpy(h_gu.data(), store.data_ptr(*t_gp), static_cast<size_t>(Q4Plan::DRAFT_INTERMEDIATE) * 2048 * 2);
-        memcpy(h_gu.data() + static_cast<size_t>(Q4Plan::DRAFT_INTERMEDIATE) * 2048,
-               store.data_ptr(*t_up), static_cast<size_t>(Q4Plan::DRAFT_INTERMEDIATE) * 2048 * 2);
-        std::vector<uint8_t> fgu(h_gu.size());
-        std::vector<uint8_t> fdn(2048ull * Q4Plan::DRAFT_INTERMEDIATE);
-        ly.w_qkv_fp8_s = quantize_bf16_to_fp8_host_mt(h_qkv.data(), Q4Plan::DRAFT_QKV_DIM, 2048, fqkv.data(), num_threads);
-        ly.w_o_fp8_s   = quantize_bf16_to_fp8_host_mt(reinterpret_cast<const uint16_t*>(store.data_ptr(*t_o)), 2048, 2048, fo.data(), num_threads);
-        ly.w_gu_fp8_s  = quantize_bf16_to_fp8_host_mt(h_gu.data(), 2 * Q4Plan::DRAFT_INTERMEDIATE, 2048, fgu.data(), num_threads);
-        ly.w_dn_fp8_s  = quantize_bf16_to_fp8_host_mt(reinterpret_cast<const uint16_t*>(store.data_ptr(*t_dn)), 2048, Q4Plan::DRAFT_INTERMEDIATE, fdn.data(), num_threads);
-        if (!gpu_alloc_copy(&ly.w_qkv_fp8, fqkv.data(), fqkv.size(), out.total_gpu_bytes)) return false;
-        if (!gpu_alloc_copy(&ly.w_o_fp8,   fo.data(),   fo.size(),   out.total_gpu_bytes)) return false;
-        if (!gpu_alloc_copy(&ly.w_gu_fp8,  fgu.data(),  fgu.size(),  out.total_gpu_bytes)) return false;
-        if (!gpu_alloc_copy(&ly.w_dn_fp8,  fdn.data(),  fdn.size(),  out.total_gpu_bytes)) return false;
-
-        if (!gpu_alloc_copy(&ly.attn_conv_base, store.data_ptr(*t_acb), 2ull * 2 * 2048, out.total_gpu_bytes)) return false;
-        if (!gpu_alloc_copy(&ly.attn_conv_proj, store.data_ptr(*t_acp), 512ull * 2048,   out.total_gpu_bytes)) return false;
-        if (!gpu_alloc_copy(&ly.mlp_conv_base,  store.data_ptr(*t_mcb), 2ull * 2 * 2048, out.total_gpu_bytes)) return false;
-        if (!gpu_alloc_copy(&ly.mlp_conv_proj,  store.data_ptr(*t_mcp), 512ull * 2048,   out.total_gpu_bytes)) return false;
+        if (!st_same((pfx + "attention_conv.base_kernel").c_str()))
+            if (!gpu_alloc_copy(&ly.attn_conv_base, store.data_ptr(*t_acb), 2ull * 2 * 2048, out.total_gpu_bytes)) return false;
+        if (!st_same((pfx + "attention_conv.kernel_projection.weight").c_str()))
+            if (!gpu_alloc_copy(&ly.attn_conv_proj, store.data_ptr(*t_acp), 512ull * 2048,   out.total_gpu_bytes)) return false;
+        if (!st_same((pfx + "mlp_conv.base_kernel").c_str()))
+            if (!gpu_alloc_copy(&ly.mlp_conv_base,  store.data_ptr(*t_mcb), 2ull * 2 * 2048, out.total_gpu_bytes)) return false;
+        if (!st_same((pfx + "mlp_conv.kernel_projection.weight").c_str()))
+            if (!gpu_alloc_copy(&ly.mlp_conv_proj,  store.data_ptr(*t_mcp), 512ull * 2048,   out.total_gpu_bytes)) return false;
     }
 
-    // 6. Dual-Gated 8-Table WideEngram-56
+    // 6. Dual-Gated 8-Table WideEngram-56 (share 2.0 GiB frozen tables when byte-identical!)
     const char* eng_names[8] = {
         "engram.e3_0.weight", "engram.e3_1.weight", "engram.e4_0.weight", "engram.e4_1.weight",
         "engram.e5_0.weight", "engram.e5_1.weight", "engram.e6_0.weight", "engram.e6_1.weight"
@@ -2619,7 +3032,9 @@ bool load_dspark16_weights(const std::string& dspark_dir, DrafterModelWeights& o
             const size_t n_slots = static_cast<size_t>(te->shape[0]);
             if (i == 0) out.engram_slots_34 = static_cast<int>(n_slots);
             if (i == 4) out.engram_slots_56 = static_cast<int>(n_slots);
-            if (!gpu_alloc_copy(&out.eng_tables[i], store.data_ptr(*te), n_slots * out.selector_rank, out.total_gpu_bytes)) return false;
+            if (!st_same(eng_names[i])) {
+                if (!gpu_alloc_copy(&out.eng_tables[i], store.data_ptr(*te), n_slots * out.selector_rank, out.total_gpu_bytes)) return false;
+            }
         }
         const auto* t_qp   = store.get("engram.q_proj.weight");
         const auto* t_kp   = store.get("engram.k_proj.weight");
@@ -2630,14 +3045,102 @@ bool load_dspark16_weights(const std::string& dspark_dir, DrafterModelWeights& o
             return false;
         }
         out.engram_gate_dim = static_cast<int>(t_qp->shape[0]);
-        if (!gpu_alloc_copy(&out.eng_q_proj,    store.data_ptr(*t_qp),   static_cast<size_t>(out.engram_gate_dim) * 2048, out.total_gpu_bytes)) return false;
-        if (!gpu_alloc_copy(&out.eng_k_proj,    store.data_ptr(*t_kp),   static_cast<size_t>(out.engram_gate_dim) * out.selector_rank, out.total_gpu_bytes)) return false;
-        if (!gpu_alloc_copy(&out.eng_q_proj_56, store.data_ptr(*t_qp56), static_cast<size_t>(out.engram_gate_dim) * 2048, out.total_gpu_bytes)) return false;
-        if (!gpu_alloc_copy(&out.eng_k_proj_56, store.data_ptr(*t_kp56), static_cast<size_t>(out.engram_gate_dim) * out.selector_rank, out.total_gpu_bytes)) return false;
+        if (!st_same("engram.q_proj.weight"))
+            if (!gpu_alloc_copy(&out.eng_q_proj,    store.data_ptr(*t_qp),   static_cast<size_t>(out.engram_gate_dim) * 2048, out.total_gpu_bytes)) return false;
+        if (!st_same("engram.k_proj.weight"))
+            if (!gpu_alloc_copy(&out.eng_k_proj,    store.data_ptr(*t_kp),   static_cast<size_t>(out.engram_gate_dim) * out.selector_rank, out.total_gpu_bytes)) return false;
+        if (!st_same("engram.q_proj_56.weight"))
+            if (!gpu_alloc_copy(&out.eng_q_proj_56, store.data_ptr(*t_qp56), static_cast<size_t>(out.engram_gate_dim) * 2048, out.total_gpu_bytes)) return false;
+        if (!st_same("engram.k_proj_56.weight"))
+            if (!gpu_alloc_copy(&out.eng_k_proj_56, store.data_ptr(*t_kp56), static_cast<size_t>(out.engram_gate_dim) * out.selector_rank, out.total_gpu_bytes)) return false;
         out.eng_gate_scale    = store.read_scalar_f32("engram.gate_scale", 4.0f);
         out.eng_gate_bias     = store.read_scalar_f32("engram.gate_bias", 0.0f);
         out.eng_gate_scale_56 = store.read_scalar_f32("engram.gate_scale_56", 4.0f);
         out.eng_gate_bias_56  = store.read_scalar_f32("engram.gate_bias_56", 0.0f);
+    }
+    }
+    if (!share) {
+
+    // V7 Track 4B: optional MacroForge binary (deterministic idiom table + neural idiom gate).
+    {
+        std::string mpath = dspark_dir + "/q4_macro_forge.bin";
+        std::ifstream mf(mpath, std::ios::binary);
+        if (mf) {
+            struct MFHeader {
+                uint64_t magic;
+                uint32_t version, num_idioms, num_ctx, max_len, hidden, gate_hidden;
+                float threshold;
+                uint32_t flags;
+                uint32_t reserved[6];
+            };
+            static_assert(sizeof(MFHeader) == 64, "MFHeader must be 64 bytes");
+            MFHeader h{};
+            mf.read(reinterpret_cast<char*>(&h), sizeof(h));
+            constexpr uint64_t MF_MAGIC = 0x51344D4143524F47ULL; // "Q4MACROG"
+            if (mf && h.magic == MF_MAGIC && h.hidden == 2048 && h.max_len <= 6 &&
+                h.gate_hidden > 0 && h.gate_hidden <= 2048 && h.num_idioms > 0 && h.num_ctx > 0) {
+                const size_t N = h.num_idioms;
+                const size_t NC = h.num_ctx;
+                const size_t GH = h.gate_hidden;
+                std::vector<uint32_t> raw(N * 10), lengths(N), first(N), prevs(N), toks(N * 6);
+                mf.read(reinterpret_cast<char*>(raw.data()), raw.size() * sizeof(uint32_t));
+                for (size_t i = 0; i < N; ++i) {
+                    lengths[i] = raw[i * 10 + 0];
+                    first[i]   = raw[i * 10 + 1];
+                    prevs[i]   = raw[i * 10 + 2];
+                    for (int k = 0; k < 6; ++k) toks[i * 6 + k] = raw[i * 10 + 4 + k];
+                }
+                std::vector<uint64_t> keys(NC);
+                std::vector<uint32_t> cids(NC);
+                std::vector<float> cp(NC);
+                std::vector<float> w1h(GH * 2048), b1h(GH), w1t(GH * 2048), w1p(GH * 2048);
+                std::vector<float> w1d(GH), w1c(GH), w1r(GH), w2(GH);
+                float b2 = 0.0f;
+                mf.read(reinterpret_cast<char*>(keys.data()), keys.size() * sizeof(uint64_t));
+                mf.read(reinterpret_cast<char*>(cids.data()), cids.size() * sizeof(uint32_t));
+                mf.read(reinterpret_cast<char*>(cp.data()), cp.size() * sizeof(float));
+                mf.read(reinterpret_cast<char*>(w1h.data()), w1h.size() * sizeof(float));
+                mf.read(reinterpret_cast<char*>(b1h.data()), b1h.size() * sizeof(float));
+                mf.read(reinterpret_cast<char*>(w1t.data()), w1t.size() * sizeof(float));
+                mf.read(reinterpret_cast<char*>(w1p.data()), w1p.size() * sizeof(float));
+                mf.read(reinterpret_cast<char*>(w1d.data()), w1d.size() * sizeof(float));
+                mf.read(reinterpret_cast<char*>(w1c.data()), w1c.size() * sizeof(float));
+                mf.read(reinterpret_cast<char*>(w1r.data()), w1r.size() * sizeof(float));
+                mf.read(reinterpret_cast<char*>(w2.data()), w2.size() * sizeof(float));
+                mf.read(reinterpret_cast<char*>(&b2), sizeof(float));
+                if (mf) {
+                    if (!gpu_alloc_copy(&out.macro_lengths, lengths.data(), lengths.size(), out.total_gpu_bytes)) return false;
+                    if (!gpu_alloc_copy(&out.macro_first, first.data(), first.size(), out.total_gpu_bytes)) return false;
+                    if (!gpu_alloc_copy(&out.macro_prev, prevs.data(), prevs.size(), out.total_gpu_bytes)) return false;
+                    if (!gpu_alloc_copy(&out.macro_tokens, toks.data(), toks.size(), out.total_gpu_bytes)) return false;
+                    if (!gpu_alloc_copy(&out.macro_ctx_keys, keys.data(), keys.size(), out.total_gpu_bytes)) return false;
+                    if (!gpu_alloc_copy(&out.macro_ctx_idiom, cids.data(), cids.size(), out.total_gpu_bytes)) return false;
+                    if (!gpu_alloc_copy(&out.macro_ctx_prec, cp.data(), cp.size(), out.total_gpu_bytes)) return false;
+                    if (!gpu_alloc_copy(&out.macro_w1h, w1h.data(), w1h.size(), out.total_gpu_bytes)) return false;
+                    if (!gpu_alloc_copy(&out.macro_b1h, b1h.data(), b1h.size(), out.total_gpu_bytes)) return false;
+                    if (!gpu_alloc_copy(&out.macro_w1t, w1t.data(), w1t.size(), out.total_gpu_bytes)) return false;
+                    if (!gpu_alloc_copy(&out.macro_w1p, w1p.data(), w1p.size(), out.total_gpu_bytes)) return false;
+                    if (!gpu_alloc_copy(&out.macro_w1d, w1d.data(), w1d.size(), out.total_gpu_bytes)) return false;
+                    if (!gpu_alloc_copy(&out.macro_w1c, w1c.data(), w1c.size(), out.total_gpu_bytes)) return false;
+                    if (!gpu_alloc_copy(&out.macro_w1r, w1r.data(), w1r.size(), out.total_gpu_bytes)) return false;
+                    if (!gpu_alloc_copy(&out.macro_w2, w2.data(), w2.size(), out.total_gpu_bytes)) return false;
+                    out.macro_b2 = b2;
+                    out.has_macro_forge = true;
+                    out.macro_num_idioms = static_cast<int>(N);
+                    out.macro_num_ctx = static_cast<int>(NC);
+                    out.macro_max_len = static_cast<int>(h.max_len);
+                    out.macro_gate_hidden = static_cast<int>(GH);
+                    out.macro_threshold = h.threshold;
+                    if (verbose) {
+                        fprintf(stderr, "[q4_weight_loader] Loaded V7 MacroForge: idioms=%zu ctx=%zu max_len=%u gate_hidden=%zu thr=%.3f (%.2f MB)\n",
+                                N, NC, h.max_len, GH, h.threshold,
+                                static_cast<double>(out.total_gpu_bytes) / (1024.0 * 1024.0));
+                    }
+                }
+            }
+        }
+    }
+
     }
 
     out.loaded       = true;

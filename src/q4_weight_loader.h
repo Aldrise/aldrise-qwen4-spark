@@ -7,6 +7,8 @@
 #pragma once
 
 #include "q4_plan.h"
+#include <cuda_runtime.h>
+#include "w6_hc_pack.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -39,21 +41,29 @@ struct LoadOptions {
     std::string ple_4bit_path = "";     // Stage 3C: 4-bit Gaussian Lloyd-Max Layer-1 PLE table (9.686 GiB = -9.39 GiB VRAM!)
     std::string moe_qtip_w13_path = ""; // Offline QTIP L=16 HYB-2048 Had-64 MoE W13 checkpoint (routed + shared)
     std::string moe_qtip_w2_path = "";  // Offline QTIP L=16 HYB-2048 Had-64 MoE W2 checkpoint (routed + shared)
+    std::string moe_shared_qtip_w13_path = ""; // V8: Optional K=7 3.53-bpw Shared-Expert QTIP W13 override when routed W13 uses mixed K5/K7!
     std::string moe_tail_qtip_w13_path = ""; // Multi-Copy Mipmap Tail QTIP W13 (e.g. MIP-1 2.66b or MIP-2 Trellis 2.01b)
     std::string moe_tail_qtip_w2_path = "";  // Multi-Copy Mipmap Tail QTIP W2 (e.g. MIP-1 2.68b or MIP-2 Trellis 2.03b)
+    // V7 WT16 RCO-Safe-Floor25b: reject any QTIP MoE layer below 2.5 bits
+    // (bits_x2 < 5).  Guarantees no 2.0-bit W13/W2 layers while retaining the
+    // ~10.0 GiB mixed-trunk MoE DRAM saving.
+    bool moe_qtip_safe25b = false;
     std::string moe_2bit_path = "";     // ALDRISE-LOD Bit-LOD: Packed 2.0-bit Lloyd-Max Had-64 Cholesky-LDLQ routed MoE!
     std::string lod_patch_path = "";    // ALDRISE-LOD Unified Patch: Folded Shared-Expert LoRA + Distilled Routers + Half-MoE skip!
     bool disagg_nvfp4_prefill = false;  // Wave A3: Keep native NVFP4 MoE weights resident in unified RAM for 479-TFLOPS mxf4nvf4 prefill alongside 3.25-bpw QTIP decode!
     bool lm_pass1_1bit = false;       // Tiered 32K+384spec 3-bit Hot + 1.008-bit Cold Had-32 Pass-1 lm_head + Exact BF16 refine
     bool lm_pass1_nvfp4 = false;      // NVFP4 Pass-1 lm_head + Exact BF16 refine
+    std::string lm_cert_pca32_path = ""; // V8 Certified Cauchy-Schwarz + Rank-32 Orthogonal Residual PCA LM-Head (q4_lm_cert_pca32.bin)
     std::string lm_hot_vocab_path = "";
     std::string cache_dir = "/tmp";
     bool skip_ple_table = false;      // Debug-only flag (default false = ALWAYS load full 128-shard PLE!)
+    int  dense_qtip_keep_out = 0;     // V8: 0=all QTIP, 1=attn_o FP8, 2=all 40 FP8, 3=all 40 BF16 decode, 4=30x gdn_out W8A16 + 10x attn_o BF16, 5=all 40 W8A16 decode
     bool verbose = true;
 };
 
 // Qwen4MoeTextGatedResidual (hc_count=4, hc_lowrank=256)
 struct HyperConnWeights {
+    int w6_hc = 0;
     bool has_combine = true;
     __nv_bfloat16* hc_norm_w = nullptr;      // [8192] (group-2048 RMSNorm, 1+w)
     // Exact BF16 weights (always loaded in BF16 mode; w_down_inj packs [w_down[256]; w_inj[4]] = [260, 8192] or [256, 8192])
@@ -127,6 +137,8 @@ struct TargetLayerWeights {
     // ---- GDN (linear_attn) weights (30 layers) ----
     __nv_bfloat16* gdn_w_qkvz_bf16 = nullptr; // [12288, 2048] BF16 (dense_mode == BF16)
     __nv_bfloat16* gdn_w_out_bf16  = nullptr; // [2048, 4096] BF16
+    int8_t*        gdn_w_out_w8g32 = nullptr; // [2048, 4096] INT8 group-32 (W8A16 KeepOut 4/5)
+    __nv_bfloat16* gdn_w_out_w8g32_sc = nullptr; // [2048, 128] BF16 scales
     __nv_fp8_e4m3* gdn_w_qkvz_fp8  = nullptr; // [12288, 2048] FP8 (dense_mode >= FP8)
     float          gdn_ws_qkv = 1.0f;
     float          gdn_ws_z   = 1.0f;
@@ -148,6 +160,8 @@ struct TargetLayerWeights {
     // ---- Full-Attn + QSA Indexer weights (10 layers) ----
     __nv_bfloat16* attn_w_qkv_bf16 = nullptr; // [9216, 2048] BF16 (qgate[8192]||k[512]||v[512])
     __nv_bfloat16* attn_w_o_bf16   = nullptr; // [2048, 4096] BF16
+    int8_t*        attn_w_o_w8g32  = nullptr; // [2048, 4096] INT8 group-32 (W8A16 KeepOut 5)
+    __nv_bfloat16* attn_w_o_w8g32_sc = nullptr; // [2048, 128] BF16 scales
     __nv_fp8_e4m3* attn_w_qkv_fp8  = nullptr; // [9216, 2048] FP8
     float          attn_ws_q = 1.0f;
     float          attn_ws_k = 1.0f;
@@ -218,9 +232,11 @@ struct TargetLayerWeights {
     bool has_attn_o_qtip()   const { return attn_w_o_qtip_q != nullptr; }
 
     // ---- Offline Calibrated QTIP L=16 HYB-2048 + Had-64 MoE W13 & W2 (routed + shared!) ----
+    bool    indexed_w13 = false, indexed_w2 = false;
     bool    use_w13_qtip = false;
     bool    use_w2_qtip  = false;
     int     qtip_w13_bits_x2 = 0;
+    int     qtip_sh_w13_bits_x2 = 0;
     int     qtip_w2_bits_x2  = 0;
     uint4*  moe_w13_qtip_q   = nullptr; __half* moe_w13_qtip_rs = nullptr;
     uint4*  sh_w13_qtip_q    = nullptr; __half* sh_w13_qtip_rs  = nullptr;
@@ -271,6 +287,14 @@ struct TargetModelWeights {
     uint4*         lm_head_q = nullptr;       // [7760, 64, 32] uint4 NVFP4
     uint16_t*      lm_head_s = nullptr;
     float          lm_head_ws2 = 1.0f;
+    bool           has_lm_cert_pca32 = false;
+    int            lm_cert_rank      = 32;     // 32, 64, or 128
+    __nv_bfloat16* lm_cert_v_bf16 = nullptr;  // [2048, lm_cert_rank] BF16
+    __nv_bfloat16* lm_cert_c_bf16 = nullptr;  // [vocab_local, lm_cert_rank] BF16 (optional fallback)
+    uint8_t*       lm_cert_c_fp8  = nullptr;  // [vocab_local, lm_cert_rank] FP8 E4M3 (30.3 MiB @ rank=128!)
+    float*         lm_cert_c_sc_f32 = nullptr;// [vocab_local] FP32 per-row FP8 scale
+    float*         lm_cert_r_f32  = nullptr;  // [vocab_local] FP32 (0.99 MB @ TP=1)
+    float*         lm_cert_r_fp8_f32 = nullptr; // [vocab_local] FP32 outward-rounded radius including exact FP8 C + FP16 U slack!
 
     // Tiered 1-bit Hot-Vocab Pass-1 lm_head (32K+384 3-bit Hot + Cold 1.008-bit Had-32, ~83 MB!)
     int            lm_head_hot_rows = 0;
@@ -356,8 +380,16 @@ struct DrafterModelWeights {
     __nv_bfloat16* norm_w          = nullptr; // [2048] BF16 (standard RMSNorm)
     DrafterLayerWeights layers[Q4Plan::DRAFT_NUM_LAYERS];
 
+    // WT-9 Track A1: 5-layer contiguous KV-only 3-bit pack [N = 5*512, K = 2048]
+    // (rows 0..511 = layer 0 KV, 512..1023 = layer 1, ...) + per-32-row ws2 scales.
+    uint4*    all_kv_q3      = nullptr;
+    uint32_t* all_kv_s3      = nullptr;
+    float*    all_kv_ws2_3b  = nullptr; // [DRAFT_NUM_LAYERS * 16]
+
     // Stage 3C: ALDRISE Q4-DSpark-16 + WideEngram-56 + INT8 DP4A Markov + NVFP4 32K lm_head!
     bool           is_dspark16      = false;
+    std::string    dspark_src_dir;             // WT-29: source dir for q3 tensor dedup
+    int            photon_sink_pins = 0;       // WT-12 PHOTON: R pinned prefix KV sinks (0=baseline)
     int            draft_vocab_size = 0;       // 32768 (or 98304 w/ dynamic BPE prose extension!)
     int            markov_vocab_size = 32768;  // 32768 trained INT8 Markov rows
     int32_t*       d_sub_ids        = nullptr; // [draft_vocab_size] sub-vocab -> full 248K token IDs
@@ -387,6 +419,36 @@ struct DrafterModelWeights {
     float          eng_gate_scale_56 = 4.0f;
     float          eng_gate_bias_56  = 0.0f;
 
+    // ---- V7 Track 4A: learned full-vocab Target-LM-Head Pointer Bridge ----
+    bool           has_pointer_bridge = false;
+    int            pointer_bridge_dim = 0;     // 2048
+    __nv_bfloat16* ptr_bridge      = nullptr;  // [2048, 2048] BF16
+    __nv_bfloat16* ptr_bridge_norm = nullptr;  // [2048] BF16
+
+    // ---- V7 Track 4B: Macro-Continuation / Idiom-Gate head + deterministic idiom table ----
+    bool           has_macro_forge = false;
+    int            macro_num_idioms = 0;
+    int            macro_num_ctx = 0;
+    int            macro_max_len = 6;
+    int            macro_gate_hidden = 0;
+    float          macro_threshold = 0.85f;
+    uint32_t*      macro_lengths = nullptr;    // [num_idioms]
+    uint32_t*      macro_first   = nullptr;    // [num_idioms]
+    uint32_t*      macro_prev    = nullptr;    // [num_idioms]
+    uint32_t*      macro_tokens  = nullptr;    // [num_idioms, 6]
+    uint64_t*      macro_ctx_keys = nullptr;   // [num_ctx] (prev<<18 | first)
+    uint32_t*      macro_ctx_idiom = nullptr;  // [num_ctx]
+    float*         macro_ctx_prec = nullptr;   // [num_ctx]
+    float*         macro_w1h = nullptr;        // [gate_hidden, 2048]
+    float*         macro_b1h = nullptr;        // [gate_hidden]
+    float*         macro_w1t = nullptr;        // [gate_hidden, 2048]
+    float*         macro_w1p = nullptr;        // [gate_hidden, 2048]
+    float*         macro_w1d = nullptr;        // [gate_hidden]
+    float*         macro_w1c = nullptr;        // [gate_hidden]
+    float*         macro_w1r = nullptr;        // [gate_hidden]
+    float*         macro_w2  = nullptr;        // [gate_hidden]
+    float          macro_b2 = 0.0f;
+
     size_t total_gpu_bytes = 0;
 
     void free_all();
@@ -400,8 +462,12 @@ bool load_drafter_weights(const std::string& drafter_dir, DrafterModelWeights& o
                           const std::string& cache_dir = "/tmp", int num_threads = 16);
 
 // Stage 3C: ALDRISE Q4-DSpark-16 + WideEngram-56 + INT8 DP4A Markov + NVFP4 32K lm_head loader!
+// WT-29: when `share` is non-null (drafter-pool mode), only the specialist's
+// 3-bit Had-32 backbone + INT8 Markov codebook are loaded/allocated; every other
+// tensor (including the frozen WideEngram tables) aliases `share` (slot 0).
 bool load_dspark16_weights(const std::string& dspark_dir, DrafterModelWeights& out,
                            bool verbose = true, int num_threads = 16,
-                           const std::string& base_model_dir = "");
+                           const std::string& base_model_dir = "",
+                           const DrafterModelWeights* share = nullptr);
 
 } // namespace q4_eng

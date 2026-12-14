@@ -37,6 +37,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -706,6 +707,9 @@ def gate_5_prefix_cache(base_url: str, model: str, api_key: str | None) -> GateR
     ok2b = ("4492" in r2b.content) and ("5504" in r2b.content) and ("8819" not in r2b.content)
     hit_ratio = (r2a.cached_tokens / max(r2a.prompt_tokens, 1)) if r2a.prompt_tokens else 0.0
     branch_hit = (r2b.cached_tokens / max(r2b.prompt_tokens, 1)) if r2b.prompt_tokens else 0.0
+    # A cache-enabled follow-up must produce a real positive hit on BOTH branches.
+    # Zero reuse is not a cache pass; label a disabled/unavailable cache separately.
+    hits_ok = (r2a.cached_tokens > 0) and (r2b.cached_tokens > 0)
 
     details = []
     if not ok1:
@@ -715,11 +719,14 @@ def gate_5_prefix_cache(base_url: str, model: str, api_key: str | None) -> GateR
     if not ok2b:
         details.append(f"T2B branched rollback failed (or leaked 8819!): {r2b.content!r}")
 
-    status = "PASS" if (ok1 and ok2a and ok2b) else "FAIL"
-    summary = f"linear={ok2a} branch={ok2b} cache_hit={hit_ratio*100:.0f}%/{branch_hit*100:.0f}% ttft={r2a.ttft_s*1000:.0f}ms"
+    if not hits_ok:
+        details.append(f"cache disabled or no reuse: linear={hit_ratio*100:.0f}% branch={branch_hit*100:.0f}% (need >0% on both)")
+    status = "PASS" if (ok1 and ok2a and ok2b and hits_ok) else "FAIL"
+    cache_label = "enabled" if hits_ok else "disabled/unavailable"
+    summary = f"linear={ok2a} branch={ok2b} cache={cache_label} cache_hit={hit_ratio*100:.0f}%/{branch_hit*100:.0f}% ttft={r2a.ttft_s*1000:.0f}ms"
     return GateResult(
         "G5", "Prefix-Cache State", status, dt, summary,
-        metrics={"t1_ok": ok1, "linear_ok": ok2a, "branch_ok": ok2b,
+        metrics={"t1_ok": ok1, "linear_ok": ok2a, "branch_ok": ok2b, "cache_enabled": hits_ok,
                  "linear_cache_pct": round(hit_ratio * 100, 1), "branch_cache_pct": round(branch_hit * 100, 1),
                  "warm_ttft_ms": round(r2a.ttft_s * 1000, 1)},
         details=details,
@@ -766,10 +773,13 @@ def gate_6_long_context(base_url: str, model: str, api_key: str | None, target_c
         {"role": "system", "content": "Extract the 4 [AUDIT_RECORD] secret_token values for k1, k2, k3, k4 and reply with ONLY a valid raw JSON object: {\"k1\":\"...\",\"k2\":\"...\",\"k3\":\"...\",\"k4\":\"...\"}."},
         {"role": "user", "content": haystack + "\n\nReturn ONLY the JSON object with keys k1, k2, k3, k4."},
     ]
-    r = chat_call(base_url, model, msgs, api_key=api_key, temperature=0.0, max_tokens=1024, stream=True, timeout=300)
+    fresh_salt = f"g6-cold-{time.time_ns()}-{uuid.uuid4().hex}"
+    r = chat_call(base_url, model, msgs, api_key=api_key, temperature=0.0, max_tokens=1024,
+                  stream=True, timeout=300, extra={"cache_salt": fresh_salt})
     dt = time.perf_counter() - t0
     if not r.ok:
         return GateResult("G6", f"Long-Ctx ({target_ctx//1000}K)", "FAIL", dt, f"HTTP error: {r.error}")
+    cold_ok = (r.cached_tokens == 0)
 
     found = sum(1 for v in needles.values() if v in r.content)
     parsed_exact = 0
@@ -787,8 +797,11 @@ def gate_6_long_context(base_url: str, model: str, api_key: str | None, target_c
     if found < 4 or parsed_exact < 4:
         details.append(f"Needles found={found}/4 json_exact={parsed_exact}/4 | resp={r.content[:260]!r}")
 
-    status = "PASS" if (found == 4 and parsed_exact == 4) else "FAIL"
-    summary = f"needles={parsed_exact}/4 pt={r.prompt_tokens} ttft={r.ttft_s:.2f}s prefill={prefill_tps:,.0f} tok/s"
+    if not cold_ok:
+        details.append(f"cold trial reused {r.cached_tokens} cached tokens (fresh salt must yield 0)")
+    status = "PASS" if (found == 4 and parsed_exact == 4 and cold_ok) else "FAIL"
+    summary = (f"needles={parsed_exact}/4 pt={r.prompt_tokens} cached={r.cached_tokens} "
+               f"ttft={r.ttft_s:.2f}s prefill={prefill_tps:,.0f} tok/s")
     return GateResult(
         "G6", f"Long-Ctx ({target_ctx//1000}K)", status, dt, summary,
         metrics={"needles_exact": parsed_exact, "needles_substr": found, "prompt_tokens": r.prompt_tokens,

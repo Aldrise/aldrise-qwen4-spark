@@ -20,9 +20,11 @@
 //         W2_q:   [256, 64(h_blk), 32(k16), 2*BITS_X2] uint4  (tile0=rows 0..15, tile1=rows 16..31)
 //         W2_rs:  [256, 2048]                          __half (per-row FP16 scale, multiplied ONCE in epilogue)
 #pragma once
+#include "per_expert_qtip.cuh"
 
 #include <cstdint>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -68,7 +70,7 @@ class MappedQtipMoeStore {
 public:
     ~MappedQtipMoeStore() { close_file(); }
 
-    bool open_file(const char* path, uint32_t expected_kind) {
+    bool open_file(const char* path, uint32_t expected_kind, bool require_floor25b = false, bool allow_v2 = false) {
         close_file();
         fd_ = ::open(path, O_RDONLY);
         if (fd_ < 0) return false;
@@ -86,6 +88,11 @@ public:
         }
         ::madvise(const_cast<uint8_t*>(base_), size_, MADV_SEQUENTIAL);
         std::memcpy(&hdr_, base_, sizeof(hdr_));
+        if (is_indexed()) {
+            if (allow_v2 && per_expert_qtip::validate(hdr_, base_, size_, expected_kind)) return true;
+            close_file();
+            return false;
+        }
         if (hdr_.magic != QTIP_MOE_MAGIC || hdr_.version != QTIP_MOE_VERSION ||
             hdr_.kind != expected_kind || hdr_.num_layers != 40 || hdr_.num_routed != 256) {
             close_file();
@@ -94,6 +101,14 @@ public:
         for (uint32_t l = 0; l < hdr_.num_layers; ++l) {
             const auto& e = hdr_.layers[l];
             if (e.bits_x2 < 3 || e.bits_x2 > 7) {
+                close_file();
+                return false;
+            }
+            // V7 WT16 RCO-Safe-Floor25b quality gate: no layer may fall to the
+            // 2.0-bit (bits_x2==4) trellis rung on the certified trunk.
+            if (require_floor25b && e.bits_x2 < 5) {
+                fprintf(stderr, "[qtip-moe] FATAL: %s layer %u is %.2f-bit < 2.5-bit RCO-Safe-Floor25b minimum\n",
+                        path, l, static_cast<double>(e.bits_x2) * 0.5);
                 close_file();
                 return false;
             }
@@ -128,6 +143,11 @@ public:
         size_ = 0;
     }
 
+    bool is_indexed() const { return hdr_.version == per_expert_qtip::version; }
+    size_t routed_size_u4(int l, size_t v1_size) const {
+        return is_indexed() ? per_expert_qtip::routed_u4(hdr_, l) : v1_size;
+    }
+
     uint32_t layer_bits_x2(int layer_idx) const {
         return (layer_idx >= 0 && layer_idx < 40) ? hdr_.layers[layer_idx].bits_x2 : 0u;
     }
@@ -148,6 +168,8 @@ public:
         if (!base_ || hdr_.kind != QTIP_KIND_W13 || layer_idx < 0 || layer_idx >= 40) return false;
         if ((I_o & 15) != 0 || (I_r & 15) != 0 || I_o < 0 || I_o + I_r > 512) return false;
 
+        if (is_indexed()) return per_expert_qtip::copy_tp1(hdr_, base_, layer_idx, I_o, I_r,
+                    dst_routed_q, dst_routed_rs, dst_shared_q, dst_shared_rs);
         const auto& ent = hdr_.layers[layer_idx];
         const size_t u4_pair = static_cast<size_t>(2u * ent.bits_x2);
         const size_t q_per_blk = 128ull * u4_pair;        // uint4s per n_blk
@@ -193,6 +215,8 @@ public:
         if (!base_ || hdr_.kind != QTIP_KIND_W2 || layer_idx < 0 || layer_idx >= 40) return false;
         if ((I_o & 63) != 0 || (I_r & 63) != 0 || I_o < 0 || I_o + I_r > 512) return false;
 
+        if (is_indexed()) return per_expert_qtip::copy_tp1(hdr_, base_, layer_idx, I_o, I_r,
+                    dst_routed_q, dst_routed_rs, dst_shared_q, dst_shared_rs);
         const auto& ent = hdr_.layers[layer_idx];
         const size_t u4_pair = static_cast<size_t>(2u * ent.bits_x2);
         constexpr size_t G_FULL = 32ull;

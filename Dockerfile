@@ -1,22 +1,22 @@
-# Multi-stage ~2.5 GB CUDA 13 image for ALDRISE Qwen4-35B-A3B (zero PyTorch / vLLM bloat)
+# Optional compiler image. Export host binaries with
+# docker build --output type=local,dest=build .
+# Add --build-arg LEADERBOARD=1 to compile both profiles.
 ARG CUDA_TAG=13.0.0
 FROM nvidia/cuda:${CUDA_TAG}-devel-ubuntu24.04 AS builder
 ARG SM_ARCH=sm_121a
-RUN apt-get update && apt-get install -y --no-install-recommends build-essential libibverbs-dev && rm -rf /var/lib/apt/lists/*
+ARG LEADERBOARD=0
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY Makefile ./
-COPY src ./src
-RUN make -j"$(nproc)" SM_ARCH=${SM_ARCH} && (make rdma SM_ARCH=${SM_ARCH} || true)
-
-FROM nvidia/cuda:${CUDA_TAG}-base-ubuntu24.04
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    python3 python3-pip libcublas-13-0 libibverbs1 ca-certificates curl && \
-    pip3 install --no-cache-dir --break-system-packages \
-      fastapi uvicorn transformers tiktoken huggingface_hub jinja2 && \
-    rm -rf /var/lib/apt/lists/*
-WORKDIR /app
-COPY --from=builder /src/build/ /app/bin/
-COPY server/server_ipc.py /app/server/server_ipc.py
-COPY eval/aldrise_quickgate.py /app/eval/aldrise_quickgate.py
-COPY scripts/ /app/scripts/
-EXPOSE 8014
+COPY src/ ./src/
+COPY profiles/leaderboard/ ./profiles/leaderboard/
+# The driver is supplied by the host at runtime. Only its link stub is needed here.
+ENV LIBRARY_PATH=/usr/local/cuda/lib64/stubs
+RUN set -eu; make -j4 SM_ARCH="$SM_ARCH"; \
+    mkdir /out; cp build/q4_engine build/libdual_sam_v2.so /out/; \
+    if [ "$LEADERBOARD" = 1 ]; then \
+        make -j4 leaderboard SM_ARCH="$SM_ARCH"; mkdir /out/leaderboard; \
+        cp build/leaderboard/q4_engine build/leaderboard/libdual_sam_v2.so /out/leaderboard/; \
+    fi
+FROM scratch
+COPY --from=builder /out/ /

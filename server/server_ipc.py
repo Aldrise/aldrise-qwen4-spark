@@ -10,17 +10,22 @@ Milestone 5 Upgrades:
     and prefix cache (`prefix_cache_queries`, `prefix_cache_hits`) in both `/metrics` AND response `usage`!
 """
 import argparse
+import array
 import asyncio
+import base64
 from collections import OrderedDict
 import hashlib
+import io
 import json
 import os
 import queue
 import re
 import socket
 import struct
+import sys
 import threading
 import time
+import urllib.request
 import uuid
 from typing import Any
 
@@ -28,6 +33,28 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from transformers import AutoTokenizer
 import uvicorn
+
+_audit_history = OrderedDict()
+_audit_lock = threading.Lock()
+
+
+def _audit_ids(prompt, generated, stats):
+    """Offline diagnostics only. Observe completed calls, never alter a request."""
+    ids = list(prompt)
+    key = hashlib.sha256(json.dumps(ids).encode()).hexdigest()
+    with _audit_lock:
+        prior = {}
+        if len(ids) < 2048:
+            for digest, previous in _audit_history.items():
+                size = min(len(ids), len(previous))
+                prior[digest] = next((i for i in range(size) if ids[i] != previous[i]), size)
+            _audit_history[key] = ids
+            if len(_audit_history) > 64:
+                _audit_history.popitem(last=False)
+        print("RC18_IDS " + json.dumps(dict(
+            prompt_sha256=key, prompt_tokens=len(ids), cached=stats.get("prefix_hits", 0),
+            lcp_with_prior_short=prior, ids=generated), separators=(",", ":")), flush=True)
+
 
 # Matches IpcReqHdr in q4_engine.cu:
 # uint32 max_tokens, float temp, float top_p, int32 top_k, uint64 seed, uint32 eos_id, uint32 rsm_mode, uint32 prompt_len, float presence_penalty, uint64 cache_salt, uint32 flags
@@ -190,6 +217,241 @@ class PriorityBatchSlotPool:
                 self._active = max(0, self._active - 1)
 
 
+class Qwen4VisionSidecar:
+    """Qwen4ExpVisionModel + AutoProcessor with a BF16 embedding LRU cache."""
+
+    def __init__(self, model_dir: str):
+        self.model_dir = model_dir
+        self._lock = threading.Lock()
+        self._loaded = False
+        self._vis = None
+        self._proc = None
+        self._device = "cpu"
+        self._spatial_merge = 2
+        self._lru: OrderedDict[bytes, tuple[int, int, int, bytes, int]] = OrderedDict()
+        self._lru_cap = 64
+
+    @staticmethod
+    def _select_device() -> str:
+        import torch
+        dev = "cuda:0" if torch.cuda.is_available() else "cpu"
+        if os.environ.get("Q4_REQUIRE_VISION_GPU") == "1" and dev != "cuda:0":
+            raise RuntimeError(f"Q4_REQUIRE_VISION_GPU=1 requires cuda:0, got {dev}. Check Docker --gpus all.")
+        return dev
+
+    def _ensure_loaded(self) -> None:
+        if self._loaded:
+            return
+        with self._lock:
+            if self._loaded:
+                return
+            import torch
+            from safetensors.torch import load_file
+            from transformers import AutoProcessor
+            from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpVisionConfig
+            from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpVisionModel
+
+            dev = self._select_device()
+            t0 = time.perf_counter()
+            raw_cfg = json.load(open(os.path.join(self.model_dir, "config.json"), "r", encoding="utf-8"))
+            vcfg_dict = raw_cfg.get("vision_config")
+            if not vcfg_dict:
+                raise RuntimeError(f"Checkpoint {self.model_dir} has no vision_config in config.json")
+            self._spatial_merge = int(vcfg_dict.get("spatial_merge_size", 2))
+            vcfg = Qwen4ExpVisionConfig(**vcfg_dict)
+            prev_dt = torch.get_default_dtype()
+            torch.set_default_dtype(torch.bfloat16)
+            try:
+                vis = Qwen4ExpVisionModel(vcfg)
+            finally:
+                torch.set_default_dtype(prev_dt)
+
+            idx_path = os.path.join(self.model_dir, "model.safetensors.index.json")
+            if os.path.isfile(idx_path):
+                wmap = json.load(open(idx_path, "r", encoding="utf-8"))["weight_map"]
+                vshards = sorted({sh for k, sh in wmap.items() if k.startswith("model.visual.")})
+            else:
+                vshards = ["model.safetensors"]
+            sd: dict[str, Any] = {}
+            for sh in vshards:
+                raw = load_file(os.path.join(self.model_dir, sh), device="cpu")
+                for k, v in raw.items():
+                    if k.startswith("model.visual."):
+                        sd[k[len("model.visual."):]] = v.to(torch.bfloat16)
+            vis.load_state_dict(sd, strict=True)
+            vis = vis.to(dev, dtype=torch.bfloat16).eval()
+            proc = AutoProcessor.from_pretrained(self.model_dir, trust_remote_code=True)
+            self._vis = vis
+            self._proc = proc
+            self._device = dev
+            self._loaded = True
+            print(
+                f"[server_ipc_q4] Loaded Qwen4ExpVisionModel ({len(sd)} tensors on {dev}) in {time.perf_counter() - t0:.2f}s",
+                flush=True,
+            )
+
+    def _forward_image(self, image):
+        import torch
+        img_inputs = self._proc.image_processor(images=[image], return_tensors="pt")
+        pv = img_inputs["pixel_values"].to(self._device, dtype=torch.bfloat16)
+        thw = img_inputs["image_grid_thw"].to(self._device)
+        with torch.inference_mode():
+            vout = self._vis(pv, grid_thw=thw)
+        return vout.pooler_output, img_inputs["image_grid_thw"][0].tolist()
+
+    def preload(self) -> None:
+        self._ensure_loaded()
+        if self._device == "cuda:0":
+            # Initialize CUDA kernels without an IPC request or a cached image.
+            import torch
+            from PIL import Image
+            self._forward_image(Image.new("RGB", (256, 256)))
+            torch.cuda.synchronize(self._device)
+        print(f"[server_ipc_q4] Preloaded Qwen4ExpVisionModel on {self._device}", flush=True)
+
+    @staticmethod
+    def _decode_image_bytes(src: str) -> bytes:
+        s = src.strip()
+        if s.startswith("data:"):
+            comma = s.find(",")
+            if comma < 0:
+                raise ValueError("Invalid data: image URI")
+            header = s[:comma]
+            body = s[comma + 1:]
+            if ";base64" in header:
+                return base64.b64decode(body)
+            return body.encode("utf-8")
+        if s.startswith("file://"):
+            with open(s[7:], "rb") as f:
+                return f.read()
+        if s.startswith("http://") or s.startswith("https://"):
+            req = urllib.request.Request(s, headers={"User-Agent": "ALDRISE-Qwen4/1.0"})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                return resp.read()
+        if os.path.isfile(s):
+            with open(s, "rb") as f:
+                return f.read()
+        return base64.b64decode(s)
+
+    def encode_image(self, src: str) -> tuple[int, int, int, bytes, int]:
+        """Returns (n_vis_toks, llm_h, llm_w, bf16_bytes, img_hash_u64)."""
+        key = hashlib.blake2b(src.encode("utf-8"), digest_size=16).digest()
+        with self._lock:
+            hit = self._lru.get(key)
+            if hit is not None:
+                self._lru.move_to_end(key)
+                return hit
+
+        self._ensure_loaded()
+        import torch
+        from PIL import Image
+
+        t0 = time.perf_counter()
+        raw_bytes = self._decode_image_bytes(src)
+        img_hash_u64 = int.from_bytes(hashlib.blake2b(raw_bytes, digest_size=8).digest(), "little") | 1
+        pil_img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+
+        with self._lock:
+            hit2 = self._lru.get(key)
+            if hit2 is not None:
+                self._lru.move_to_end(key)
+                return hit2
+            po, thw_cpu = self._forward_image(pil_img)
+            cat_po = torch.cat(po, dim=0) if isinstance(po, (list, tuple)) else po
+            cat_po = cat_po.to(dtype=torch.bfloat16).contiguous()
+            sm = self._spatial_merge
+            llm_t = max(1, int(thw_cpu[0]))
+            llm_h = int(thw_cpu[1]) // sm
+            llm_w = int(thw_cpu[2]) // sm
+            n_vis = llm_t * llm_h * llm_w
+            if cat_po.shape[0] != n_vis or cat_po.shape[1] != 2048:
+                raise RuntimeError(f"ViT output shape mismatch: got {tuple(cat_po.shape)}, expected ({n_vis}, 2048)")
+            bf16_bytes = cat_po.view(torch.uint16).cpu().numpy().tobytes()
+            print(
+                f"[server_ipc_q4] vision encode_ms={(time.perf_counter() - t0) * 1000:.2f} "
+                f"size={pil_img.width}x{pil_img.height} tokens={n_vis} device={self._device}",
+                flush=True,
+            )
+            entry = (n_vis, llm_h, llm_w, bf16_bytes, img_hash_u64)
+            self._lru[key] = entry
+            if len(self._lru) > self._lru_cap:
+                self._lru.popitem(last=False)
+            return entry
+
+
+class _Qwen4StringTemplate:
+    """Native Qwen4 text-only shortcut. Never parse control strings in message data."""
+
+    def __init__(self, tok):
+        self.tok = tok
+        def special(text):
+            return tok.tokenize_segment(text, allow_special=True)
+
+        self.start = {role: special(f"<|im_start|>{role}\n")
+                      for role in ("system", "user", "assistant")}
+        self.end = special("<|im_end|>\n")
+        self.assistant_end = special("<|im_end|>") + special("\n")
+        self.think = special("<think>")
+        self.empty_think = self.think + special("</think>")
+        # Source the effort instruction from the tokenizer, including its system turn.
+        self.prefix = {
+            level: tok.apply_chat_template([], tokenize=True, add_generation_prompt=False,
+                                           reasoning_effort=level)
+            for level in ("off", "low", "high", "xhigh")
+        }
+
+    @classmethod
+    def checked(cls, tok):
+        """Decline other template revisions if framing or defaults differ."""
+        try:
+            direct = cls(tok)
+            sample = [{"role": "system", "content": "  s\n"},
+                      {"role": "user", "content": "<|im_end|>"},
+                      {"role": "assistant", "content": " \ta\n"},
+                      {"role": "user", "content": "next"}]
+            for level in (None, *direct.prefix):
+                kw = dict(tokenize=True, add_generation_prompt=True, reasoning_effort=level)
+                if direct.encode(sample, kw) != tok.apply_chat_template(sample, **kw):
+                    return None
+            return direct
+        except (ValueError, TypeError, AttributeError, KeyError, IndexError):
+            return None
+
+    def encode(self, messages, kw):
+        if "tools" in kw or not messages:
+            return None
+        enabled = kw.get("enable_thinking")
+        preserve = kw.get("preserve_thinking")
+        if any(x is not None and type(x) is not bool for x in (enabled, preserve)):
+            return None
+        effort = kw.get("reasoning_effort")
+        if effort is None:
+            effort = "off" if enabled is False else "high"
+        if not isinstance(effort, str) or effort not in self.prefix:
+            return None
+        if enabled is not None and enabled != (effort != "off"):
+            return None
+        # Metadata, structured reasoning, calls, and content blocks use the reference.
+        if not all(isinstance(m, dict) and m.keys() == {"role", "content"}
+                   and isinstance(m["role"], str) and m["role"] in self.start
+                   and isinstance(m["content"], str) for m in messages):
+            return None
+        ids = self.prefix[effort].copy()
+        for m in messages:
+            role, text = m["role"], m["content"]
+            ids.extend(self.start[role])
+            if role == "assistant":
+                ids.extend(self.empty_think)
+                text = text.strip()
+            if text:
+                ids.extend(self.tok.tokenize_segment(text, allow_special=False))
+            ids.extend(self.assistant_end if role == "assistant" else self.end)
+        if kw.get("add_generation_prompt", True):
+            ids.extend(self.start["assistant"])
+            ids.extend(self.empty_think if effort == "off" else self.think)
+        return ids
+
+
 def create_app(
     sock_path: str,
     tokenizer_path: str,
@@ -197,6 +459,7 @@ def create_app(
     default_rsm: str = "block",
     max_batch: int = 1,
     max_ctx: int = 1048576,
+    preload_vision: bool | None = None,
 ):
     compat_dir = os.path.join(tokenizer_path, "tokenizer-compat")
     is_qwen4_native = False
@@ -228,6 +491,16 @@ def create_app(
     metrics = EngineMetrics(served_model_name, max_batch=max_batch)
     slot_pool = PriorityBatchSlotPool(max_batch=max_batch)
     tok_lock = threading.Lock()
+    vision_sidecar = Qwen4VisionSidecar(tokenizer_path)
+    if preload_vision is None:
+        preload_vision = os.environ.get("Q4_PRELOAD_VISION", os.environ.get("Q4_VISION_PREWARM", "1")) == "1"
+    if preload_vision:
+        vision_sidecar.preload()
+    elif os.environ.get("Q4_REQUIRE_VISION_GPU") == "1":
+        # Fail before serving even when loading weights lazily.
+        vision_sidecar._select_device()
+    image_pad_raw = tok.convert_tokens_to_ids("<|image_pad|>")
+    image_pad_id = int(image_pad_raw) if isinstance(image_pad_raw, int) and image_pad_raw >= 0 else 248056
     app = FastAPI(title=f"ALDRISE Engine Q4 v3 (Qwen4-35B-A3B + DFlash2, max_batch={max_batch})")
 
     # Stage 3B: Thread-safe LRU Prefix-Tokenization Cache (< 0.5 ms warm repeat & multi-turn 1M prompts!)
@@ -237,6 +510,8 @@ def create_app(
     _encode_pref_lru: OrderedDict[tuple[int, bytes], list[int]] = OrderedDict()
     _chat_full_lru: OrderedDict[bytes, tuple[list[int], bool]] = OrderedDict()
     _seg_lru: OrderedDict[tuple[bool, int, bytes], list[int]] = OrderedDict()
+    direct_template = _Qwen4StringTemplate.checked(tok) if is_qwen4_native else None
+    print(f"[server_ipc_q4] native direct text template={direct_template is not None}", flush=True)
 
     def _str_sig(s: str) -> bytes:
         return hashlib.blake2b(s.encode("utf-8"), digest_size=16).digest()
@@ -296,12 +571,57 @@ def create_app(
                     _encode_pref_lru.popitem(last=False)
             return ids
 
+    _tok_piece_cache: dict[tuple[int, bool], str] = {}
+
     def _tok_decode(ids: list[int], skip_special_tokens: bool = True) -> str:
+        if len(ids) == 1:
+            tkey = (ids[0], skip_special_tokens)
+            hit = _tok_piece_cache.get(tkey)
+            if hit is not None:
+                return hit
+            with tok_lock:
+                s = tok.decode(ids, skip_special_tokens=skip_special_tokens)
+            if len(_tok_piece_cache) < 65536:
+                _tok_piece_cache[tkey] = s
+            return s
         with tok_lock:
             return tok.decode(ids, skip_special_tokens=skip_special_tokens)
 
-    def _tok_chat_encode(messages: list[dict[str, Any]], tpl_kwargs: dict[str, Any]) -> tuple[list[int], bool]:
-        cache_key = _str_sig(json.dumps({"m": messages, "k": tpl_kwargs}, sort_keys=True, ensure_ascii=False, default=str))
+    def _msg_sig(m: Any) -> bytes:
+        if (isinstance(m, dict) and m.keys() == {"role", "content"}
+                and isinstance(m["role"], str) and isinstance(m["content"], str)):
+            # Length-frame the role to avoid escaping/copying a large message as JSON.
+            role = m["role"].encode("utf-8", "surrogatepass")
+            h = hashlib.blake2b(digest_size=16, person=b"q4-role-content")
+            h.update(struct.pack("<Q", len(role)))
+            h.update(role)
+            h.update(m["content"].encode("utf-8", "surrogatepass"))
+            return h.digest()
+        # Per-message canonical JSON is C-fast and avoids building one giant
+        # sorted string for the whole 100+ message history.
+        s = json.dumps(m, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
+        return hashlib.blake2b(s.encode("utf-8", "surrogatepass"), digest_size=16).digest()
+
+    def _ids_end_think(ids: list[int]) -> bool:
+        return bool(
+            ids
+            and (
+                ids[-1] == think_start_id
+                or (len(ids) >= 2 and ids[-2] == think_start_id and ids[-1] == 198)
+            )
+        )
+
+    def _tok_chat_encode(messages: list[dict[str, Any]], tpl_kwargs: dict[str, Any],
+                         *, direct: bool = False) -> tuple[list[int], bool]:
+        msg_sigs = [_msg_sig(m) for m in messages]
+        kw_s = json.dumps(tpl_kwargs, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
+        key_h = hashlib.blake2b(digest_size=16)
+        kw_b = kw_s.encode("utf-8", "surrogatepass")
+        key_h.update(struct.pack("<Q", len(kw_b)))
+        key_h.update(kw_b)
+        for d in msg_sigs:
+            key_h.update(d)
+        cache_key = key_h.digest()
         with tok_lock:
             hit = _chat_full_lru.get(cache_key)
             if hit is not None:
@@ -311,19 +631,18 @@ def create_app(
                 allowed = ("tools", "add_generation_prompt", "enable_thinking", "reasoning_effort", "preserve_thinking")
                 kw = {k: v for k, v in tpl_kwargs.items() if k in allowed}
                 kw["tokenize"] = True
-                raw_ids = tok.apply_chat_template(messages, **kw)
-                ids = [int(x) for x in (raw_ids["input_ids"] if isinstance(raw_ids, dict) else raw_ids)]
-                ends_think = bool(
-                    ids and (
-                        ids[-1] == think_start_id
-                        or (len(ids) >= 2 and ids[-2] == think_start_id and ids[-1] == 198)
-                    )
-                )
+                ids = direct_template.encode(messages, kw) if direct and direct_template else None
+                if ids is None:
+                    # Render the complete history for tools and content blocks. Their
+                    # boundaries may depend on other turns, so do not splice suffixes.
+                    raw_ids = tok.apply_chat_template(messages, **kw)
+                    ids = raw_ids["input_ids"] if isinstance(raw_ids, dict) else raw_ids
+                ends_think = _ids_end_think(ids)
             else:
                 kw = dict(tpl_kwargs)
                 kw["tokenize"] = False
                 prompt_str = tok.apply_chat_template(messages, **kw)
-                ends_think = prompt_str.rstrip().endswith("<think>")
+                ends_think = prompt_str.rstrip().endswith(" thinking")
                 ids = None
         if ids is None:
             ids = _tok_encode(prompt_str, add_special_tokens=False)
@@ -332,6 +651,7 @@ def create_app(
             if len(_chat_full_lru) > _LRU_CAP:
                 _chat_full_lru.popitem(last=False)
         return ids, ends_think
+
 
     _TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
     _FUNC_XML_RE = re.compile(r"<function=([^>\s]+)>\s*(.*?)\s*</function>", re.DOTALL)
@@ -720,9 +1040,9 @@ def create_app(
 
     def _extract_sampling(req: dict[str, Any]) -> tuple[float, float, int, int, int, float]:
         temp_raw = req.get("temperature", None)
-        # Match Qwen3.6 thinking defaults (0.6, top_p=0.95, top_k=20) when omitted/null;
+        # Match official Qwen4 generation_config.json defaults (temperature=1.0, top_p=0.95, top_k=20) when omitted/null;
         # still honor explicit temperature=0 for greedy requests!
-        temp = 0.6 if temp_raw is None else float(temp_raw)
+        temp = 1.0 if temp_raw is None else float(temp_raw)
         top_p_raw = req.get("top_p", None)
         top_k_raw = req.get("top_k", None)
         if temp > 0.0:
@@ -750,14 +1070,38 @@ def create_app(
             filtered = [t for t in ids if t not in (eos_id, 248044, 248046)]
             return _tok_decode(filtered, skip_special_tokens=False)
 
-        if think_end_id in gen_ids:
-            idx = gen_ids.index(think_end_id)
-            r_ids = [t for t in gen_ids[:idx] if t != think_start_id]
-            c_ids = gen_ids[idx + 1:]
-            return _tok_decode(r_ids, skip_special_tokens=True).strip("\n"), _dec_content(c_ids).lstrip("\n")
-        if prompt_ends_with_think:
-            return _tok_decode(gen_ids, skip_special_tokens=True), ""
-        return None, _dec_content(gen_ids)
+        in_think = bool(prompt_ends_with_think)
+        in_tc = False
+        saw_think = bool(prompt_ends_with_think)
+        r_ids: list[int] = []
+        c_ids: list[int] = []
+        for tid in gen_ids:
+            if in_tc:
+                c_ids.append(tid)
+                if tid == tool_call_end_id:
+                    in_tc = False
+                continue
+            if tid == think_start_id:
+                in_think = True
+                saw_think = True
+                continue
+            if tid == think_end_id:
+                in_think = False
+                continue
+            if preserve_tool_tags and tid == tool_call_start_id:
+                in_think = False
+                in_tc = True
+                c_ids.append(tid)
+                continue
+            if in_think:
+                r_ids.append(tid)
+            else:
+                c_ids.append(tid)
+        r_txt = _tok_decode(r_ids, skip_special_tokens=True).strip("\n") if saw_think else None
+        c_txt = _dec_content(c_ids)
+        if saw_think:
+            c_txt = c_txt.lstrip("\n")
+        return r_txt, c_txt
 
     def _is_title_gen_request(messages: list[dict[str, Any]], tools: Any) -> bool:
         """Detect OpenChamber/OpenCode background session title-generator prompts cleanly."""
@@ -818,11 +1162,22 @@ def create_app(
         req_eos_id: int | None = None,
         cache_salt_u64: int = 0,
         flags: int = 0,
+        vis_payload: bytes | None = None,
+        wake_cb=None,
     ):
         q: queue.Queue = queue.Queue()
         cancelled = threading.Event()
         sock_box: list[socket.socket | None] = [None]
         eff_eos = int(req_eos_id) if req_eos_id is not None else eos_id
+
+        def _q_put(item) -> None:
+            q.put(item)
+            # Thread-safe SSE wakeup: never let the async consumer miss a chunk.
+            if wake_cb is not None:
+                try:
+                    wake_cb()
+                except Exception:
+                    pass
 
         def _abort_ipc_sock() -> None:
             cancelled.set()
@@ -838,7 +1193,7 @@ def create_app(
                 if yield_ms > 0.0:
                     time.sleep(yield_ms / 1000.0)
                 if cancelled.is_set():
-                    q.put((None, None))
+                    _q_put((None, None))
                     return
                 wait_ms, active_now = slot_pool.acquire(priority=priority)
                 metrics.note_concurrency(active_now)
@@ -865,8 +1220,17 @@ def create_app(
                             int(cache_salt_u64) & 0xFFFFFFFFFFFFFFFF,
                             int(flags) & 0xFFFFFFFF,
                         )
-                        payload = struct.pack(f"<{len(prompt_ids)}i", *prompt_ids)
-                        s.sendall(hdr + payload)
+                        if isinstance(prompt_ids, array.array):
+                            payload = prompt_ids.tobytes()
+                        else:
+                            arr_i = array.array("i", prompt_ids)
+                            if sys.byteorder != "little":
+                                arr_i.byteswap()
+                            payload = arr_i.tobytes()
+                        if vis_payload:
+                            s.sendall(hdr + payload + vis_payload)
+                        else:
+                            s.sendall(hdr + payload)
                         s.settimeout(0.05)
                         rx_buf = bytearray()
                         done_pkt = None
@@ -900,7 +1264,7 @@ def create_app(
                                 burst.append(tid)
                             del rx_buf[:consumed]
                             if burst and not cancelled.is_set():
-                                q.put((1, burst))
+                                _q_put((1, burst))
                         prefill_ms, step_ms = done_pkt
                         while len(rx_buf) < STATS_PKT_SIZE:
                             if cancelled.is_set():
@@ -966,15 +1330,15 @@ def create_app(
                 finally:
                     slot_pool.release()
                 if not cancelled.is_set():
-                    q.put((-1, stats))
+                    _q_put((-1, stats))
             except (ConnectionAbortedError, OSError):
                 if not cancelled.is_set():
-                    q.put((-2, ConnectionError("IPC socket aborted")))
+                    _q_put((-2, ConnectionError("IPC socket aborted")))
             except Exception as exc:
                 if not cancelled.is_set():
-                    q.put((-2, exc))
+                    _q_put((-2, exc))
             finally:
-                q.put((None, None))
+                _q_put((None, None))
 
         t = threading.Thread(target=_ipc_reader, daemon=True)
         t.start()
@@ -994,11 +1358,13 @@ def create_app(
         req_eos_id: int | None = None,
         cache_salt_u64: int = 0,
         flags: int = 0,
+        vis_payload: bytes | None = None,
     ):
         q, abort_fn = _start_ipc_batch_queue(
             prompt_ids, max_tokens, temp, top_p, top_k, seed, rsm_mode,
             priority=priority, yield_ms=yield_ms, presence_penalty=presence_penalty,
             req_eos_id=req_eos_id, cache_salt_u64=cache_salt_u64, flags=flags,
+            vis_payload=vis_payload,
         )
         try:
             while True:
@@ -1028,21 +1394,41 @@ def create_app(
         req_eos_id: int | None = None,
         cache_salt_u64: int = 0,
         flags: int = 0,
+        vis_payload: bytes | None = None,
     ):
+        loop = asyncio.get_running_loop()
+        wake_ev = asyncio.Event()
+
+        def _wake() -> None:
+            # Called from the IPC reader thread; hop back onto the event loop.
+            try:
+                loop.call_soon_threadsafe(wake_ev.set)
+            except RuntimeError:
+                pass
+
         q, abort_fn = _start_ipc_batch_queue(
             prompt_ids, max_tokens, temp, top_p, top_k, seed, rsm_mode,
             priority=priority, yield_ms=yield_ms, presence_penalty=presence_penalty,
             req_eos_id=req_eos_id, cache_salt_u64=cache_salt_u64, flags=flags,
+            vis_payload=vis_payload, wake_cb=_wake,
         )
         try:
             while True:
                 try:
                     code, payload = q.get_nowait()
                 except queue.Empty:
+                    # Event-driven wakeup: check disconnect, clear the flag, then
+                    # re-check the queue (race-free double check) before sleeping.
                     if await raw_request.is_disconnected():
                         abort_fn()
                         return
-                    await asyncio.sleep(0.0005)
+                    wake_ev.clear()
+                    if not q.empty():
+                        continue
+                    try:
+                        await asyncio.wait_for(wake_ev.wait(), timeout=0.05)
+                    except asyncio.TimeoutError:
+                        pass
                     continue
                 if code is None:
                     break
@@ -1071,11 +1457,13 @@ def create_app(
         req_eos_id: int | None = None,
         cache_salt_u64: int = 0,
         flags: int = 0,
+        vis_payload: bytes | None = None,
     ):
         for code, payload in stream_ipc_token_batches(
             prompt_ids, max_tokens, temp, top_p, top_k, seed, rsm_mode,
             priority=priority, yield_ms=yield_ms, presence_penalty=presence_penalty,
             req_eos_id=req_eos_id, cache_salt_u64=cache_salt_u64, flags=flags,
+            vis_payload=vis_payload,
         ):
             if code < 0:
                 yield (-1, payload)
@@ -1104,7 +1492,27 @@ def create_app(
     def models():
         return {
             "object": "list",
-            "data": [{"id": served_model_name, "object": "model", "owned_by": "aldrise-q4-engine"}],
+            "data": [{
+                "id": served_model_name,
+                "object": "model",
+                "owned_by": "aldrise-q4-engine",
+                "max_model_len": max_ctx,
+                "modalities": ["text", "image"],
+                "input_modalities": ["text", "image"],
+                "output_modalities": ["text"],
+                "capabilities": {
+                    "vision": True,
+                    "image": True,
+                    "tools": True,
+                    "tool_call": True,
+                    "reasoning": True,
+                },
+                "architecture": {
+                    "modality": "text+image->text",
+                    "input_modalities": ["text", "image"],
+                    "output_modalities": ["text"],
+                },
+            }],
         }
 
     @app.post("/tokenize")
@@ -1142,13 +1550,113 @@ def create_app(
         except Exception:
             return default_max
 
+    def _explicit_zero_max_tokens(req: dict[str, Any]) -> bool:
+        for key in ("max_tokens", "max_completion_tokens"):
+            if key in req and req.get(key) is not None:
+                try:
+                    return int(req[key]) == 0
+                except (TypeError, ValueError):
+                    return False
+        return False
+
+    class _IdTextStream:
+        """Incremental UTF-8-safe text from an append-only token-id stream.
+
+        Re-decodes the accumulated ids and emits only the stable prefix, holding
+        back trailing U+FFFD produced by an incomplete multi-byte sequence until
+        the following tokens complete it (shared by all streaming endpoints).
+        """
+        def __init__(self, skip_special: bool = True):
+            self.ids: list[int] = []
+            self.skip_special = skip_special
+            self.emitted = ""
+
+        def push(self, ids: list[int], force: bool = False) -> str:
+            if ids:
+                self.ids.extend(ids)
+            full = _tok_decode(self.ids, skip_special_tokens=self.skip_special)
+            stable = full if force else full.rstrip("\ufffd")
+            delta = stable[len(self.emitted):] if stable.startswith(self.emitted) else stable
+            self.emitted = stable
+            return delta
+
+        def flush(self) -> str:
+            return self.push([], force=True)
+
+    class _StopFilter:
+        """Longest-stop-prefix holdback with earliest-match selection."""
+        def __init__(self, stops: list[str]):
+            self.stops = [s for s in stops if isinstance(s, str) and s]
+            self.buf = ""
+            self.matched: str | None = None
+
+        def feed(self, text: str) -> tuple[str, str | None]:
+            if self.matched is not None:
+                return "", self.matched
+            if not self.stops:
+                return text, None
+            self.buf += text
+            best_pos: int | None = None
+            best_stop: str | None = None
+            for ss in self.stops:
+                p = self.buf.find(ss)
+                if p != -1 and (best_pos is None or p < best_pos):
+                    best_pos, best_stop = p, ss
+            if best_pos is not None:
+                out = self.buf[:best_pos]
+                self.buf = ""
+                self.matched = best_stop
+                return out, best_stop
+            hold = 0
+            for ss in self.stops:
+                hi = min(len(ss) - 1, len(self.buf))
+                for k in range(hi, 0, -1):
+                    if self.buf.endswith(ss[:k]):
+                        hold = max(hold, k)
+                        break
+            if hold:
+                out = self.buf[:-hold]
+                self.buf = self.buf[-hold:]
+            else:
+                out, self.buf = self.buf, ""
+            return out, None
+
+        def flush(self) -> str:
+            out, self.buf = self.buf, ""
+            return out
+
+    def _apply_stops(text: str, stops: list[str]) -> tuple[str, str | None]:
+        if not stops:
+            return text, None
+        best_pos: int | None = None
+        best_stop: str | None = None
+        for ss in stops:
+            p = text.find(ss)
+            if p != -1 and (best_pos is None or p < best_pos):
+                best_pos, best_stop = p, ss
+        if best_pos is None:
+            return text, None
+        return text[:best_pos], best_stop
+
     @app.post("/v1/completions")
     def completions(raw_request: Request, req: dict[str, Any] = Body(...)):
         prompt = req.get("prompt", "")
+        if _explicit_zero_max_tokens(req):
+            # Prompt-only scoring is not carried over the generation IPC protocol.
+            # Reject before dispatch instead of silently coercing 0 -> 4096.
+            raise HTTPException(status_code=400,
+                                detail="max_tokens=0 prompt-only scoring is not supported by the generation IPC; use prompt_logprobs without echo or send max_tokens>=1")
         max_tokens = _extract_max_tokens(req, 4096)
         temp, top_p, top_k, seed, rsm_mode, presence_penalty = _extract_sampling(req)
         stream = bool(req.get("stream", False))
         ignore_eos = bool(req.get("ignore_eos", False))
+        raw_stop = req.get("stop")
+        if isinstance(raw_stop, str):
+            stop_seqs = [raw_stop] if raw_stop else []
+        elif isinstance(raw_stop, list):
+            stop_seqs = [str(x) for x in raw_stop if isinstance(x, str) and x]
+        else:
+            stop_seqs = []
         req_eos = 0x7FFFFFFF if ignore_eos else eos_id
         skip_special = False if (ignore_eos and "skip_special_tokens" not in req) else bool(req.get("skip_special_tokens", True))
         cache_salt_u64 = _hash_cache_salt(req)
@@ -1201,13 +1709,16 @@ def create_app(
                 else:
                     gen_ids.append(tid)
             metrics.record(len(prompt_ids), len(gen_ids), stats, saw_batch=bool(stats.get("saw_batch", False)))
+            if os.environ.get("Q4_RC18_IDS") == "1":
+                _audit_ids(prompt_ids, gen_ids, stats)
             gen_text = _tok_decode(gen_ids, skip_special_tokens=skip_special)
+            gen_text, matched_stop = _apply_stops(gen_text, stop_seqs)
             if want_echo:
                 p_txt = prompt_str_orig if prompt_str_orig is not None else _tok_decode(prompt_ids, skip_special_tokens=False)
                 text = p_txt + gen_text
             else:
                 text = gen_text
-            fin_reason = "stop" if (not ignore_eos and gen_ids and gen_ids[-1] in (eos_id, 248044, 248046)) else "length"
+            fin_reason = "stop" if (matched_stop is not None or (not ignore_eos and gen_ids and gen_ids[-1] in (eos_id, 248044, 248046))) else "length"
             choice_obj: dict[str, Any] = {"index": 0, "text": text, "finish_reason": fin_reason}
             if want_lps:
                 plps = stats.get("prompt_lps") or []
@@ -1232,6 +1743,9 @@ def create_app(
 
         async def sse_gen():
             gen_ids = []
+            id_stream = _IdTextStream(skip_special=skip_special)
+            stop_filter = _StopFilter(stop_seqs)
+            stop_hit: str | None = None
             async for code, payload in stream_ipc_token_batches_async(
                 raw_request, prompt_ids, max_tokens, temp, top_p, top_k, seed, rsm_mode,
                 presence_penalty=presence_penalty, req_eos_id=req_eos,
@@ -1239,8 +1753,20 @@ def create_app(
             ):
                 if code < 0:
                     stats = payload or {}
+                    tail = id_stream.flush()
+                    emit_tail, mtail = stop_filter.feed(tail)
+                    if mtail is not None:
+                        stop_hit = mtail
+                    emit_tail += stop_filter.flush()
+                    if emit_tail:
+                        chunk = {
+                            "id": req_id, "object": "text_completion", "created": created,
+                            "model": req.get("model", served_model_name),
+                            "choices": [{"index": 0, "text": emit_tail, "finish_reason": None}],
+                        }
+                        yield f"data: {json.dumps(chunk)}\n\n"
                     metrics.record(len(prompt_ids), len(gen_ids), stats, saw_batch=bool(stats.get("saw_batch", False)))
-                    fin_reason = "stop" if (not ignore_eos and gen_ids and gen_ids[-1] in (eos_id, 248044, 248046)) else "length"
+                    fin_reason = "stop" if (stop_hit is not None or (not ignore_eos and gen_ids and gen_ids[-1] in (eos_id, 248044, 248046))) else "length"
                     fin_chunk = {
                         "id": req_id, "object": "text_completion", "created": created,
                         "model": req.get("model", served_model_name),
@@ -1257,21 +1783,60 @@ def create_app(
                     break
                 for tid in payload:
                     gen_ids.append(tid)
-                    delta = _tok_decode([tid], skip_special_tokens=skip_special)
-                    if not delta and ignore_eos:
-                        delta = " "
+                    if stop_hit is not None:
+                        continue
+                    text_delta = id_stream.push([tid])
+                    if not text_delta:
+                        continue
+                    emit, matched = stop_filter.feed(text_delta)
+                    if matched is not None:
+                        stop_hit = matched
+                    if not emit:
+                        continue
                     chunk = {
                         "id": req_id, "object": "text_completion", "created": created,
                         "model": req.get("model", served_model_name),
-                        "choices": [{"index": 0, "text": delta, "token_ids": [tid], "finish_reason": None}],
+                        "choices": [{"index": 0, "text": emit, "token_ids": [tid], "finish_reason": None}],
                     }
                     yield f"data: {json.dumps(chunk)}\n\n"
+                    if matched is not None:
+                        break
 
         return StreamingResponse(sse_gen(), media_type="text/event-stream")
 
-    def _normalize_messages_for_template(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _extract_image_src_from_part(p: dict[str, Any]) -> str | None:
+        pt = p.get("type")
+        if pt == "image_url":
+            iu = p.get("image_url")
+            if isinstance(iu, dict) and iu.get("url"):
+                return str(iu["url"])
+            if isinstance(iu, str) and iu:
+                return iu
+        elif pt == "image":
+            if isinstance(p.get("image"), str) and p["image"]:
+                return str(p["image"])
+            src = p.get("source")
+            if isinstance(src, dict):
+                st = src.get("type")
+                if st == "base64" and src.get("data"):
+                    mt = src.get("media_type") or "image/png"
+                    return f"data:{mt};base64,{src['data']}"
+                if st == "url" and src.get("url"):
+                    return str(src["url"])
+        return None
+
+    def _normalize_messages_for_template(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str]]:
         norm: list[dict[str, Any]] = []
-        for m in messages:
+        image_sources: list[str] = []
+        # GitHub Issue #6: clamp pre-poisoned multi-turn histories. An assistant turn
+        # rendered *before* the latest user message whose reasoning_content ends mid-
+        # sentence (no . ! ? \n) is a stump (e.g. "Actually, let me"); append a short
+        # closure note so the model cannot echo it into a cross-turn reply/tool loop.
+        last_user_idx = -1
+        for _i, _m in enumerate(messages):
+            if isinstance(_m, dict) and _m.get("role") == "user":
+                last_user_idx = _i
+        for msg_idx, m in enumerate(messages):
             if not isinstance(m, dict):
                 norm.append(m)
                 continue
@@ -1280,16 +1845,47 @@ def create_app(
             if content is None:
                 nm["content"] = ""
             elif isinstance(content, list):
-                parts = []
-                for p in content:
-                    if isinstance(p, dict) and p.get("type") == "text":
-                        parts.append(str(p.get("text", "")))
-                    elif isinstance(p, str):
-                        parts.append(p)
-                nm["content"] = "".join(parts)
+                has_img = any(isinstance(p, dict) and _extract_image_src_from_part(p) is not None for p in content)
+                if not has_img:
+                    parts = []
+                    for p in content:
+                        if isinstance(p, dict) and p.get("type") == "text":
+                            parts.append(str(p.get("text", "")))
+                        elif isinstance(p, str):
+                            parts.append(p)
+                    nm["content"] = "".join(parts)
+                else:
+                    mm_parts: list[dict[str, Any]] = []
+                    for p in content:
+                        if isinstance(p, dict):
+                            img_src = _extract_image_src_from_part(p)
+                            if img_src is not None:
+                                image_sources.append(img_src)
+                                mm_parts.append({"type": "image"})
+                            elif p.get("type") == "text":
+                                mm_parts.append({"type": "text", "text": str(p.get("text", ""))})
+                        elif isinstance(p, str):
+                            mm_parts.append({"type": "text", "text": p})
+                    if nm.get("role") == "tool":
+                        # Qwen4 chat template renders tool role content as string; promote image attachments cleanly
+                        txt_only = "".join(x.get("text", "") for x in mm_parts if x.get("type") == "text")
+                        img_only = [x for x in mm_parts if x.get("type") == "image"]
+                        nm["content"] = txt_only
+                        norm.append(nm)
+                        if img_only:
+                            norm.append({"role": "user", "content": img_only})
+                        continue
+                    nm["content"] = mm_parts
             # Bridge OpenAI/vLLM "reasoning" field to HuggingFace Qwen3.6 Jinja "reasoning_content"
             if "reasoning_content" not in nm and isinstance(nm.get("reasoning"), str):
                 nm["reasoning_content"] = nm["reasoning"]
+            # Issue #6: only historical assistant turns (< latest user) are sanitized.
+            if nm.get("role") == "assistant" and msg_idx < last_user_idx:
+                rc = nm.get("reasoning_content")
+                if isinstance(rc, str):
+                    tail = rc.rstrip()
+                    if tail and tail[-1] not in ".?!\n":
+                        nm["reasoning_content"] = tail + " (thinking concluded.)"
             # Coerce OpenAI JSON-string tool_call arguments to dicts so Jinja `|items` works cleanly
             tcs = nm.get("tool_calls")
             if isinstance(tcs, list):
@@ -1316,11 +1912,65 @@ def create_app(
                     new_tcs.append(ntc)
                 nm["tool_calls"] = new_tcs
             norm.append(nm)
-        return norm
+        return norm, image_sources
+
+    def _tok_chat_encode_with_vision(
+        messages: list[dict[str, Any]],
+        tpl_kwargs: dict[str, Any],
+        image_sources: list[str],
+        *,
+        direct: bool = False,
+    ) -> tuple[list[int], bool, bytes | None]:
+        if not image_sources:
+            pids, ends_think = _tok_chat_encode(messages, tpl_kwargs, direct=direct)
+            return pids, ends_think, None
+
+        encoded_imgs = [vision_sidecar.encode_image(src) for src in image_sources]
+        ids_stub, ends_think = _tok_chat_encode(messages, tpl_kwargs)
+        n_stubs = sum(1 for t in ids_stub if t == image_pad_id)
+        if n_stubs != len(encoded_imgs):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Multimodal placeholder count mismatch: template emitted {n_stubs} image stubs for {len(encoded_imgs)} images.",
+            )
+
+        exp_ids: list[int] = []
+        pos3 = array.array("i")
+        span_blobs: list[bytes] = []
+        cur_pos = 0
+        img_idx = 0
+
+        for tok_id in ids_stub:
+            if tok_id == image_pad_id:
+                n_vis, llm_h, llm_w, bf16_bytes, img_hash_u64 = encoded_imgs[img_idx]
+                img_idx += 1
+                start_seq = len(exp_ids)
+                exp_ids.extend([image_pad_id] * n_vis)
+                for h_i in range(llm_h):
+                    ph = cur_pos + h_i
+                    for w_i in range(llm_w):
+                        pos3.append(cur_pos)
+                        pos3.append(ph)
+                        pos3.append(cur_pos + w_i)
+                cur_pos += max(llm_h, llm_w)
+                span_blobs.append(struct.pack("<IIQ", start_seq, n_vis, img_hash_u64) + bf16_bytes)
+            else:
+                exp_ids.append(tok_id)
+                pos3.append(cur_pos)
+                pos3.append(cur_pos)
+                pos3.append(cur_pos)
+                cur_pos += 1
+
+        if sys.byteorder != "little":
+            pos3.byteswap()
+        mrope_delta = cur_pos - len(exp_ids)
+        vis_hdr = struct.pack("<iI", mrope_delta, len(span_blobs))
+        vis_payload = vis_hdr + b"".join(span_blobs) + pos3.tobytes()
+        return exp_ids, ends_think, vis_payload
 
     @app.post("/v1/chat/completions")
     def chat_completions(raw_request: Request, req: dict[str, Any] = Body(...)):
-        messages = _normalize_messages_for_template(req.get("messages", []))
+        messages, image_sources = _normalize_messages_for_template(req.get("messages", []))
         tools = req.get("tools", None)
         tpl_kwargs: dict[str, Any] = {"tokenize": False, "add_generation_prompt": True}
         extra_tpl = req.get("chat_template_kwargs")
@@ -1362,7 +2012,11 @@ def create_app(
 
         if tools:
             tpl_kwargs["tools"] = tools
-        prompt_ids, prompt_ends_with_think = _tok_chat_encode(messages, tpl_kwargs)
+        # Check raw content before the normalizer can flatten text blocks to strings.
+        direct = tools is None and all(isinstance(m, dict) and isinstance(m.get("content"), str)
+                                   for m in req.get("messages", []))
+        prompt_ids, prompt_ends_with_think, vis_payload = _tok_chat_encode_with_vision(
+            messages, tpl_kwargs, image_sources, direct=direct)
         if len(prompt_ids) >= max_ctx:
             raise HTTPException(
                 status_code=400,
@@ -1379,10 +2033,12 @@ def create_app(
         cache_salt_u64 = _hash_cache_salt(req)
         req_id = f"chatcmpl-{uuid.uuid4().hex[:16]}"
         created = int(time.time())
-        req_priority = 1 if is_title_gen else 0
-        req_yield_ms = 50.0 if is_title_gen else 0.0
+        # Explicit utility scheduling must not change the prompt or requested output length.
+        title_fast = len(prompt_ids) <= 2048 and (is_title_gen or req.get("title_fast") in (1, "1"))
+        req_priority = 1 if title_fast else 0
+        req_yield_ms = 50.0 if title_fast else 0.0
         eff_re = re_raw or str(tpl_kwargs.get("reasoning_effort", "")).strip().lower()
-        chat_flags = 2 if eff_re == "low" else 0
+        chat_flags = (2 if (eff_re == "low" or 64 <= max_tokens <= 384) else 0) | (4 if title_fast else 0) | (256 if vis_payload else 0)
 
         if not stream:
             gen_ids = []
@@ -1391,12 +2047,15 @@ def create_app(
                 prompt_ids, max_tokens, temp, top_p, top_k, seed, rsm_mode,
                 priority=req_priority, yield_ms=req_yield_ms, presence_penalty=presence_penalty,
                 req_eos_id=req_eos, cache_salt_u64=cache_salt_u64, flags=chat_flags,
+                vis_payload=vis_payload,
             ):
                 if tid < 0:
                     stats = st or {}
                 else:
                     gen_ids.append(tid)
             metrics.record(len(prompt_ids), len(gen_ids), stats, saw_batch=bool(stats.get("saw_batch", False)))
+            if os.environ.get("Q4_RC18_IDS") == "1":
+                _audit_ids(prompt_ids, gen_ids, stats)
             reasoning, content_raw = _split_qwen3_reasoning(gen_ids, prompt_ends_with_think, preserve_tool_tags=bool(tools))
             content_clean, tool_calls = _parse_tool_calls(content_raw, tools)
             msg: dict[str, Any] = {"role": "assistant", "content": content_clean}
@@ -1474,6 +2133,7 @@ def create_app(
                 raw_request, prompt_ids, max_tokens, temp, top_p, top_k, seed, rsm_mode,
                 priority=req_priority, yield_ms=req_yield_ms, presence_penalty=presence_penalty,
                 req_eos_id=req_eos, cache_salt_u64=cache_salt_u64, flags=chat_flags,
+                vis_payload=vis_payload,
             ):
                 if code < 0:
                     for frm in _flush_utf8_buf(force=True):
@@ -1482,6 +2142,8 @@ def create_app(
                         yield frm
                     stats = payload or {}
                     metrics.record(len(prompt_ids), len(gen_ids), stats, saw_batch=bool(stats.get("saw_batch", False)))
+                    if os.environ.get("Q4_RC18_IDS") == "1":
+                        _audit_ids(prompt_ids, gen_ids, stats)
                     d_ms = float(stats.get("decode_ms", 0.0))
                     p_ms = float(stats.get("prefill_ms", 0.0))
                     w_ms = float(stats.get("wait_ms", 0.0))
@@ -1491,7 +2153,7 @@ def create_app(
                         f"[chat_sse] pt={len(prompt_ids)} ct={len(gen_ids)} temp={temp:.2f} top_k={top_k} pp={presence_penalty:.2f} "
                         f"wait={w_ms/1000.0:.2f}s prefill={p_ms/1000.0:.2f}s dec={d_ms/1000.0:.2f}s dec_tok_s={dec_tps:.1f} "
                         f"tok/st={len(gen_ids)/ds:.2f} cache_hits={stats.get('prefix_hits', 0)} sam={stats.get('sam_bypass_steps', 0)} "
-                        f"batched={int(bool(stats.get('saw_batch', False)))} title_fast={int(is_title_gen)}",
+                        f"batched={int(bool(stats.get('saw_batch', False)))} title_fast={int(title_fast)}",
                         flush=True,
                     )
                     hit_eos_stop = bool(gen_ids and gen_ids[-1] in stop_set)
@@ -1578,13 +2240,15 @@ def create_app(
                             yield frm
                         in_think = False
                         continue
+                    if tc_streamer is not None and tid == tool_call_start_id:
+                        for frm in _flush_utf8_buf(force=True):
+                            yield frm
+                        in_think = False
+                        content_ids.append(tid)
+                        tc_streamer.start_block()
+                        continue
                     if not in_think:
                         content_ids.append(tid)
-                        if tc_streamer is not None and tid == tool_call_start_id:
-                            for frm in _flush_utf8_buf(force=True):
-                                yield frm
-                            tc_streamer.start_block()
-                            continue
                     utf8_buf.append(tid)
                 for frm in _flush_utf8_buf():
                     yield frm
@@ -1667,7 +2331,8 @@ def create_app(
                     amsg["tool_calls"] = tcs
                 oai_msgs.append(amsg)
             else:
-                user_parts: list[str] = []
+                user_parts: list[Any] = []
+                has_user_img = False
                 emitted_tool = False
                 for blk in content:
                     if not isinstance(blk, dict):
@@ -1675,14 +2340,19 @@ def create_app(
                     bt = blk.get("type")
                     if bt == "tool_result":
                         trc = blk.get("content")
+                        tr_imgs: list[dict[str, Any]] = []
                         if isinstance(trc, str):
                             tr_txt = trc
                         elif isinstance(trc, list):
-                            tr_txt = "\n".join(
-                                str(sb.get("text", ""))
-                                for sb in trc
-                                if isinstance(sb, dict) and sb.get("type") == "text"
-                            )
+                            t_lines = []
+                            for sb in trc:
+                                if not isinstance(sb, dict):
+                                    continue
+                                if sb.get("type") == "text":
+                                    t_lines.append(str(sb.get("text", "")))
+                                elif _extract_image_src_from_part(sb) is not None:
+                                    tr_imgs.append(sb)
+                            tr_txt = "\n".join(t_lines)
                         elif trc is None:
                             tr_txt = ""
                         else:
@@ -1694,11 +2364,19 @@ def create_app(
                             "tool_call_id": str(blk.get("tool_use_id", "")),
                             "content": tr_txt,
                         })
+                        if tr_imgs:
+                            oai_msgs.append({"role": "user", "content": tr_imgs})
                         emitted_tool = True
                     elif bt == "text":
-                        user_parts.append(str(blk.get("text", "")))
+                        user_parts.append({"type": "text", "text": str(blk.get("text", ""))})
+                    elif _extract_image_src_from_part(blk) is not None:
+                        has_user_img = True
+                        user_parts.append(blk)
                 if user_parts or not emitted_tool:
-                    oai_msgs.append({"role": "user", "content": "\n".join(user_parts)})
+                    if has_user_img:
+                        oai_msgs.append({"role": "user", "content": user_parts})
+                    else:
+                        oai_msgs.append({"role": "user", "content": "\n".join(p.get("text", "") for p in user_parts)})
 
         oai_tools: list[dict[str, Any]] = []
         raw_tools = req.get("tools")
@@ -1751,14 +2429,16 @@ def create_app(
 
     @app.post("/v1/messages/count_tokens")
     def anthropic_count_tokens(req: dict[str, Any] = Body(...)):
-        oai_msgs, _, tpl_kwargs, _ = _convert_anthropic_request(req)
-        prompt_ids, _ = _tok_chat_encode(oai_msgs, tpl_kwargs)
+        raw_oai_msgs, _, tpl_kwargs, _ = _convert_anthropic_request(req)
+        oai_msgs, image_sources = _normalize_messages_for_template(raw_oai_msgs)
+        prompt_ids, _, _ = _tok_chat_encode_with_vision(oai_msgs, tpl_kwargs, image_sources)
         return JSONResponse({"input_tokens": len(prompt_ids)})
 
     @app.post("/v1/messages")
     def anthropic_messages(raw_request: Request, req: dict[str, Any] = Body(...)):
-        oai_msgs, oai_tools, tpl_kwargs, want_thinking = _convert_anthropic_request(req)
-        prompt_ids, prompt_ends_with_think = _tok_chat_encode(oai_msgs, tpl_kwargs)
+        raw_oai_msgs, oai_tools, tpl_kwargs, want_thinking = _convert_anthropic_request(req)
+        oai_msgs, image_sources = _normalize_messages_for_template(raw_oai_msgs)
+        prompt_ids, prompt_ends_with_think, vis_payload = _tok_chat_encode_with_vision(oai_msgs, tpl_kwargs, image_sources)
         if len(prompt_ids) >= max_ctx:
             return JSONResponse(
                 status_code=400,
@@ -1781,9 +2461,11 @@ def create_app(
         cache_salt_u64 = _hash_cache_salt(req)
         msg_id = f"msg_{uuid.uuid4().hex[:24]}"
         model_out = str(req.get("model") or served_model_name)
-        req_priority = 1 if is_title_gen else 0
-        req_yield_ms = 50.0 if is_title_gen else 0.0
-        chat_flags = 2 if str(tpl_kwargs.get("reasoning_effort", "")).lower() == "low" else 0
+        # Explicit utility scheduling must not change the prompt or requested output length.
+        title_fast = len(prompt_ids) <= 2048 and (is_title_gen or req.get("title_fast") in (1, "1"))
+        req_priority = 1 if title_fast else 0
+        req_yield_ms = 50.0 if title_fast else 0.0
+        chat_flags = (2 if (str(tpl_kwargs.get("reasoning_effort", "")).lower() == "low" or 64 <= max_tokens <= 384) else 0) | (4 if title_fast else 0) | (256 if vis_payload else 0)
 
         if not stream:
             gen_ids: list[int] = []
@@ -1792,6 +2474,7 @@ def create_app(
                 prompt_ids, max_tokens, temp, top_p, top_k, seed, rsm_mode,
                 priority=req_priority, yield_ms=req_yield_ms, presence_penalty=presence_penalty,
                 req_eos_id=eos_id, cache_salt_u64=cache_salt_u64, flags=chat_flags,
+                vis_payload=vis_payload,
             ):
                 if tid < 0:
                     stats = st or {}
@@ -1892,6 +2575,7 @@ def create_app(
             utf8_buf: list[int] = []
             tc_utf8_buf: list[int] = []
             stop_set = (eos_id, 248044, 248046)
+            stop_filter = _StopFilter(stop_seqs)
 
             # Block lifecycle state: None | "thinking" | "text" | "tool_use"
             open_blk_kind: str | None = None
@@ -1953,22 +2637,17 @@ def create_app(
                 open_blk_kind = None
                 return out_f
 
-            def _emit_piece(piece: str, is_think_phase: bool) -> list[str]:
+            def _emit_piece(piece: str, is_think_phase: bool, apply_stop: bool = True) -> list[str]:
                 nonlocal open_blk_kind, open_blk_idx, next_blk_idx, text_accum, matched_stop
                 if not piece:
                     return []
                 if is_think_phase and not want_thinking:
                     return []
                 target_kind = "thinking" if is_think_phase else "text"
-                if not is_think_phase and stop_seqs:
-                    text_accum += piece
-                    for ss in stop_seqs:
-                        p = text_accum.find(ss)
-                        if p != -1:
-                            matched_stop = ss
-                            keep_len = max(0, len(piece) - (len(text_accum) - p))
-                            piece = piece[:keep_len]
-                            break
+                if apply_stop and not is_think_phase and stop_filter.stops:
+                    piece, m = stop_filter.feed(piece)
+                    if m is not None:
+                        matched_stop = m
                 if not piece:
                     return []
                 out_f: list[str] = []
@@ -2016,10 +2695,15 @@ def create_app(
                 raw_request, prompt_ids, max_tokens, temp, top_p, top_k, seed, rsm_mode,
                 priority=req_priority, yield_ms=req_yield_ms, presence_penalty=presence_penalty,
                 req_eos_id=eos_id, cache_salt_u64=cache_salt_u64, flags=chat_flags,
+                vis_payload=vis_payload,
             ):
                 if code < 0:
                     for frm in _flush_utf8(force=True):
                         yield frm
+                    stop_tail = stop_filter.flush()
+                    if stop_tail:
+                        for frm in _emit_piece(stop_tail, False, apply_stop=False):
+                            yield frm
                     for frm in _flush_tc(force=True):
                         yield frm
                     stats = payload or {}
@@ -2095,9 +2779,10 @@ def create_app(
                             yield frm
                         in_think = False
                         continue
-                    if not in_think and tc_streamer is not None and tid == tool_call_start_id:
+                    if tc_streamer is not None and tid == tool_call_start_id:
                         for frm in _flush_utf8(force=True):
                             yield frm
+                        in_think = False
                         for frm in _close_open_block():
                             yield frm
                         tc_streamer.start_block()
@@ -2111,6 +2796,13 @@ def create_app(
 
         return StreamingResponse(anthropic_sse_gen(), media_type="text/event-stream")
 
+    # Test/debug hooks (used by tests/test_server_ipc_fast.py) without touching the live server.
+    app.state.tok = tok
+    app.state.is_qwen4_native = is_qwen4_native
+    app.state.tok_chat_encode = _tok_chat_encode
+    app.state.tok_chat_encode_with_vision = _tok_chat_encode_with_vision
+    app.state.normalize_messages_for_template = _normalize_messages_for_template
+
     return app
 
 
@@ -2122,11 +2814,13 @@ if __name__ == "__main__":
     ap.add_argument("--default-rsm", default="block", choices=["block", "standard"])
     ap.add_argument("--max-batch", type=int, default=1)
     ap.add_argument("--max-ctx", type=int, default=int(os.environ.get("ALDRISE_MAX_CTX", "1048576")))
+    ap.add_argument("--preload-vision", action=argparse.BooleanOptionalAction, default=None,
+                    help="Load vision before HTTP readiness (Q4_PRELOAD_VISION, default 1)")
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8014)
     args = ap.parse_args()
     app = create_app(
         args.ipc_sock, args.tokenizer, args.served_model_name, args.default_rsm,
-        max_batch=args.max_batch, max_ctx=args.max_ctx,
+        max_batch=args.max_batch, max_ctx=args.max_ctx, preload_vision=args.preload_vision,
     )
-    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    uvicorn.run(app, host=args.host, port=args.port, log_level="warning", access_log=False)

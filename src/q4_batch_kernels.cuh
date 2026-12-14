@@ -599,8 +599,10 @@ gdn_treewy_solve_batched_k(
 }
 
 // v27: Exact Batched Linear GDN Fallback (used when !enable_gdn_treewy or M_b == 1!)
+// Wave 7: 4 CTAs/SM (was 2) hides cold FP32 SSM-state DRAM latency at M=1..12
+// (bit-exact: __launch_bounds__ only changes scheduling/registers, never arithmetic).
 template <bool STATE_FP16>
-__global__ void __launch_bounds__(256, 2)
+__global__ void __launch_bounds__(256, 4)
 gdn_forward_exact_batched_k(
     const __nv_bfloat16* __restrict__ qkv,
     const float* __restrict__ ba_f32,
@@ -954,6 +956,102 @@ __global__ void attn_prep_qkv_rope_batched_fp8_k(
                 k_cache[(static_cast<int64_t>(kv_slot) * HKV + kh) * 256 + d] = eng_f32_to_fp8_clamp(kn);
             }
             v_cache[(static_cast<int64_t>(kv_slot) * HKV + kh) * 256 + d] = eng_f32_to_fp8_clamp(__bfloat162float(vsrc[d]) * v_ratio);
+        }
+    }
+}
+
+// V8: Continuous-Batched QKV Norm + Partial RoPE + Per-Slot Exact BF16 KV Store (supports max_batch = 2..8 with --kv-dtype bf16!)
+__global__ void attn_prep_qkv_rope_batched_bf16_k(
+    const __nv_bfloat16* __restrict__ qkv,
+    const __nv_bfloat16* __restrict__ q_nw,
+    const __nv_bfloat16* __restrict__ k_nw,
+    __nv_bfloat16* __restrict__ q_out,
+    __nv_bfloat16* __restrict__ gate_out,
+    __nv_bfloat16* __restrict__ k_cache_all, // [max_batch, 10, max_ctx, HKV*256]
+    __nv_bfloat16* __restrict__ v_cache_all,
+    int attn_idx,
+    const BatchPackMeta* __restrict__ d_bmeta,
+    int HQ, int HKV, int max_ctx, float k_ratio, float v_ratio, float eps
+) {
+    const int t   = blockIdx.x; // 0 .. B*M_b - 1
+    const int h   = blockIdx.y; // 0 .. HQ + HKV - 1
+    const int d   = threadIdx.x;
+    const int wid = d >> 5, lane = d & 31;
+    const int M_b = d_bmeta->M_b;
+    const int b   = t / M_b;
+    if (b >= d_bmeta->B) return;
+    const int t_loc    = t - b * M_b;
+    const int slot     = d_bmeta->slot_id[b];
+    const int pos_base = d_bmeta->pos_base[b];
+    const int rope_pos = pos_base + t_loc;
+    const int kv_slot  = pos_base + t_loc;
+    const int qgate_dim = HQ * 512;
+    const int kv_dim = HKV * 256;
+    const int qkv_stride = qgate_dim + 2 * kv_dim;
+    __shared__ float sw[8];
+
+    if (h < HQ) {
+        const __nv_bfloat16* src = qkv + static_cast<int64_t>(t) * qkv_stride + h * 512;
+        float qv = __bfloat162float(src[d]);
+        gate_out[(static_cast<int64_t>(t) * HQ + h) * 256 + d] = src[256 + d];
+        float sq = eng_warp_sum(qv * qv);
+        if (lane == 0) sw[wid] = sq;
+        __syncthreads();
+        if (wid == 0) {
+            float s = (lane < 8) ? sw[lane] : 0.0f;
+            #pragma unroll
+            for (int o = 4; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+            if (lane == 0) sw[0] = rsqrtf(s * (1.0f / 256.0f) + eps);
+        }
+        __syncthreads();
+        float qn = qv * sw[0] * (1.0f + __bfloat162float(q_nw[d]));
+        __shared__ float sqr[64];
+        if (d < 64) sqr[d] = qn;
+        __syncthreads();
+        if (d < 32) {
+            float inv_freq = exp2f(-23.253496664211536f * static_cast<float>(2 * d) * (1.0f / 64.0f));
+            float ang = static_cast<float>(rope_pos) * inv_freq;
+            float sn, cs; sincosf(ang, &sn, &cs);
+            float x0 = sqr[d], x1 = sqr[d + 32];
+            q_out[(static_cast<int64_t>(t) * HQ + h) * 256 + d]      = __float2bfloat16_rn(x0 * cs - x1 * sn);
+            q_out[(static_cast<int64_t>(t) * HQ + h) * 256 + d + 32] = __float2bfloat16_rn(x1 * cs + x0 * sn);
+        } else if (d >= 64) {
+            q_out[(static_cast<int64_t>(t) * HQ + h) * 256 + d] = __float2bfloat16_rn(qn);
+        }
+    } else {
+        const int kh = h - HQ;
+        const int64_t slot_kv_off = (static_cast<int64_t>(slot) * c_num_attn_slots + attn_idx) * max_ctx * kv_dim;
+        __nv_bfloat16* k_cache = k_cache_all + slot_kv_off;
+        __nv_bfloat16* v_cache = v_cache_all + slot_kv_off;
+        const __nv_bfloat16* ksrc = qkv + static_cast<int64_t>(t) * qkv_stride + qgate_dim + kh * 256;
+        const __nv_bfloat16* vsrc = qkv + static_cast<int64_t>(t) * qkv_stride + qgate_dim + kv_dim + kh * 256;
+        float kv = __bfloat162float(ksrc[d]) * k_ratio;
+        float sq = eng_warp_sum(kv * kv);
+        if (lane == 0) sw[wid] = sq;
+        __syncthreads();
+        if (wid == 0) {
+            float s = (lane < 8) ? sw[lane] : 0.0f;
+            #pragma unroll
+            for (int o = 4; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+            if (lane == 0) sw[0] = rsqrtf(s * (1.0f / 256.0f) + eps);
+        }
+        __syncthreads();
+        float kn = kv * sw[0] * (1.0f + __bfloat162float(k_nw[d]));
+        __shared__ float skr[64];
+        if (d < 64) skr[d] = kn;
+        __syncthreads();
+        if (kv_slot < max_ctx) {
+            if (d < 32) {
+                float inv_freq = exp2f(-23.253496664211536f * static_cast<float>(2 * d) * (1.0f / 64.0f));
+                float ang = static_cast<float>(rope_pos) * inv_freq;
+                float sn, cs; sincosf(ang, &sn, &cs);
+                float x0 = skr[d], x1 = skr[d + 32];
+                k_cache[(static_cast<int64_t>(kv_slot) * HKV + kh) * 256 + d]      = __float2bfloat16_rn(x0 * cs - x1 * sn);
+                k_cache[(static_cast<int64_t>(kv_slot) * HKV + kh) * 256 + d + 32] = __float2bfloat16_rn(x1 * cs + x0 * sn);
+            } else if (d >= 64) {
+                k_cache[(static_cast<int64_t>(kv_slot) * HKV + kh) * 256 + d] = __float2bfloat16_rn(kn);
+            }
+            v_cache[(static_cast<int64_t>(kv_slot) * HKV + kh) * 256 + d] = __float2bfloat16_rn(__bfloat162float(vsrc[d]) * v_ratio);
         }
     }
 }
@@ -2046,6 +2144,7 @@ __global__ void q4_qsa_radix_topk512_batched_k(
     }
     __syncthreads();
     const uint32_t max_eq = (s_cnt_gt < Q4Plan::QSA_GROUP_BUDGET) ? (Q4Plan::QSA_GROUP_BUDGET - s_cnt_gt) : 0u;
+    __syncthreads();
     if (tid == 0) s_cnt_gt = 0u;
     __syncthreads();
 

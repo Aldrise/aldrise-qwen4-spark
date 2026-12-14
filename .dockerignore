@@ -1,0 +1,15 @@
+*
+!Makefile
+!src/
+!src/**
+!profiles/
+!profiles/leaderboard/
+!profiles/leaderboard/Makefile
+!profiles/leaderboard/src/
+!profiles/leaderboard/src/**
+**/*.bin
+**/*.safetensors
+**/*.ssam3
+**/*.tc3
+**/*.f32
+**/*.q3
