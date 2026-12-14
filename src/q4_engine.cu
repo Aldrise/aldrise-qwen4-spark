@@ -548,14 +548,27 @@ struct Q4PrefixCache {
         return best;
     }
 
+    static size_t max_archive_bytes() {
+        static const size_t s_max_arch_bytes = []() {
+            const char* e = getenv("Q4_ARCHIVE_MAX_MB");
+            return e ? (static_cast<size_t>(std::max(0, atoi(e))) * 1024ull * 1024ull) : MAX_ARCHIVE_BYTES;
+        }();
+        return s_max_arch_bytes;
+    }
+
     void evict_to_budget() {
         auto tot_bytes = [&]() {
             size_t b = 0;
             for (const auto& s : archived) b += s.total_bytes;
             return b;
         };
-        while (archived.size() > 1 &&
-               (static_cast<int>(archived.size()) > MAX_ARCHIVE_SLOTS || tot_bytes() > MAX_ARCHIVE_BYTES)) {
+        const size_t s_max_arch_bytes = max_archive_bytes();
+        for (auto it = archived.begin(); it != archived.end(); ) {
+            if (s_max_arch_bytes == 0 || it->total_bytes > s_max_arch_bytes) it = archived.erase(it);
+            else ++it;
+        }
+        while (!archived.empty() &&
+               (static_cast<int>(archived.size()) > MAX_ARCHIVE_SLOTS || tot_bytes() > s_max_arch_bytes)) {
             archived.erase(archived.begin());
         }
     }
@@ -2225,6 +2238,29 @@ struct Q4Engine {
             }
         }
 
+        // Preflight archive byte budget BEFORE mutating LRU, allocating host vectors, or D2H copies
+        const size_t arch_cap = Q4PrefixCache::max_archive_bytes();
+        if (arch_cap == 0) return;
+        {
+            const size_t est_kv_b = 2ull * static_cast<size_t>(num_attn_slots())
+                                  * static_cast<size_t>(cur_pos) * static_cast<size_t>(dims().attn_kv_dim)
+                                  * (kv_is_bf16 ? 2ull : 1ull);
+            const size_t est_ng = static_cast<size_t>(cur_pos >> 2);
+            const size_t est_qsa_b = est_ng * static_cast<size_t>(num_attn_slots())
+                                   * (qsa_k_bf16 ? (128ull * sizeof(uint16_t))
+                                                 : (4ull * sizeof(uint4) + 2ull * sizeof(uint32_t)));
+            const size_t est_tok_b = static_cast<size_t>(cur_pos) * sizeof(int32_t);
+            size_t est_snap_b = 0;
+            int n_elig_snaps = 0;
+            for (const auto& s : prefix_cache.snaps) {
+                if (s->pos <= cur_pos) {
+                    est_snap_b += s->byte_size();
+                    ++n_elig_snaps;
+                }
+            }
+            if (n_elig_snaps == 0 || est_kv_b + est_qsa_b + est_tok_b + est_snap_b > arch_cap) return;
+        }
+
         // Collapse short utility/title-gen prompts (<= 2048 tok) into at most 1 short archive slot
         // so repeated utility calls NEVER evict long multi-turn 15K+ agent sessions!
         if (cur_pos <= 2048) {
@@ -2302,6 +2338,7 @@ struct Q4Engine {
                          + slot.cached_tokens.size() * sizeof(int32_t);
         for (const auto& s : slot.snaps) slot.total_bytes += s->byte_size();
 
+        if (slot.total_bytes > arch_cap) return;
         prefix_cache.archived.push_back(std::move(slot));
         prefix_cache.evict_to_budget();
     }
