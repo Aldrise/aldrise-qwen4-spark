@@ -1212,7 +1212,10 @@ struct Q4Engine {
             kv_is_bf16 = false;
         }
         max_groups = (max_ctx + 3) / 4;
-        const size_t MP = ENG_MAX_PREFILL_CHUNK;
+        static const int s_compact_scratch = []() { const char* e = getenv("Q4_COMPACT_SCRATCH"); return e ? atoi(e) : 1; }();
+        const size_t MP = (s_compact_scratch > 0)
+            ? std::max<size_t>(ENG_MAX_SPEC_M, std::min<size_t>(ENG_MAX_PREFILL_CHUNK, static_cast<size_t>(std::max(prefill_chunk, 2048))))
+            : static_cast<size_t>(ENG_MAX_PREFILL_CHUNK);
         const size_t MS = ENG_MAX_SPEC_M;
         const size_t SB = static_cast<size_t>(max_batch);
         const size_t MB_PER_STREAM = (batch_mb_override > 0) ? static_cast<size_t>(batch_mb_override) : (drafter.loaded ? 8ull : 1ull);
