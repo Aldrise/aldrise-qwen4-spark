@@ -6819,8 +6819,11 @@ struct Q4Engine {
         //      (a) the last chat turn / system-prompt `<|im_end|>` boundary (`sys_snap_pos`), so subsequent turns
         //          sharing the same system prompt hit ~99.7% of tokens (<40 ms warm TTFT!), AND
         //      (b) P - 1 so exact repeated prompts get a 100% GPU-D2D snapshot hit + graphed M=1 (~12 ms warm TTFT!).
-        const bool do_p_minus_1_snap = prefix_cache.enabled && debug_dump_dir.empty() && (P > 32);
+        static const int s_pm1_min_p = []() { const char* e = getenv("Q4_PM1_MIN_P"); return e ? std::max(32, atoi(e)) : 512; }();
+        static const int s_tail_snap_off = []() { const char* e = getenv("Q4_TAIL_SNAP_OFF"); return e ? std::max(0, atoi(e)) : 256; }();
+        const bool do_p_minus_1_snap = prefix_cache.enabled && debug_dump_dir.empty() && (P >= s_pm1_min_p);
         int sys_snap_pos = 0;
+        int tail_snap_pos = 0;
         if (do_p_minus_1_snap && P > 64) {
             // Find second-to-last `<|im_end|>` (248046) — end of system prompt or previous assistant turn!
             int seen = 0;
@@ -6834,12 +6837,17 @@ struct Q4Engine {
                     }
                 }
             }
+            // Tail snapshot for shared-document / different-final-question reuse (snaps to nearby newline when available).
+            if (s_tail_snap_off > 0 && P >= 4096 && P - s_tail_snap_off > std::max(off, sys_snap_pos) + 128) {
+                int tcut = P - s_tail_snap_off;
+                for (int idx = std::min(P - 32, tcut + 64); idx >= std::max(off + 128, tcut - 64); --idx) {
+                    if (prompt_ids[idx] == 198) { tcut = idx + 1; break; }
+                }
+                if (tcut > std::max(off, sys_snap_pos) && tcut < P - 1) tail_snap_pos = tcut;
+            }
         }
         const int pf_c_align = std::max(512, std::min(ENG_MAX_PREFILL_CHUNK, prefill_chunk));
-        const int base_snap_stride = std::max(prefix_cache.snap_stride, pf_c_align);
-        const int eff_snap_stride = (P >= 8192)
-            ? std::max(base_snap_stride, ((P + pf_c_align - 1) / pf_c_align) * pf_c_align)
-            : prefix_cache.snap_stride;
+        const int eff_snap_stride = std::max(prefix_cache.snap_stride, pf_c_align);
         int last_snap_pos = prefix_cache.snaps.empty() ? 0 : prefix_cache.snaps.back()->pos;
         int32_t first_tok = 0;
         int pf_chunk_idx = 0;
@@ -6855,6 +6863,7 @@ struct Q4Engine {
                 chunk = std::min(std::min(ENG_MAX_PREFILL_CHUNK, prefill_chunk), sys_snap_pos - off);
             } else if (do_p_minus_1_snap && off < P - 1) {
                 int cap_end = (next_snap_pos > cur_pos) ? next_snap_pos : (P - 1);
+                if (tail_snap_pos > cur_pos && tail_snap_pos < cap_end) cap_end = tail_snap_pos;
                 chunk = std::min(std::min(ENG_MAX_PREFILL_CHUNK, prefill_chunk), cap_end - off);
             } else {
                 chunk = std::min(std::min(ENG_MAX_PREFILL_CHUNK, prefill_chunk), P - off);
@@ -6867,6 +6876,7 @@ struct Q4Engine {
             const bool need_dr_ctx = drafter.loaded && (
                 (chunk_end > P - ENG_DR_RING_CAP) ||
                 (do_p_minus_1_snap && chunk_end > next_snap_pos - ENG_DR_RING_CAP) ||
+                (tail_snap_pos > 0 && cur_pos < tail_snap_pos && chunk_end > tail_snap_pos - ENG_DR_RING_CAP) ||
                 (sys_snap_pos > 0 && cur_pos < sys_snap_pos && chunk_end > sys_snap_pos - ENG_DR_RING_CAP));
 
             const bool is_qsa = ((cur_pos + chunk) >> 2) > Q4Plan::QSA_GROUP_BUDGET;
@@ -6893,7 +6903,7 @@ struct Q4Engine {
             off += chunk;
 
             if (do_p_minus_1_snap && !is_last_chunk &&
-                (off == P - 1 || (sys_snap_pos > 0 && off == sys_snap_pos) || (cur_pos - last_snap_pos >= eff_snap_stride))) {
+                (off == P - 1 || (sys_snap_pos > 0 && off == sys_snap_pos) || (tail_snap_pos > 0 && off == tail_snap_pos) || (cur_pos - last_snap_pos >= eff_snap_stride))) {
                 save_prefix_snapshot(cur_pos, false);
                 last_snap_pos = cur_pos;
             }
@@ -8238,13 +8248,34 @@ struct Q4Engine {
             ENG_CUDA_CHECK(cudaMalloc(&d_lp_out,  64 * sizeof(float)));
         }
 
+        static const int s_b_pm1_min_p = []() { const char* e = getenv("Q4_PM1_MIN_P"); return e ? std::max(32, atoi(e)) : 512; }();
+        static const int s_b_tail_snap_off = []() { const char* e = getenv("Q4_TAIL_SNAP_OFF"); return e ? std::max(0, atoi(e)) : 256; }();
         const bool use_pc = (sl.slot_id == 0) && prefix_cache.enabled && debug_dump_dir.empty();
-        const bool do_p_minus_1_snap = use_pc && (P > 32);
+        const bool do_p_minus_1_snap = use_pc && (P >= s_b_pm1_min_p);
+        int sys_snap_pos = 0;
+        int tail_snap_pos = 0;
+        if (do_p_minus_1_snap && P > 64) {
+            int seen = 0;
+            for (int idx = P - 2; idx >= 64; --idx) {
+                if (sl.prompt_ids[idx] == 248046) {
+                    if (++seen == 2) {
+                        int cut = idx + 1;
+                        if (cut < P - 1 && sl.prompt_ids[cut] == 198) cut++;
+                        if (cut > off && cut < P - 1) sys_snap_pos = cut;
+                        break;
+                    }
+                }
+            }
+            if (s_b_tail_snap_off > 0 && P >= 4096 && P - s_b_tail_snap_off > std::max(off, sys_snap_pos) + 128) {
+                int tcut = P - s_b_tail_snap_off;
+                for (int idx = std::min(P - 32, tcut + 64); idx >= std::max(off + 128, tcut - 64); --idx) {
+                    if (sl.prompt_ids[idx] == 198) { tcut = idx + 1; break; }
+                }
+                if (tcut > std::max(off, sys_snap_pos) && tcut < P - 1) tail_snap_pos = tcut;
+            }
+        }
         const int pf_c_align = std::max(512, std::min(ENG_MAX_PREFILL_CHUNK, prefill_chunk));
-        const int base_snap_stride = std::max(prefix_cache.snap_stride, pf_c_align);
-        const int eff_snap_stride = (P >= 8192)
-            ? std::max(base_snap_stride, ((P + pf_c_align - 1) / pf_c_align) * pf_c_align)
-            : prefix_cache.snap_stride;
+        const int eff_snap_stride = std::max(prefix_cache.snap_stride, pf_c_align);
         int last_snap_pos = (use_pc && !prefix_cache.snaps.empty()) ? prefix_cache.snaps.back()->pos : 0;
         int32_t first_tok = 0;
 
@@ -8256,8 +8287,11 @@ struct Q4Engine {
                 : std::min(ENG_MAX_PREFILL_CHUNK, prefill_chunk);
             const int next_snap_pos = std::min(P - 1, last_snap_pos + eff_snap_stride);
             int chunk = 0;
-            if (do_p_minus_1_snap && off < P - 1) {
+            if (sys_snap_pos > 0 && off < sys_snap_pos) {
+                chunk = std::min(max_pf_c, sys_snap_pos - off);
+            } else if (do_p_minus_1_snap && off < P - 1) {
                 int cap_end = (next_snap_pos > sl.pos) ? next_snap_pos : (P - 1);
+                if (tail_snap_pos > sl.pos && tail_snap_pos < cap_end) cap_end = tail_snap_pos;
                 chunk = std::min(max_pf_c, cap_end - off);
             } else {
                 chunk = std::min(max_pf_c, P - off);
@@ -8269,7 +8303,9 @@ struct Q4Engine {
             const int chunk_end = sl.pos + chunk;
             const bool need_dr_ctx = drafter.loaded && (
                 (chunk_end > P - ENG_DR_RING_CAP) ||
-                (do_p_minus_1_snap && chunk_end > next_snap_pos - ENG_DR_RING_CAP));
+                (do_p_minus_1_snap && chunk_end > next_snap_pos - ENG_DR_RING_CAP) ||
+                (tail_snap_pos > 0 && sl.pos < tail_snap_pos && chunk_end > tail_snap_pos - ENG_DR_RING_CAP) ||
+                (sys_snap_pos > 0 && sl.pos < sys_snap_pos && chunk_end > sys_snap_pos - ENG_DR_RING_CAP));
 
             const bool is_qsa = ((sl.pos + chunk) >> 2) > Q4Plan::QSA_GROUP_BUDGET;
             if (((chunk == 1 && is_last_chunk) ||
@@ -8295,7 +8331,7 @@ struct Q4Engine {
             if (sl.slot_id == 0) { cur_pos = sl.pos; dr_ctx_pos = sl.dr_ctx_pos; }
 
             if (do_p_minus_1_snap && !is_last_chunk &&
-                (off == P - 1 || (sl.pos - last_snap_pos >= eff_snap_stride))) {
+                (off == P - 1 || (sys_snap_pos > 0 && off == sys_snap_pos) || (tail_snap_pos > 0 && off == tail_snap_pos) || (sl.pos - last_snap_pos >= eff_snap_stride))) {
                 save_prefix_snapshot(sl.pos, false);
                 last_snap_pos = sl.pos;
             }
