@@ -2494,8 +2494,9 @@ struct Q4Engine {
             return true;
         }
 
-        // Complete miss: archive current active session (if un-salted) and reset slot 0 ONLY!
-        if (prefix_cache.active_salt_tag == 0) archive_active_prefix();
+        // Complete miss: archive current active session (if un-salted and not disabled) and reset slot 0 ONLY!
+        static const int s_skip_miss_arch = []() { const char* e = getenv("Q4_SKIP_MISS_ARCHIVE"); return e ? atoi(e) : 0; }();
+        if (prefix_cache.active_salt_tag == 0 && s_skip_miss_arch == 0) archive_active_prefix();
         reset_kv_slot(0);
         prefix_cache.clear_active();
         prefix_cache.active_salt_tag = req_salt;
