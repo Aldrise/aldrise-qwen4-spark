@@ -8757,7 +8757,16 @@ struct Q4Engine {
             }
             const bool do_compact = step_use_tree && (n_acc > 0) && (h_pin->vout[2] != 0);
             const int L_commit = n_acc + 1;
-            if (sam_bypass) sl->sam_last_acc = n_acc;
+            if (sam_bypass) {
+                // Only for adaptive SAM on the single active slot. Never alter verification.
+                static const bool expand_full = []() {
+                    const char* v = getenv("Q4_SAM_FULL_REBOUND");
+                    return v && v[0] == '1' && !v[1];
+                }();
+                sl->sam_last_acc = (expand_full && sam_adaptive && sam_bypass_m >= 64 &&
+                                    step_K > 0 && n_acc == step_K)
+                    ? std::max(n_acc, 128) : n_acc;
+            }
             else            sl->frustum_ema = 0.85f * sl->frustum_ema + 0.15f * static_cast<float>(L_commit);
             run_post_commit_c1_graphed(sl->pos, L_commit, step_use_tree, do_compact, !enable_c1_lazy_gdn);
             if (enable_c1_lazy_gdn) {
