@@ -2524,6 +2524,222 @@ struct Q4Engine {
         ofs.write(reinterpret_cast<const char*>(h_f.data()), cols * sizeof(float));
     }
 
+    // ---- Multi-Slot Shared-Prefix Restore (read-only D2D from slot 0 or H2D from archive -> slot dst_slot > 0) ----
+    bool restore_snapshot_states_to_slot(const Q4PrefixSnapshot& sp, int dst_slot) {
+        const size_t sid = static_cast<size_t>(dst_slot);
+        if (sp.on_gpu && sp.d_blob) {
+            if (gdn_state_int8) {
+                ENG_CUDA_CHECK(cudaMemcpyAsync(gdn_ssm_state_i8 + sid * slot_gdn_ssm_elems(), sp.d_blob + sp.off_ssm, sp.n_ssm_e * sizeof(int8_t), cudaMemcpyDeviceToDevice, stream));
+                ENG_CUDA_CHECK(cudaMemcpyAsync(gdn_ssm_scales_f16 + sid * slot_gdn_sc_elems(), sp.d_blob + sp.off_ssm_sc, sp.n_sc_e * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            } else if (sp.gdn_is_fp16 && gdn_state_fp16) {
+                ENG_CUDA_CHECK(cudaMemcpyAsync(gdn_ssm_state_f16 + sid * slot_gdn_ssm_elems(), sp.d_blob + sp.off_ssm, sp.n_ssm_e * sizeof(uint16_t), cudaMemcpyDeviceToDevice, stream));
+                ENG_CUDA_CHECK(cudaMemcpyAsync(gdn_ssm_scales_f16 + sid * slot_gdn_sc_elems(), sp.d_blob + sp.off_ssm_sc, sp.n_sc_e * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            } else {
+                ENG_CUDA_CHECK(cudaMemcpyAsync(gdn_ssm_state + sid * slot_gdn_ssm_elems(), sp.d_blob + sp.off_ssm, sp.n_ssm_e * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            }
+            ENG_CUDA_CHECK(cudaMemcpyAsync(gdn_conv_state + sid * slot_gdn_conv_elems(), sp.d_blob + sp.off_gconv, sp.n_gconv_e * sizeof(uint16_t), cudaMemcpyDeviceToDevice, stream));
+            ENG_CUDA_CHECK(cudaMemcpyAsync(ple_prev_toks + sid * 2, sp.d_blob + sp.off_ple_prev, 2 * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream));
+            ENG_CUDA_CHECK(cudaMemcpyAsync(ple_conv_state + sid * slot_ple_conv_elems(), sp.d_blob + sp.off_ple_conv, sp.n_pconv_e * sizeof(uint16_t), cudaMemcpyDeviceToDevice, stream));
+            ENG_CUDA_CHECK(cudaMemcpyAsync(qsa_k_tail + sid * slot_qsa_tail_elems(), sp.d_blob + sp.off_qtail, sp.n_qtail_e * sizeof(uint16_t), cudaMemcpyDeviceToDevice, stream));
+            if (drafter.loaded && sp.dr_ring_rows > 0 && sp.n_dr_e > 0) {
+                const size_t dr_row_e = static_cast<size_t>(Q4Plan::DRAFT_HKV) * 128;
+                const size_t dr_cpy_e = static_cast<size_t>(sp.dr_ring_rows) * dr_row_e;
+                const size_t dr_gpu_e = static_cast<size_t>(ENG_DR_RING_CAP) * dr_row_e;
+                const size_t dr_slot_off = sid * slot_dr_kv_elems();
+                const uint16_t* src_dk = reinterpret_cast<const uint16_t*>(sp.d_blob + sp.off_dr_k);
+                const uint16_t* src_dv = reinterpret_cast<const uint16_t*>(sp.d_blob + sp.off_dr_v);
+                for (int dl = 0; dl < Q4Plan::DRAFT_NUM_LAYERS; ++dl) {
+                    ENG_CUDA_CHECK(cudaMemcpyAsync(dr_k_ctx + dr_slot_off + static_cast<size_t>(dl) * dr_gpu_e,
+                                                   src_dk + static_cast<size_t>(dl) * dr_cpy_e,
+                                                   dr_cpy_e * sizeof(uint16_t), cudaMemcpyDeviceToDevice, stream));
+                    ENG_CUDA_CHECK(cudaMemcpyAsync(dr_v_ctx + dr_slot_off + static_cast<size_t>(dl) * dr_gpu_e,
+                                                   src_dv + static_cast<size_t>(dl) * dr_cpy_e,
+                                                   dr_cpy_e * sizeof(uint16_t), cudaMemcpyDeviceToDevice, stream));
+                }
+            }
+            return true;
+        }
+        if (gdn_state_int8) return false; // Host-archived INT8 snapshots fall back cleanly on non-zero slots
+        if (sp.gdn_is_fp16 && gdn_state_fp16) {
+            if (sp.gdn_ssm_f16.empty()) return false;
+            ENG_CUDA_CHECK(cudaMemcpyAsync(gdn_ssm_state_f16 + sid * slot_gdn_ssm_elems(), sp.gdn_ssm_f16.data(), sp.gdn_ssm_f16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
+            ENG_CUDA_CHECK(cudaMemcpyAsync(gdn_ssm_scales_f16 + sid * slot_gdn_sc_elems(), sp.gdn_ssm_sc.data(), sp.gdn_ssm_sc.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+        } else {
+            if (sp.gdn_ssm.empty()) return false;
+            ENG_CUDA_CHECK(cudaMemcpyAsync(gdn_ssm_state + sid * slot_gdn_ssm_elems(), sp.gdn_ssm.data(), sp.gdn_ssm.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+        }
+        ENG_CUDA_CHECK(cudaMemcpyAsync(gdn_conv_state + sid * slot_gdn_conv_elems(), sp.gdn_conv.data(), sp.gdn_conv.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
+        ENG_CUDA_CHECK(cudaMemcpyAsync(ple_prev_toks + sid * 2, sp.ple_prev_toks, 2 * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        ENG_CUDA_CHECK(cudaMemcpyAsync(ple_conv_state + sid * slot_ple_conv_elems(), sp.ple_conv.data(), sp.ple_conv.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
+        ENG_CUDA_CHECK(cudaMemcpyAsync(qsa_k_tail + sid * slot_qsa_tail_elems(), sp.qsa_k_tail.data(), sp.qsa_k_tail.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
+        if (drafter.loaded && sp.dr_ring_rows > 0 && !sp.dr_k_ring.empty()) {
+            const size_t dr_row_e = static_cast<size_t>(Q4Plan::DRAFT_HKV) * 128;
+            const size_t dr_cpy_e = static_cast<size_t>(sp.dr_ring_rows) * dr_row_e;
+            const size_t dr_gpu_e = static_cast<size_t>(ENG_DR_RING_CAP) * dr_row_e;
+            const size_t dr_slot_off = sid * slot_dr_kv_elems();
+            for (int dl = 0; dl < Q4Plan::DRAFT_NUM_LAYERS; ++dl) {
+                ENG_CUDA_CHECK(cudaMemcpyAsync(dr_k_ctx + dr_slot_off + static_cast<size_t>(dl) * dr_gpu_e,
+                                               sp.dr_k_ring.data() + static_cast<size_t>(dl) * dr_cpy_e,
+                                               dr_cpy_e * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
+                ENG_CUDA_CHECK(cudaMemcpyAsync(dr_v_ctx + dr_slot_off + static_cast<size_t>(dl) * dr_gpu_e,
+                                               sp.dr_v_ring.data() + static_cast<size_t>(dl) * dr_cpy_e,
+                                               dr_cpy_e * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
+            }
+        }
+        return true;
+    }
+
+    bool find_and_restore_prefix_to_slot(int dst_slot, const std::vector<int32_t>& prompt_ids, int& restored_pos, uint64_t req_salt = 0, bool force_no_restore = false) {
+        restored_pos = 0;
+        static const int s_ms_prefix = []() { const char* e = getenv("Q4_MULTISLOT_PREFIX"); return e ? atoi(e) : 1; }();
+        if (dst_slot <= 0 || s_ms_prefix <= 0 || !prefix_cache.enabled || !debug_dump_dir.empty() || force_no_restore) {
+            reset_kv_slot(dst_slot);
+            return false;
+        }
+        int act_idx = (prefix_cache.active_salt_tag == req_salt)
+            ? Q4PrefixCache::find_best_snap_in(prefix_cache.cached_tokens, prefix_cache.snaps, prompt_ids)
+            : -1;
+        int act_pos = (act_idx >= 0) ? prefix_cache.snaps[act_idx]->pos : 0;
+        if (act_pos > cur_pos) { act_idx = -1; act_pos = 0; }
+
+        int best_arch_slot = -1;
+        int best_arch_snap = -1;
+        int best_arch_pos  = 0;
+        for (int si = 0; si < static_cast<int>(prefix_cache.archived.size()); ++si) {
+            const auto& sl = prefix_cache.archived[si];
+            if (sl.salt_tag != req_salt) continue;
+            if (sl.kv_is_bf16 != kv_is_bf16 || sl.qsa_k_bf16 != qsa_k_bf16) continue;
+            if (drafter.loaded && !sl.has_drafter) continue;
+            int idx = Q4PrefixCache::find_best_snap_in(sl.cached_tokens, sl.snaps, prompt_ids);
+            if (idx >= 0 && sl.snaps[idx]->pos > best_arch_pos) {
+                best_arch_pos = sl.snaps[idx]->pos;
+                best_arch_slot = si;
+                best_arch_snap = idx;
+            }
+        }
+
+        const size_t sid = static_cast<size_t>(dst_slot);
+        const size_t elem_b = kv_is_bf16 ? 2 : 1;
+        const size_t row_b = static_cast<size_t>(dims().attn_kv_dim) * elem_b;
+        const size_t gpu_layer_b = static_cast<size_t>(max_ctx) * row_b;
+        const size_t slot_kv_b = slot_attn_kv_elems() * elem_b;
+        uint8_t* base_k = kv_is_bf16 ? reinterpret_cast<uint8_t*>(attn_k_bf16) : reinterpret_cast<uint8_t*>(attn_k_fp8);
+        uint8_t* base_v = kv_is_bf16 ? reinterpret_cast<uint8_t*>(attn_v_bf16) : reinterpret_cast<uint8_t*>(attn_v_fp8);
+
+        if (act_pos > 0 && act_pos >= best_arch_pos) {
+            const auto& snap = *prefix_cache.snaps[act_idx];
+            if (restore_snapshot_states_to_slot(snap, dst_slot)) {
+                const size_t cpy_layer_b = static_cast<size_t>(act_pos) * row_b;
+                uint8_t* dst_k = base_k + sid * slot_kv_b;
+                uint8_t* dst_v = base_v + sid * slot_kv_b;
+                for (int a = 0; a < num_attn_slots(); ++a) {
+                    ENG_CUDA_CHECK(cudaMemcpyAsync(dst_k + static_cast<size_t>(a) * gpu_layer_b,
+                                                   base_k + static_cast<size_t>(a) * gpu_layer_b,
+                                                   cpy_layer_b, cudaMemcpyDeviceToDevice, stream));
+                    ENG_CUDA_CHECK(cudaMemcpyAsync(dst_v + static_cast<size_t>(a) * gpu_layer_b,
+                                                   base_v + static_cast<size_t>(a) * gpu_layer_b,
+                                                   cpy_layer_b, cudaMemcpyDeviceToDevice, stream));
+                }
+                const int n_groups = act_pos >> 2;
+                if (n_groups > 0) {
+                    if (qsa_k_bf16) {
+                        const size_t cpy_qsa_e = static_cast<size_t>(n_groups) * 128;
+                        const size_t gpu_qsa_e = static_cast<size_t>(max_groups) * 128;
+                        const size_t s_off = sid * slot_qsa_k_elems();
+                        for (int a = 0; a < num_attn_slots(); ++a) {
+                            ENG_CUDA_CHECK(cudaMemcpyAsync(qsa_k_cache + s_off + static_cast<size_t>(a) * gpu_qsa_e,
+                                                           qsa_k_cache + static_cast<size_t>(a) * gpu_qsa_e,
+                                                           cpy_qsa_e * sizeof(uint16_t), cudaMemcpyDeviceToDevice, stream));
+                        }
+                    } else {
+                        const size_t cpy_q4_e = static_cast<size_t>(n_groups) * 4;
+                        const size_t gpu_q4_e = static_cast<size_t>(max_groups) * 4;
+                        const size_t cpy_s8_e = static_cast<size_t>(n_groups) * 2;
+                        const size_t gpu_s8_e = static_cast<size_t>(max_groups) * 2;
+                        const size_t s_q4_off = sid * slot_qsa_kq4_elems();
+                        const size_t s_s8_off = sid * slot_qsa_ks8_elems();
+                        for (int a = 0; a < num_attn_slots(); ++a) {
+                            ENG_CUDA_CHECK(cudaMemcpyAsync(qsa_k_q4 + s_q4_off + static_cast<size_t>(a) * gpu_q4_e,
+                                                           qsa_k_q4 + static_cast<size_t>(a) * gpu_q4_e,
+                                                           cpy_q4_e * sizeof(uint4), cudaMemcpyDeviceToDevice, stream));
+                            ENG_CUDA_CHECK(cudaMemcpyAsync(qsa_k_s8 + s_s8_off + static_cast<size_t>(a) * gpu_s8_e,
+                                                           qsa_k_s8 + static_cast<size_t>(a) * gpu_s8_e,
+                                                           cpy_s8_e * sizeof(uint32_t), cudaMemcpyDeviceToDevice, stream));
+                        }
+                    }
+                }
+                if (d_gen_seen) {
+                    ENG_CUDA_CHECK(cudaMemsetAsync(d_gen_seen + sid * Q4Plan::VOCAB_SIZE, 0, Q4Plan::VOCAB_SIZE, stream));
+                }
+                if (enable_sam && sam_clear) sam_clear(0, dst_slot);
+                if (!snap.on_gpu) ENG_CUDA_CHECK(cudaStreamSynchronize(stream));
+                restored_pos = act_pos;
+                return true;
+            }
+        }
+
+        if (best_arch_pos > 0 && best_arch_slot >= 0) {
+            const auto& chosen = prefix_cache.archived[best_arch_slot];
+            const auto& snap = *chosen.snaps[best_arch_snap];
+            if (restore_snapshot_states_to_slot(snap, dst_slot)) {
+                const size_t src_layer_b = static_cast<size_t>(chosen.saved_pos) * row_b;
+                const size_t cpy_layer_b = static_cast<size_t>(best_arch_pos) * row_b;
+                uint8_t* dst_k = base_k + sid * slot_kv_b;
+                uint8_t* dst_v = base_v + sid * slot_kv_b;
+                for (int a = 0; a < num_attn_slots(); ++a) {
+                    ENG_CUDA_CHECK(cudaMemcpyAsync(dst_k + static_cast<size_t>(a) * gpu_layer_b,
+                                                   chosen.attn_k.data() + static_cast<size_t>(a) * src_layer_b,
+                                                   cpy_layer_b, cudaMemcpyHostToDevice, stream));
+                    ENG_CUDA_CHECK(cudaMemcpyAsync(dst_v + static_cast<size_t>(a) * gpu_layer_b,
+                                                   chosen.attn_v.data() + static_cast<size_t>(a) * src_layer_b,
+                                                   cpy_layer_b, cudaMemcpyHostToDevice, stream));
+                }
+                const int n_groups = best_arch_pos >> 2;
+                const int src_groups = chosen.saved_pos >> 2;
+                if (n_groups > 0) {
+                    if (qsa_k_bf16 && !chosen.qsa_k_cache.empty()) {
+                        const size_t src_qsa_e = static_cast<size_t>(src_groups) * 128;
+                        const size_t cpy_qsa_e = static_cast<size_t>(n_groups) * 128;
+                        const size_t gpu_qsa_e = static_cast<size_t>(max_groups) * 128;
+                        const size_t s_off = sid * slot_qsa_k_elems();
+                        for (int a = 0; a < num_attn_slots(); ++a) {
+                            ENG_CUDA_CHECK(cudaMemcpyAsync(qsa_k_cache + s_off + static_cast<size_t>(a) * gpu_qsa_e,
+                                                           chosen.qsa_k_cache.data() + static_cast<size_t>(a) * src_qsa_e,
+                                                           cpy_qsa_e * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
+                        }
+                    } else if (!qsa_k_bf16 && !chosen.qsa_k_q4.empty()) {
+                        const size_t src_q4_e = static_cast<size_t>(src_groups) * 4;
+                        const size_t cpy_q4_e = static_cast<size_t>(n_groups) * 4;
+                        const size_t gpu_q4_e = static_cast<size_t>(max_groups) * 4;
+                        const size_t src_s8_e = static_cast<size_t>(src_groups) * 2;
+                        const size_t cpy_s8_e = static_cast<size_t>(n_groups) * 2;
+                        const size_t gpu_s8_e = static_cast<size_t>(max_groups) * 2;
+                        const size_t s_q4_off = sid * slot_qsa_kq4_elems();
+                        const size_t s_s8_off = sid * slot_qsa_ks8_elems();
+                        for (int a = 0; a < num_attn_slots(); ++a) {
+                            ENG_CUDA_CHECK(cudaMemcpyAsync(qsa_k_q4 + s_q4_off + static_cast<size_t>(a) * gpu_q4_e,
+                                                           chosen.qsa_k_q4.data() + static_cast<size_t>(a) * src_q4_e,
+                                                           cpy_q4_e * sizeof(uint4), cudaMemcpyHostToDevice, stream));
+                            ENG_CUDA_CHECK(cudaMemcpyAsync(qsa_k_s8 + s_s8_off + static_cast<size_t>(a) * gpu_s8_e,
+                                                           chosen.qsa_k_s8.data() + static_cast<size_t>(a) * src_s8_e,
+                                                           cpy_s8_e * sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
+                        }
+                    }
+                }
+                if (d_gen_seen) {
+                    ENG_CUDA_CHECK(cudaMemsetAsync(d_gen_seen + sid * Q4Plan::VOCAB_SIZE, 0, Q4Plan::VOCAB_SIZE, stream));
+                }
+                if (enable_sam && sam_clear) sam_clear(0, dst_slot);
+                ENG_CUDA_CHECK(cudaStreamSynchronize(stream));
+                restored_pos = best_arch_pos;
+                return true;
+            }
+        }
+
+        reset_kv_slot(dst_slot);
+        return false;
+    }
+
     void dump_i32_row(const std::string& path, const int32_t* d_ptr, int row_idx, int cols) {
         std::vector<int32_t> h_i(cols);
         ENG_CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -8225,9 +8441,14 @@ struct Q4Engine {
             cur_pos = off;
             dr_ctx_pos = off;
         } else {
-            reset_kv_slot(sl.slot_id);
-            sl.pos = 0;
-            sl.dr_ctx_pos = 0;
+            sl.res.prefix_queries = P;
+            int restored_pos = 0;
+            if (find_and_restore_prefix_to_slot(sl.slot_id, sl.prompt_ids, restored_pos, sl.cache_salt, sl.want_prompt_logprobs)) {
+                off = restored_pos;
+                sl.res.prefix_hits = restored_pos;
+            }
+            sl.pos = off;
+            sl.dr_ctx_pos = off;
         }
 
         int32_t* d_lp_tids = nullptr;
