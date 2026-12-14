@@ -8081,13 +8081,15 @@ struct Q4Engine {
             return nullptr;
         }
 
-        void update_anti_loop(const std::vector<int32_t>& history, const std::vector<uint8_t>& lut, bool active) {
-            if (!active || history.size() < 12) return;
+        void update_anti_loop(const std::vector<int32_t>& history, const std::vector<uint8_t>& lut, bool active, size_t prompt_len = 0) {
             const size_t hn = history.size();
+            const size_t gen_start = std::min(prompt_len, hn);
+            const size_t gn = hn - gen_start;
+            if (!active || gn < 12) return;
             bool hard_loop_hit = false;
             bool soft_loop_hit = false;
-            if (hn >= 16) {
-                const size_t lo8 = (hn > 384) ? (hn - 384) : 0;
+            if (gn >= 16) {
+                const size_t lo8 = std::max(gen_start, (hn > 384) ? (hn - 384) : 0);
                 int c6 = 0;
                 for (size_t i = lo8; i + 8 < hn; ++i) {
                     if (history[i] == history[hn - 8] && history[i + 1] == history[hn - 7] &&
@@ -8106,9 +8108,9 @@ struct Q4Engine {
             }
             if (!hard_loop_hit) {
                 int c4 = 0, c3 = 0, c2 = 0;
-                const size_t lo4 = (hn > 84) ? (hn - 84) : 0;
-                const size_t lo3 = (hn > 67) ? (hn - 67) : 0;
-                const size_t lo2 = (hn > 50) ? (hn - 50) : 0;
+                const size_t lo4 = std::max(gen_start, (hn > 84) ? (hn - 84) : 0);
+                const size_t lo3 = std::max(gen_start, (hn > 67) ? (hn - 67) : 0);
+                const size_t lo2 = std::max(gen_start, (hn > 50) ? (hn - 50) : 0);
                 for (size_t i = lo4; i + 4 < hn; ++i) {
                     if (history[i] == history[hn - 4] && history[i + 1] == history[hn - 3] &&
                         history[i + 2] == history[hn - 2] && history[i + 3] == history[hn - 1]) {
@@ -8443,7 +8445,7 @@ struct Q4Engine {
             int step_K = K_step;
             bool step_use_tree = use_tree;
 
-            sl->ctx.update_anti_loop(sl->history, h_tok_safety_lut, (enable_sam || enable_session_tage || d_tok_safety_lut || want_code_moe || sl->sp.soft_beta > 1.0f || thermal_kick_temp > 0.0f));
+            sl->ctx.update_anti_loop(sl->history, h_tok_safety_lut, (enable_sam || enable_session_tage || d_tok_safety_lut || want_code_moe || sl->sp.soft_beta > 1.0f || thermal_kick_temp > 0.0f), sl->prompt_ids.size());
             SamplingParams step_sp = sl->sp;
             static const int s_auto_0tv_b1 = []() { const char* e = getenv("Q4_AUTO_0TV"); return e ? atoi(e) : 1; }();
             const bool use_auto_0tv_b1 = auto_0tv_dispatch && (s_auto_0tv_b1 > 0);
@@ -8862,7 +8864,7 @@ struct Q4Engine {
             any_stoch |= s_stoch;
             any_qsa |= (((sl->pos + M_b) >> 2) > Q4Plan::QSA_GROUP_BUDGET);
 
-            sl->ctx.update_anti_loop(sl->history, h_tok_safety_lut, (d_tok_safety_lut || want_code_moe || sl->sp.soft_beta > 1.0f || thermal_kick_temp > 0.0f));
+            sl->ctx.update_anti_loop(sl->history, h_tok_safety_lut, (d_tok_safety_lut || want_code_moe || sl->sp.soft_beta > 1.0f || thermal_kick_temp > 0.0f), sl->prompt_ids.size());
             const int jc = (sl->ctx.in_code_fence || sl->ctx.in_inline_code || sl->ctx.in_raw_code || sl->ctx.anti_loop_lock > 0)
                          ? 0 : (sl->ctx.in_think ? 2 : 1);
             j_ctx_b[b] = jc;
