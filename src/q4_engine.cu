@@ -8187,6 +8187,16 @@ struct Q4Engine {
         int sam_last_acc = 128;
         int pend_L = 0;
         int pend_parity = 0;
+        int prof_sam_steps = 0;
+        int prof_sam_prop  = 0;
+        int prof_sam_acc   = 0;
+        int prof_dr_steps  = 0;
+        int prof_dr_prop   = 0;
+        int prof_dr_acc    = 0;
+        int prof_pk_steps  = 0;
+        int prof_pk_prop   = 0;
+        int prof_pk_acc    = 0;
+        int prof_m_sum     = 0;
         LiveContextTracker ctx{};
         std::chrono::steady_clock::time_point t_decode_start{};
     };
@@ -8200,6 +8210,10 @@ struct Q4Engine {
         sl.pend_parity = 0;
         sl.frustum_ema = 2.5f;
         sl.sam_last_acc = 128;
+        sl.prof_sam_steps = sl.prof_sam_prop = sl.prof_sam_acc = 0;
+        sl.prof_dr_steps  = sl.prof_dr_prop  = sl.prof_dr_acc  = 0;
+        sl.prof_pk_steps  = sl.prof_pk_prop  = sl.prof_pk_acc  = 0;
+        sl.prof_m_sum = 0;
         if (sl.prompt_ids.empty() || static_cast<int>(sl.prompt_ids.size()) >= max_ctx || sl.max_tokens <= 0) {
             sl.finished = true;
             return;
@@ -8778,6 +8792,9 @@ struct Q4Engine {
             sl->res.decode_steps++; sl->res.draft_steps++;
             if (do_compact) sl->res.branch_win_steps++;
             sl->res.draft_tokens += step_K; sl->res.accepted_tokens += n_acc;
+            sl->prof_m_sum += step_M;
+            if (sam_bypass) { sl->prof_sam_steps++; sl->prof_sam_prop += step_K; sl->prof_sam_acc += n_acc; }
+            else            { sl->prof_dr_steps++;  sl->prof_dr_prop  += step_K; sl->prof_dr_acc  += n_acc; }
             for (int i = 0; i < n_acc && i < ENG_MAX_SPEC_M; ++i) sl->res.accepted_per_pos[i]++;
             sl->step_idx++;
 
@@ -9105,6 +9122,10 @@ struct Q4Engine {
                 sl->res.draft_steps++;
                 sl->res.draft_tokens += K_b;
                 sl->res.accepted_tokens += n_acc;
+                sl->prof_m_sum += M_b;
+                sl->prof_pk_steps++;
+                sl->prof_pk_prop += K_b;
+                sl->prof_pk_acc  += n_acc;
                 for (int i = 0; i < n_acc && i < ENG_MAX_SPEC_M; ++i) sl->res.accepted_per_pos[i]++;
             }
             sl->step_idx++;
@@ -9798,6 +9819,17 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path, 
         ENG_CUDA_CHECK(cudaStreamSynchronize(eng.stream));
         sl.res.decode_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - sl.t_decode_start).count();
+        static const int s_b1_step_prof = []() { const char* e = getenv("Q4_STEP_PROF"); return e ? atoi(e) : 0; }();
+        if (s_b1_step_prof > 0 && sl.res.draft_steps > 0) {
+            const double avg_m = static_cast<double>(sl.prof_m_sum) / sl.res.draft_steps;
+            const double avg_ms = sl.res.decode_ms / sl.res.draft_steps;
+            fprintf(stderr, "[q4_step_prof] slot=%d steps=%d avg_M=%.2f avg_step=%.2fms "
+                            "sam=(%d steps, %d/%d acc) dr=(%d steps, %d/%d acc) pk=(%d steps, %d/%d acc)\n",
+                    s, sl.res.draft_steps, avg_m, avg_ms,
+                    sl.prof_sam_steps, sl.prof_sam_acc, sl.prof_sam_prop,
+                    sl.prof_dr_steps, sl.prof_dr_acc, sl.prof_dr_prop,
+                    sl.prof_pk_steps, sl.prof_pk_acc, sl.prof_pk_prop);
+        }
         const bool do_post_snap = (s == 0 && eng.prefix_cache.enabled && eng.debug_dump_dir.empty() &&
                                    !sctx[s].disconnected && sl.pos >= Q4PrefixCache::ARCHIVE_MIN_POS);
         if (is_master && !sctx[s].disconnected && sctx[s].conn_fd >= 0) {
