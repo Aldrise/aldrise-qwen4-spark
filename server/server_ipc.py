@@ -1584,11 +1584,29 @@ def create_app(
             return self.push([], force=True)
 
     class _StopFilter:
-        """Longest-stop-prefix holdback with earliest-match selection."""
+        """Exact non-streaming-parity stop holdback (handles overlapping stop sequences)."""
         def __init__(self, stops: list[str]):
             self.stops = [s for s in stops if isinstance(s, str) and s]
             self.buf = ""
             self.matched: str | None = None
+
+        def _holdback_cut(self, best_pos: int, best_idx: int) -> tuple[int, bool]:
+            buf = self.buf
+            buf_len = len(buf)
+            cut = buf_len if best_pos == -1 else best_pos
+            deferred = False
+            for idx, ss in enumerate(self.stops):
+                hi = min(len(ss) - 1, buf_len)
+                for k in range(hi, 0, -1):
+                    start_pos = buf_len - k
+                    if best_pos != -1 and (start_pos > best_pos or (start_pos == best_pos and idx >= best_idx)):
+                        continue
+                    if buf.endswith(ss[:k]):
+                        deferred = True
+                        if start_pos < cut:
+                            cut = start_pos
+                        break
+            return cut, deferred
 
         def feed(self, text: str) -> tuple[str, str | None]:
             if self.matched is not None:
@@ -1596,33 +1614,45 @@ def create_app(
             if not self.stops:
                 return text, None
             self.buf += text
-            best_pos: int | None = None
+            best_pos = -1
+            best_idx = -1
             best_stop: str | None = None
-            for ss in self.stops:
+            for idx, ss in enumerate(self.stops):
                 p = self.buf.find(ss)
-                if p != -1 and (best_pos is None or p < best_pos):
-                    best_pos, best_stop = p, ss
-            if best_pos is not None:
+                if p != -1 and (best_pos == -1 or p < best_pos):
+                    best_pos, best_idx, best_stop = p, idx, ss
+            cut, deferred = self._holdback_cut(best_pos, best_idx)
+            if best_stop is not None and not deferred:
                 out = self.buf[:best_pos]
                 self.buf = ""
                 self.matched = best_stop
                 return out, best_stop
-            hold = 0
+            out = self.buf[:cut]
+            self.buf = self.buf[cut:]
+            return out, None
+
+        def flush_with_match(self) -> tuple[str, str | None]:
+            if self.matched is not None:
+                self.buf = ""
+                return "", self.matched
+            if not self.buf:
+                return "", None
+            best_pos = -1
+            best_stop: str | None = None
             for ss in self.stops:
-                hi = min(len(ss) - 1, len(self.buf))
-                for k in range(hi, 0, -1):
-                    if self.buf.endswith(ss[:k]):
-                        hold = max(hold, k)
-                        break
-            if hold:
-                out = self.buf[:-hold]
-                self.buf = self.buf[-hold:]
-            else:
-                out, self.buf = self.buf, ""
+                p = self.buf.find(ss)
+                if p != -1 and (best_pos == -1 or p < best_pos):
+                    best_pos, best_stop = p, ss
+            if best_stop is not None:
+                out = self.buf[:best_pos]
+                self.buf = ""
+                self.matched = best_stop
+                return out, best_stop
+            out, self.buf = self.buf, ""
             return out, None
 
         def flush(self) -> str:
-            out, self.buf = self.buf, ""
+            out, _ = self.flush_with_match()
             return out
 
     def _apply_stops(text: str, stops: list[str]) -> tuple[str, str | None]:
@@ -1757,7 +1787,10 @@ def create_app(
                     emit_tail, mtail = stop_filter.feed(tail)
                     if mtail is not None:
                         stop_hit = mtail
-                    emit_tail += stop_filter.flush()
+                    flushed_tail, mflush = stop_filter.flush_with_match()
+                    if mflush is not None and stop_hit is None:
+                        stop_hit = mflush
+                    emit_tail += flushed_tail
                     if emit_tail:
                         chunk = {
                             "id": req_id, "object": "text_completion", "created": created,
