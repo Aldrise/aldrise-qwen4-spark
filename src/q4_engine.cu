@@ -2642,6 +2642,10 @@ struct Q4Engine {
             cs17.init(cs,target.lm_head_bf16);
         }
         if (w16_oracle || w16_trials) {
+            if (w16_trials && !w16_oracle && max_batch > 8)
+                throw std::invalid_argument("--max-batch " + std::to_string(max_batch) +
+                    " is not supported with the single-tree decode profile (Q4_W16_TRIALS, set by unified_decode.env); "
+                    "it supports --max-batch 8 or less");
             if ((max_batch!=1 && !fixed_tree_ipc()) || tp_size!=1 || dims().vocab_off!=0 ||
                 dims().vocab_local!=Q4Plan::VOCAB_SIZE || !target.lm_head_bf16)
                 throw std::invalid_argument("W16 oracle requires B1 TP1 and a full BF16 head");
