@@ -4,16 +4,21 @@
 // MMA fragment order and online reduction of the unmodified M1 kernel.
 // Compacted ancestors are sorted in prefix order, including the query.
 namespace q4_eng {
+template<bool Sparse=false>
 __global__ void __launch_bounds__(256,1) w20_fp8_one_query_k(
     const __nv_bfloat16* __restrict__ q, const __nv_fp8_e4m3* __restrict__ kc,
     const __nv_fp8_e4m3* __restrict__ vc, float* __restrict__ po,
-    float* __restrict__ pm,float* __restrict__ pl,const int* base,const uint64_t* mask) {
+    float* __restrict__ pm,float* __restrict__ pl,const int* base,const uint64_t* mask,
+    const int* __restrict__ groups=nullptr,const int* __restrict__ counts=nullptr) {
     const int t=blockIdx.z, kv=blockIdx.y, sp=blockIdx.x;
     const int tid=threadIdx.x, w=tid>>5, l=tid&31, g=l>>2, b=l&3;
     const int h=kv*8+w, row=t*16+h, part=row*16+sp;
     const int prefix=*base;
-    const unsigned path=mask?unsigned(mask[t]):(0xffffffffu>>(31-t));
-    const int len=prefix+__popc(path), split=(len+15)/16;
+    // A linear SAM batch can be much longer than a 32-bit tree mask.
+    const unsigned path=mask?unsigned(mask[t]):0u;
+    const int end=prefix+(mask?__popc(path):t+1);
+    const int selected=Sparse?4*counts[t]:0;
+    const int len=Sparse?selected+(end&3):end, split=(len+15)/16;
     const int first=sp*split,last=min(len,first+split);
     auto dst=reinterpret_cast<float4*>(po+part*256);
     if(first>=last) {
@@ -46,7 +51,13 @@ __global__ void __launch_bounds__(256,1) w20_fp8_one_query_k(
     for(int start=first;start<last;start+=16) {
         const int r=tid>>4,c=tid&15,n=min(16,last-start);
         int pos=start+r;
-        if(r<n && pos>=prefix) {
+        // Resolve the sorted complete groups and then the incomplete tail
+        // in logical prefix order before mapping any speculative ancestors.
+        if constexpr (Sparse) {
+            if(r<n) pos=pos<selected ? 4*groups[t*512+(pos>>2)]+(pos&3)
+                                     : (end&~3)+(pos-selected);
+        }
+        if(mask && r<n && pos>=prefix) {
             unsigned bits=path;
             for(int i=prefix;i<pos;i++) bits&=bits-1;
             pos=prefix+__ffs(bits)-1;

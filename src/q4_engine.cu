@@ -26,7 +26,9 @@
 #include "rte7.cuh"
 #include "wave13_route.cuh"
 #include "q4_sm120_mxf4_moe.cuh"
+#include "rc18_pf_pairs.cuh"
 #include "q4_arch_kernels.cuh"
+#include "rc20_qsa_mirror.cuh"
 #include "w9_draft.cuh"
 #include "w20_shortlist.cuh"
 #include "w15_pctree.cuh"
@@ -34,9 +36,12 @@
 #include "w16_pipeline.cuh"
 #include "w18_diag.cuh"
 #include "w19_stoch.h"
+#include "w81_full_sampling.h"
 #include "w18_exact_qsa.cuh"
 #include "fast_prefix_invariant_mma.cuh"
 #include "q4_qtip_kernels.cuh"
+#include "index8.cuh"
+#include "moe_top12_eq4_gb10.cuh"
 #include "w18_moe.cuh"
 #include "w9_dec_hc.cuh"
 #include "w18_fused_hc.cuh"
@@ -1189,6 +1194,15 @@ struct Q4Engine {
     bool unsafe_raw_sam_ecap = false; // Debug-only override to disable V5.8 BUG-2 auto-coalesce/hero-protect guard
     bool moe_sam_2bit = false;     // Dual-Mipmap LOD: keep BOTH MIP-0 (QTIP 3.25b) & MIP-2 (2.0-bit) resident in 128 GB RAM; sample 2.0-bit ONLY on moe_prof==3 (SAM Hyper-Warp)!
     bool moe_sam_tail_qtip = false; // Dual-Mipmap LOD: sample Multi-Copy Viterbi Tail QTIP on moe_prof==3 (SAM Hyper-Warp)!
+    int moe_decode_topk = 8;
+    bool moe_decode_thinking_only = false;
+    bool moe_decode_singleton = false;
+    // Tags travel with the graph key, separately from legacy router profiles.
+    // A one-row prompt tail is still prefill. Only explicit AR calls set kDirect.
+    static constexpr int kDirect=32, kThinking=64;
+    int decode_profile(bool thinking, int base=0, bool direct=false) const {
+        return base | (direct ? kDirect : 0) | ((moe_decode_thinking_only && thinking) ? kThinking : 0);
+    }
     qbr2::Workspace routed_decode; // process-local, fixed before graph capture
     int  moe_hero_mipmap = 0;      // Anisotropic Per-Expert Mipmap ("Nanite for MoE"): Top-H experts -> MIP-0 (QTIP 3.25b), Tail -> Tail QTIP or 2-bit!
     int  moe_sam_hero_mipmap = -1; // Optional Hero-K override strictly on moe_prof==3 SAM steps (-1=use moe_hero_mipmap; 0=pure MIP-0 or SAM-2bit)
@@ -1655,6 +1669,30 @@ struct Q4Engine {
     __nv_fp8_e4m3* attn_v_fp8 = nullptr;
     __nv_bfloat16* attn_k_bf16 = nullptr;      // [10, max_ctx, 2, 256] (if kv_is_bf16)
     __nv_bfloat16* attn_v_bf16 = nullptr;
+    // Only direct prefill consumes this private, single-slot E4M3 copy.
+    // Cache snapshots, decode and longer contexts always use canonical BF16.
+    Q4ElasticVmmKv qsa_mirror;
+    int* qsa_valid_end = nullptr;
+    bool qsa_mirror_chunk = false;
+    void invalidate_qsa_mirror() {
+        if (qsa_valid_end)
+            ENG_CUDA_CHECK(cudaMemsetAsync(qsa_valid_end, 0xff, sizeof(int)*num_attn_slots(), stream));
+    }
+    // Choose the path before graph lookup. A graph contains either W11 with
+    // mirror storage or W14 with canonical storage and cannot switch in place.
+    struct QsaMirrorChunk {
+        bool& enabled;
+        bool saved;
+        QsaMirrorChunk(Q4Engine& eng, int rows, int end)
+            : enabled(eng.qsa_mirror_chunk), saved(enabled) {
+            auto& mirror = eng.qsa_mirror;
+            const bool use = mirror.active && rows >= 8192 && end >= rows && end <= mirror.max_ctx;
+            if (use && !mirror.ensure_slot_pos_mapped(0, end))
+                throw std::runtime_error("QSA mirror VMM mapping failed");
+            enabled = use;
+        }
+        ~QsaMirrorChunk() { enabled = saved; }
+    };
     __nv_bfloat16* qsa_k_cache = nullptr;      // [10, max_groups, 128] (only if qsa_k_bf16)
     uint4*         qsa_k_q4 = nullptr;         // [10, max_groups, 4] Stage 3B NVFP4 QSA K (160 MiB @ 1M!)
     uint32_t*      qsa_k_s8 = nullptr;         // [10, max_groups, 2] Stage 3B FP8 scales (20 MiB @ 1M!)
@@ -2416,6 +2454,8 @@ struct Q4Engine {
             vmm_kv_ok = vmm_kv.init(0, static_cast<int>(SB), num_attn_slots(), max_ctx,
                                     dims().attn_kv_dim, kv_elem_b, stream, 1, init_tokens);
             if (!vmm_kv_ok) {
+                if (w7flag("Q4_RC20_FP8_QSA"))
+                    throw std::runtime_error("BF16 mirror mode requires VMM KV");
                 fprintf(stderr, "[q4_engine] WARNING: VMM Elastic KV unavailable, falling back to cudaMalloc\n");
             }
         }
@@ -2440,6 +2480,22 @@ struct Q4Engine {
                 alloc_dev(&attn_k_fp8, kv_elems);
                 alloc_dev(&attn_v_fp8, kv_elems);
             }
+        }
+        if (w7flag("Q4_RC20_FP8_QSA")) {
+            if (!vmm_kv_ok || !kv_is_bf16 || tp_size != 1 || max_ctx > 1048576 ||
+                dims().attn_kv_dim != 512 || eff_loop_passes() != 1 ||
+                !w7flag("Q4_QSA_BLK16_POOL") || w8c::env("Q4_W11_QSA") != 2)
+                throw std::invalid_argument("Q4_RC20_FP8_QSA requires TP1 BF16 VMM KV and W11 block-16 QSA mode 2");
+            const int rows = std::min(max_ctx, QSA_MIRROR_ROWS);
+            if (!qsa_mirror.init(0, 1, num_attn_slots(), rows, dims().attn_kv_dim,
+                                 sizeof(__nv_fp8_e4m3), stream))
+                throw std::runtime_error("QSA mirror VMM initialization failed");
+            alloc_dev(&qsa_valid_end, num_attn_slots());
+            invalidate_qsa_mirror();
+            fprintf(stderr, "[V8.1] W11 FP8 QSA at M>=8192, BF16 KV, VMM mirror through %d tokens "
+                            "(%.2f GiB reserved, %.2f GiB mapped), W14 beyond\n",
+                    rows, double(qsa_mirror.virtual_bytes())/(1ull<<30),
+                    double(qsa_mirror.mapped_bytes())/(1ull<<30));
         }
         if (qsa_k_bf16) {
             alloc_dev(&qsa_k_cache,  SB * slot_qsa_k_elems());
@@ -2676,7 +2732,7 @@ struct Q4Engine {
         alloc_dev(&sh_gate_sig, MP);
         alloc_dev(&moe_active_exps, 256);
         alloc_dev(&moe_active_offs, 256);
-        alloc_dev(&moe_num_active, 1);
+        alloc_dev(&moe_num_active, 2);  // [active experts, live assignments]
         alloc_dev(&moe_hero_exps, 256);
         alloc_dev(&moe_hero_offs, 256);
         alloc_dev(&moe_hero_num, 1);
@@ -3706,7 +3762,12 @@ struct Q4Engine {
             if (p) while (*p) mix(uint8_t(*p++));
             mix(255);
         }
+        // E4M3 sparse attention changes downstream states even when the
+        // authoritative KV is BF16. Never reuse a snapshot across policies.
+        if (w7flag("Q4_RC20_FP8_QSA")) mix(0x5153413800000000ull | QSA_MIRROR_ROWS);
         mix(static_cast<uint64_t>(current_asnap_flags()));
+        mix(0x5638310000000000ull | (moe_decode_topk<<1) | moe_decode_thinking_only |
+            (uint64_t(moe_decode_singleton)<<8));
         mix(static_cast<uint64_t>(target.dense_mode));
         mix(static_cast<uint64_t>(drafter.is_dspark16 ? 1 : 0));
         mix(static_cast<uint64_t>(drafter.markov_vocab_size));
@@ -5013,6 +5074,7 @@ struct Q4Engine {
         const int M = std::max(4096, std::min(runtime_mp_cap, disagg_macro_pf_chunk()));
         reset_kv();
         vmm_ensure(0, std::min(max_ctx, M + ENG_MAX_SPEC_M));
+        QsaMirrorChunk mirror_chunk(*this, M, M);
         // h_pin->tok_ids is only ENG_MAX_BATCH*16 entries; never write a 4096-token
         // warm chunk through it (host stack OOB).  Token contents are irrelevant.
         std::vector<int32_t> warm_ids(static_cast<size_t>(M));
@@ -5061,12 +5123,14 @@ struct Q4Engine {
         // Preserve existing bit fields and use holes 5..7, 9..11 and 13.
         uint64_t rank=eff_top32?uint64_t(w19_stoch.k):0;
         uint64_t kbits=((rank&7u)<<5)|((rank&56u)<<6)|((rank&64u)<<7);
-        return kbits | (projection<<32) | (uint64_t(capture_taps && drafter.fc_hc4_w!=nullptr)<<60)
+        const bool mirror = qsa_mirror_chunk && commit_direct && is_qsa && !is_tree && M >= 8192;
+        return kbits | (uint64_t(mirror)<<14) | (projection<<32) | (uint64_t(capture_taps && drafter.fc_hc4_w!=nullptr)<<60)
                      | (static_cast<uint64_t>(slot_id & 0xFF) << 52)
                      | ((static_cast<uint64_t>(pf_out_mode) & 0x3ull) << 50)
                      | (static_cast<uint64_t>(run_lm_head ? 0 : 1) << 48)
                      | (static_cast<uint64_t>(vl1_step_active ? 1 : 0) << 44)
-                     | (static_cast<uint64_t>(moe_prof) << 24)
+                     | (static_cast<uint64_t>(moe_prof & (kDirect|kThinking)) << 56)
+                     | (static_cast<uint64_t>(moe_prof & 7) << 45)
                      | (static_cast<uint64_t>(M) << 16)
                      | (static_cast<uint64_t>(commit_direct ? 1 : 0) << 12)
                      | (static_cast<uint64_t>(is_qsa ? 1 : 0) << 8)
@@ -5084,6 +5148,7 @@ struct Q4Engine {
                                   bool run_lm_head = false, bool need_top32 = false,
                                   PrefillOutMode pf_out_mode = PrefillOutMode::KV_STATE_ONLY) {
         if (!use_cuda_graph || (M < 128 && M != 1)) return;
+        QsaMirrorChunk mirror_chunk(*this, M, M);
         const auto key = astra_target_key(M, true, is_qsa, false, capture_taps,
                                           lm_mode, need_top32, 0, run_lm_head, slot_id, pf_out_mode);
         auto it = target_graphs.find(key);
@@ -6446,7 +6511,7 @@ struct Q4Engine {
     void enqueue_lm_head(
         const __nv_bfloat16* x_in, int M, LmHeadMode mode, bool need_top32, bool need_full_logits,
         const int32_t* spec_tok_ids = nullptr, const int32_t* spec_tree_parent = nullptr,
-        bool* w9_used = nullptr
+        bool* w9_used = nullptr, bool packed_tp1 = false
     ) {
         const Q4RankDims d = dims();
         const int V_loc = d.vocab_local;
@@ -6520,8 +6585,8 @@ struct Q4Engine {
             q4_logits_argmax_f32_k<<<M, 256, 0, stream>>>(d_lm_full_logits, d_top1_packed, M, V_loc, V_off);
             if (need_top32) {
                 lm_head_extract_top_cands_k<<<M, 512, 0, stream>>>(
-                    d_lm_full_logits, d_top1_packed, d_lm_cand_vals, d_lm_cand_ids, V_loc, V_off, 32);
-                lm_head_pack_top32_u64_k<<<M, 128, 0, stream>>>(d_lm_cand_vals, d_lm_cand_ids, d_lm_top32_u64, 0, 32);
+                    d_lm_full_logits, d_top1_packed, d_lm_cand_vals, d_lm_cand_ids, V_loc, V_off, 32, packed_tp1);
+                lm_head_pack_top32_u64_k<<<M, 128, 0, stream>>>(d_lm_cand_vals, d_lm_cand_ids, d_lm_top32_u64, packed_tp1, 32);
             }
         } else if (use_lm_1bit && target.lm_head_q1 != nullptr) {
             // Ultra-Fast Tiered 3-bit Hot + 1-bit Cold Had-32 Pass-1 + Exact BF16 Top-128 Refinement (~0.42 ms on TP=1, ~0.22 ms on TP=2!)
@@ -7481,16 +7546,16 @@ struct Q4Engine {
 
 
     // Stage 3A/V3: Fast Split-K=4 + Single-Pass Had-64 + Pre-Rotated Shared Expert QTIP TC (M <= 32, split S1/S2 for Async Overlap!)
-    void launch_shared_qtip_fast_s1_tc(const TargetLayerWeights& ly, int M, cudaStream_t st = nullptr) {
+    void launch_shared_qtip_fast_s1_tc(const TargetLayerWeights& ly, int M, cudaStream_t st = nullptr, int row=0, bool stable=false) {
         const Q4RankDims d = dims();
         const cudaStream_t s_use = st ? st : stream;
         const int mt = (M <= 8) ? 8 : ((M <= 16) ? 16 : ((M <= 24) ? 24 : 32));
         auto disp1 = [&](auto kb_tag) {
             constexpr int KB = decltype(kb_tag)::value;
-            if (mt <= 8)       eng_launch_pdl(dim3(d.moe_n_blks, 4), 128, 0, s_use, shared_qtip_stage1_splitk_tc_k<KB, 8, 4>,  x_had_h2, ly.sh_w13_qtip_q, target.qtip_lut_hyb2048, sh_s1_part, M, w18_exact || w19_mma);
-            else if (mt <= 16) eng_launch_pdl(dim3(d.moe_n_blks, 4), 128, 0, s_use, shared_qtip_stage1_splitk_tc_k<KB, 16, 4>, x_had_h2, ly.sh_w13_qtip_q, target.qtip_lut_hyb2048, sh_s1_part, M, w18_exact || w19_mma);
-            else if (mt <= 24) eng_launch_pdl(dim3(d.moe_n_blks, 4), 128, 0, s_use, shared_qtip_stage1_splitk_tc_k<KB, 24, 4>, x_had_h2, ly.sh_w13_qtip_q, target.qtip_lut_hyb2048, sh_s1_part, M, w18_exact || w19_mma);
-            else               eng_launch_pdl(dim3(d.moe_n_blks, 4), 128, 0, s_use, shared_qtip_stage1_splitk_tc_k<KB, 32, 4>, x_had_h2, ly.sh_w13_qtip_q, target.qtip_lut_hyb2048, sh_s1_part, M, w18_exact || w19_mma);
+            if (mt <= 8)       eng_launch_pdl(dim3(d.moe_n_blks, 4), 128, 0, s_use, shared_qtip_stage1_splitk_tc_k<KB, 8, 4>,  x_had_h2+row*1024, ly.sh_w13_qtip_q, target.qtip_lut_hyb2048, sh_s1_part, M, stable || w18_exact || w19_mma);
+            else if (mt <= 16) eng_launch_pdl(dim3(d.moe_n_blks, 4), 128, 0, s_use, shared_qtip_stage1_splitk_tc_k<KB, 16, 4>, x_had_h2+row*1024, ly.sh_w13_qtip_q, target.qtip_lut_hyb2048, sh_s1_part, M, stable || w18_exact || w19_mma);
+            else if (mt <= 24) eng_launch_pdl(dim3(d.moe_n_blks, 4), 128, 0, s_use, shared_qtip_stage1_splitk_tc_k<KB, 24, 4>, x_had_h2+row*1024, ly.sh_w13_qtip_q, target.qtip_lut_hyb2048, sh_s1_part, M, stable || w18_exact || w19_mma);
+            else               eng_launch_pdl(dim3(d.moe_n_blks, 4), 128, 0, s_use, shared_qtip_stage1_splitk_tc_k<KB, 32, 4>, x_had_h2+row*1024, ly.sh_w13_qtip_q, target.qtip_lut_hyb2048, sh_s1_part, M, stable || w18_exact || w19_mma);
         };
         const int sh_kb_fast = (ly.qtip_sh_w13_bits_x2 > 0) ? ly.qtip_sh_w13_bits_x2 : ly.qtip_w13_bits_x2;
         switch (sh_kb_fast) {
@@ -7500,19 +7565,19 @@ struct Q4Engine {
             case 7: disp1(EngIntTag<7>{}); break;
         }
         eng_launch_pdl(dim3(M), 256, 0, s_use, shared_qtip_s1_reduce_swiglu_had64_k,
-            sh_s1_part, ly.sh_w13_qtip_rs, x_had_sc, sh_had_h2, sh_had_sc, M, d.shared_inter);
+            sh_s1_part, ly.sh_w13_qtip_rs, x_had_sc+row, sh_had_h2, sh_had_sc, M, d.shared_inter);
     }
-    void launch_shared_qtip_fast_s2_tc(const TargetLayerWeights& ly, int M, cudaStream_t st = nullptr, float* sh_down_out = nullptr) {
+    void launch_shared_qtip_fast_s2_tc(const TargetLayerWeights& ly, int M, cudaStream_t st = nullptr, float* sh_down_out = nullptr, bool stable=false) {
         const Q4RankDims d = dims();
         const cudaStream_t s_use = st ? st : stream;
         const int mt = (M <= 8) ? 8 : ((M <= 16) ? 16 : ((M <= 24) ? 24 : 32));
         auto disp2 = [&](auto kb_tag, auto nb_tag) {
             constexpr int KB = decltype(kb_tag)::value;
             constexpr int NB = decltype(nb_tag)::value;
-            if (mt <= 8)       eng_launch_pdl(dim3(64), 128, 0, s_use, shared_qtip_down_combine_prerot_tc_k<KB, NB, 8>,  sh_had_h2, sh_had_sc, ly.sh_w2_qtip_q, ly.sh_w2_qtip_rs, target.qtip_lut_hyb2048, sh_gate_sig, topk_ids, moe_slot_out, y_buf, M, sh_down_out, w18_exact || w19_mma);
-            else if (mt <= 16) eng_launch_pdl(dim3(64), 128, 0, s_use, shared_qtip_down_combine_prerot_tc_k<KB, NB, 16>, sh_had_h2, sh_had_sc, ly.sh_w2_qtip_q, ly.sh_w2_qtip_rs, target.qtip_lut_hyb2048, sh_gate_sig, topk_ids, moe_slot_out, y_buf, M, sh_down_out, w18_exact || w19_mma);
-            else if (mt <= 24) eng_launch_pdl(dim3(64), 128, 0, s_use, shared_qtip_down_combine_prerot_tc_k<KB, NB, 24>, sh_had_h2, sh_had_sc, ly.sh_w2_qtip_q, ly.sh_w2_qtip_rs, target.qtip_lut_hyb2048, sh_gate_sig, topk_ids, moe_slot_out, y_buf, M, sh_down_out, w18_exact || w19_mma);
-            else               eng_launch_pdl(dim3(64), 128, 0, s_use, shared_qtip_down_combine_prerot_tc_k<KB, NB, 32>, sh_had_h2, sh_had_sc, ly.sh_w2_qtip_q, ly.sh_w2_qtip_rs, target.qtip_lut_hyb2048, sh_gate_sig, topk_ids, moe_slot_out, y_buf, M, sh_down_out, w18_exact || w19_mma);
+            if (mt <= 8)       eng_launch_pdl(dim3(64), 128, 0, s_use, shared_qtip_down_combine_prerot_tc_k<KB, NB, 8>,  sh_had_h2, sh_had_sc, ly.sh_w2_qtip_q, ly.sh_w2_qtip_rs, target.qtip_lut_hyb2048, sh_gate_sig, topk_ids, moe_slot_out, y_buf, M, sh_down_out, stable || w18_exact || w19_mma);
+            else if (mt <= 16) eng_launch_pdl(dim3(64), 128, 0, s_use, shared_qtip_down_combine_prerot_tc_k<KB, NB, 16>, sh_had_h2, sh_had_sc, ly.sh_w2_qtip_q, ly.sh_w2_qtip_rs, target.qtip_lut_hyb2048, sh_gate_sig, topk_ids, moe_slot_out, y_buf, M, sh_down_out, stable || w18_exact || w19_mma);
+            else if (mt <= 24) eng_launch_pdl(dim3(64), 128, 0, s_use, shared_qtip_down_combine_prerot_tc_k<KB, NB, 24>, sh_had_h2, sh_had_sc, ly.sh_w2_qtip_q, ly.sh_w2_qtip_rs, target.qtip_lut_hyb2048, sh_gate_sig, topk_ids, moe_slot_out, y_buf, M, sh_down_out, stable || w18_exact || w19_mma);
+            else               eng_launch_pdl(dim3(64), 128, 0, s_use, shared_qtip_down_combine_prerot_tc_k<KB, NB, 32>, sh_had_h2, sh_had_sc, ly.sh_w2_qtip_q, ly.sh_w2_qtip_rs, target.qtip_lut_hyb2048, sh_gate_sig, topk_ids, moe_slot_out, y_buf, M, sh_down_out, stable || w18_exact || w19_mma);
         };
         auto disp_kb = [&](auto nb_tag) {
             switch (ly.qtip_w2_bits_x2) {
@@ -7524,6 +7589,16 @@ struct Q4Engine {
         };
         if (d.moe_n_blks == 16) disp_kb(EngIntTag<16>{});
         else                    disp_kb(EngIntTag<32>{});
+    }
+
+    // Reuse the shared expert scratch for each tile. Wide SAM or packed
+    // verification still has one global union of all its routed experts.
+    void launch_shared12(const TargetLayerWeights& ly, int M, cudaStream_t st) {
+        for (int row=0; row<M; row+=32) {
+            const int n=std::min(M-row,32);
+            launch_shared_qtip_fast_s1_tc(ly,n,st,row,true);
+            launch_shared_qtip_fast_s2_tc(ly,n,st,sh_down_f32+2048*row,true);
+        }
     }
 
     void launch_shared_qtip_fast_tc(const TargetLayerWeights& ly, int M) {
@@ -7575,6 +7650,13 @@ struct Q4Engine {
     ) {
         if (M <= 0 || M > runtime_mp_cap || (rpf && M > batch_prefill_limit()))
             throw std::runtime_error("target forward exceeds activation scratch or ragged prefill budget");
+        const bool decode_step = !commit_direct || (moe_prof & kDirect);
+        const bool decode12 = decode_step && moe_decode_topk==12 &&
+                              (!moe_decode_thinking_only || (moe_prof & kThinking));
+        const bool mixed12 = decode12 && bmeta_dev && moe_decode_thinking_only;
+        moe_prof &= ~(kDirect|kThinking);
+        if (decode12 && (M>ENG_MAX_SPEC_M || 12*M>8*runtime_mp_cap || rpf))
+            throw std::logic_error("Top-12 decode exceeds the verification workspace");
         forks11=0;
         update_phase_l2_pin(commit_direct && M >= 1024);
         const Q4RankDims d = dims();
@@ -8000,20 +8082,20 @@ struct Q4Engine {
             // ---- Attention / GDN Hyper-Connection Mix (+ DFlash2 5-Tap Capture on layers 20,24,28,32,36 on final pass!) ----
             p_start();
             const int tap_idx = (cur_pass == T_loop - 1) ? Q4Plan::capture_tap_idx_for_layer(layer) : -1;
-            // Engine V5.4.3 Zero-Cost Dual-Copy Dense Dispatch:
-            // Prefill (commit_direct=true) keeps Hessian-LDLQ Dense-QTIP for M<=192 (100% bit-exact V5.3 CODE108 intelligence!),
-            // while SAM Hyper-Warp (!commit_direct && M>48) switches to resident cuBLASLt FP8 TC (-5.92 ms/step FREE!).
+            // A short prompt or a teacher-forced chunk is still prefill. Only
+            // verifier and autoregressive decode rows select the K7 panel.
+            const bool fp8_prompt = !decode_step && disagg_nvfp4_prefill && dm == DenseMode::FP8;
             static const int s_sam_fp8_dense = []() { const char* e = getenv("Q4_SAM_FP8_DENSE"); return e ? atoi(e) : 0; }();
             // M is the live layer width. Re-evaluate after each physical cut.
             const bool w16_panel = !w11_reference && (!commit_direct || strict18) && !bmeta_dev && !rpf &&
                 batch_B==1 && tp_size==1 && !do_debug_dump &&
                 (((w16_k7_mask&1) && (M>=2 || strict18) && M<=32) ||
                  ((w16_k7_mask&2) && !is_tree && M>=64 && M<=160 && M%32==0));
-            const bool sam_fp8_dense = (!commit_direct && M > 48 && (!target.has_dense_qtip || s_sam_fp8_dense > 0));
+            const bool sam_fp8_dense = fp8_prompt || (!commit_direct && M > 48 && (!target.has_dense_qtip || s_sam_fp8_dense > 0));
             const bool s_w8c_ko = w8c::flags().ko;
             const bool w8c_outer = w8c_ko_fp8(s_w8c_ko, layer, commit_direct, dm, tp_size, ly);
             const bool fp8_large_m_in = (w8c_outer || sam_fp8_dense) && (ly.is_full_attn ? (ly.attn_w_qkv_fp8 != nullptr) : (ly.gdn_w_qkvz_fp8 != nullptr));
-            const int qtip_cap = qtip_m_cap();
+            const int qtip_cap = fp8_prompt ? 0 : qtip_m_cap();
             const bool use_qtip_in = (!fp8_large_m_in) && (M <= qtip_cap) && (ly.is_full_attn ? ly.has_attn_qkv_qtip() : ly.has_gdn_qkvz_qtip());
             bool cur_xfp8_suppressed = next_xfp8_suppressed;
             next_xfp8_suppressed = false;
@@ -8843,6 +8925,9 @@ struct Q4Engine {
                 const bool bf14 = kv_is_bf16 && use_qsa_blk16_pool && commit_direct &&
                     use11 == 2 && s_qsa_pool_direct > 0 && tp_size == 1 &&
                     d.attn_hq == 16 && d.attn_hkv == 2 && max_ctx <= 1048576 && M <= 131072;
+                const bool mirror20 = qsa_mirror_chunk && bf14 && M >= 8192 &&
+                    !bmeta_dev && !rpf && !is_tree && batch_B == 1 && T_loop == 1;
+                const size_t mirror_off = size_t(attn_idx) * qsa_mirror.max_ctx * d.attn_kv_dim;
                 const bool index14 = qsa_k_bf16 && w7flag("Q4_W14_INDEX") && w7flag("Q4_W11_INDEX");
                 const bool qsa13 = tail13 && use_qsa_blk16_pool && (!kv_is_bf16 || bf14) &&
                     (!qsa_k_bf16 || index14) && split_pv && s_qsa_pool_direct>0 &&
@@ -9391,6 +9476,17 @@ struct Q4Engine {
                 }
 
                 if (sp_out && use_qsa_blk16_pool && !w11_r_done) q10_end();
+                // Include the KV-only final layer so the following chunk can append.
+                if (mirror20) {
+                    const int tag = slot_id * (max_ctx + 1);
+                    rc20_pack_qsa_kv_k<<<dim3(2048,2),256,0,stream>>>(
+                        reinterpret_cast<const uint4*>(attn_k_bf16 + kv_off),
+                        reinterpret_cast<const uint4*>(attn_v_bf16 + kv_off),
+                        reinterpret_cast<uint2*>(static_cast<__nv_fp8_e4m3*>(qsa_mirror.k_ptr()) + mirror_off),
+                        reinterpret_cast<uint2*>(static_cast<__nv_fp8_e4m3*>(qsa_mirror.v_ptr()) + mirror_off),
+                        d_pos_base, M, tag, qsa_valid_end + attn_idx);
+                    rc20_stamp_qsa_kv_k<<<1,1,0,stream>>>(qsa_valid_end + attn_idx, d_pos_base, tag + M);
+                }
                 // V8 Dead Layer-39 Post-KV Skip: once Layer 39 finishes writing K_39, V_39,
                 // QSA_K_39, and qsa_k_tail on a non-tap, non-lm_head commit_direct prefill chunk,
                 // no downstream token or subsystem ever reads Layer 39's ATTN_CORE, attn_w_o,
@@ -9438,10 +9534,23 @@ struct Q4Engine {
                         static_cast<__nv_fp8_e4m3*>(nullptr),static_cast<__nv_bfloat16*>(nullptr),
                         16,1.f,attn_out_h2,splits,2);
                 } else if (is_qsa_active) {
-                    if (M <= ENG_MAX_TREE_M) {
+                    static const bool ordered22 = w8c::env("Q4_W22_ORDERED_QSA") == 1;
+                    const bool ordered_fp8 = ordered22 && !kv_is_bf16 && !bmeta_dev && !rpf &&
+                        tp_size == 1 && batch_B == 1 && d.attn_hq == 16 && d.attn_hkv == 2 &&
+                        !d.attn_hq_off && !d.attn_hkv_off && (M == 1 || !commit_direct) &&
+                        M <= ENG_MAX_SPEC_M && (!is_tree || M <= 32) && !use_qsa_blk8_pool;
+                    if (M <= ENG_MAX_TREE_M || ordered_fp8) {
                         int n_sp = 24 * d.tp_size; // 24 on TP=1, 48 on TP=2 (48 * 1 = 48 CTAs -> full GB10 occupancy!)
                         const bool w9_qsa = w9_matrix_qsa;
-                        if (w9_qsa && kv_is_bf16 && tp_size == 1 && !bmeta_dev && (!commit_direct || strict18) &&
+                        if (ordered_fp8) {
+                            // M1, linear SAM and trees share per-query split boundaries and the gated merge.
+                            static_assert(ENG_ATTN_SPLIT_K >= 16 && Q4Plan::QSA_GROUP_BUDGET == 512);
+                            n_sp = 16;
+                            w20_fp8_one_query_k<true><<<dim3(n_sp,2,M),256,0,stream>>>(
+                                attn_q, attn_k_fp8 + kv_off, attn_v_fp8 + kv_off,
+                                attn_part_o, attn_part_m, attn_part_l, d_pos_base, t_msk,
+                                qsa_sel_groups, qsa_n_sel);
+                        } else if (w9_qsa && kv_is_bf16 && tp_size == 1 && !bmeta_dev && (!commit_direct || strict18) &&
                             d.attn_hq == 16 && d.attn_hkv == 2 && (t_dep != nullptr) == (t_msk != nullptr)) {
                             if (sp_out) ++sp_out->w9_qsa;
                             n_sp = W9_QSA_SPLITS;
@@ -9534,7 +9643,14 @@ struct Q4Engine {
                                 }
                                 const int n_pf_blk16 = (M + 15) / 16;
                                 if (sp_out) { q10_begin(&sp_out->q10_sparse); ++sp_out->q10_tiles; }
-                                if (bf14) {
+                                if (mirror20) {
+                                    w11_qsa_k<1,4,false><<<dim3(n_pf_blk16-first_pool13,2,2),128,36864,stream>>>(
+                                        attn_q, static_cast<const __nv_fp8_e4m3*>(qsa_mirror.k_ptr()) + mirror_off,
+                                        static_cast<const __nv_fp8_e4m3*>(qsa_mirror.v_ptr()) + mirror_off,
+                                        gate_in_qkv ? attn_qkv : attn_gate, qsa_sel_groups, qsa_n_sel,
+                                        out_fp8_qsa ? attn_out_fp8 : nullptr, out_fp8_qsa ? nullptr : attn_out_bf16,
+                                        d_pos_base, M, 1.0f, d.attn_hq, d.attn_hkv, gate_in_qkv, first_pool13);
+                                } else if (bf14) {
                                     w14_qsa_bf16_k<4><<<dim3(2*(n_pf_blk16-first_pool13),d.attn_hkv),128,0,stream>>>(
                                         attn_q, attn_k_bf16 + kv_off, attn_v_bf16 + kv_off, gate_in_qkv ? attn_qkv : attn_gate,
                                         qsa_sel_groups, qsa_n_sel,
@@ -9925,7 +10041,8 @@ struct Q4Engine {
             };
             const bool use_hc_fus_c = (use_nvfp4 && M <= 24 && enable_hc_fusion) || use_hc_qtip_step;
             const bool fp8_only_hn_step = (M > 32 && !use_hc_qtip_step && use_fp8 && ly.mlp_hc.w_down_fp8 != nullptr && ly.mlp_hc.w_up_fp8 != nullptr);
-            const bool is_dec = (M <= ENG_MAX_SPEC_M);
+            // The speculative scratch capacity is not a prefill threshold.
+            const bool is_dec = M <= ENG_MAX_SPEC_M && !fp8_prompt;
             const bool sh_use_q13 = (ly.sh_w13_qtip_q != nullptr);
             const bool sh_use_q2  = (ly.sh_w2_qtip_q  != nullptr);
             const bool use_sh_fp8_fast = ((!is_dec || (M > 32 && !(sh_use_q13 && sh_use_q2))) || (!s_v58_fp8_dec && !s_fp8_legacy_sh_ple && use_fp8 && !sh_use_q13 && !sh_use_q2)) && (ly.sh_w13_fp8 != nullptr) && (ly.sh_w2_fp8 != nullptr);
@@ -9938,11 +10055,11 @@ struct Q4Engine {
                 M>=2048 && !(M&127) && tp_size==1 && !pf_nvfp4_sh && !is_tree && !bmeta_dev &&
                 !rpf && commit_direct && !do_debug_dump && d.shared_inter==512 &&
                 !(127u & (reinterpret_cast<uintptr_t>(sh_gu_bf16)|reinterpret_cast<uintptr_t>(sh_down_bf16)));
-            bool compact13=false;
+            bool compact13=false, defer_gate20=false;
             auto run_shared11=[&](cudaStream_t st) {
                 const int row=compact13 ? (M-1)/slab11*slab11 : 0;
                 w11_shared(lt,ly.sh_w13_fp8,ly.sh_w2_fp8,x_fp8+2048*row,sh_gate_sig+row,sh_gu_bf16,
-                    sh_act_fp8,sh_down_bf16,y_buf+2048*row,M-row,slab11,ly.sh_w13_fp8_s,ly.sh_w2_fp8_s,st);
+                    sh_act_fp8,sh_down_bf16,y_buf+2048*row,M-row,slab11,ly.sh_w13_fp8_s,ly.sh_w2_fp8_s,st,defer_gate20);
             };
             // WT-11 Lever 2 experiment: opt-in native NVFP4 shared-expert prefill.
             static const int s_pf_sh_nvfp4 = []() { const char* e = getenv("Q4_PF_SH_NVFP4"); return e ? atoi(e) : 0; }();
@@ -9962,22 +10079,27 @@ struct Q4Engine {
             const bool is_disagg_outer_qtip = (ly.use_w13_qtip && ly.use_w2_qtip &&
                                                ((s_disagg_early_qtip > 0 && layer < s_disagg_early_qtip) ||
                                                 (s_disagg_outer_qtip > 0 && (layer < s_disagg_outer_qtip || layer >= Q4Plan::NUM_LAYERS - s_disagg_outer_qtip))));
-            const bool w12_mxf4=(moe_prof==4 || moe_prof==5) && !commit_direct &&
+            const bool w12_mxf4=!decode12 && (moe_prof==4 || moe_prof==5) && !commit_direct &&
                 !is_tree && !bmeta_dev && batch_B==1 && tp_size==1 && M>=64 && M<=160;
             if (w12_mxf4 && (d.moe_n_blks!=32 || !ly.moe_w13_q || !ly.moe_w2_q4 ||
                 ly.skip_routed_moe || !ly.use_w13_qtip || !ly.use_w2_qtip))
                 throw std::logic_error("W12 SAM requires both routed weight sets, full expert stride");
-            const bool use_disagg_mxf4_pf = (s_disagg_mxf4_pf > 0 && !is_dec && batch_B <= 1 && M >= s_disagg_min_m &&
+            const bool use_disagg_mxf4_pf = (s_disagg_mxf4_pf > 0 && !decode_step && !is_dec && batch_B <= 1 &&
+                                             (M >= s_disagg_min_m || (fp8_prompt && need_all_x)) &&
                                              !ly.skip_routed_moe && ly.moe_w13_q != nullptr && ly.moe_w2_q4 != nullptr &&
                                              use_sh_fp8_fast && !is_disagg_outer_qtip);
+            // 1 folds all ranks in FP32. 2 folds four disjoint pairs in
+            // rank order for the striped PF128 layout, as in RC20.
+            static const int pf_order = w8c::env("Q4_W22_ORDERED_PF");
+            const bool ordered_pf = use_disagg_mxf4_pf && pf_order && tp_size==1 && d.moe_n_blks==32;
             compact13 = tail_policy13==1 && use_disagg_mxf4_pf && shared11 &&
                 w7flag("Q4_W7_RTE") && !force_sh_nvfp4_pf;
             const bool use_had64_s1 = (!ly.skip_routed_moe) && !use_disagg_mxf4_pf && (ly.use_w13_qtip || ly.use_moe_2bit);
             const bool use_had64_s2 = (!ly.skip_routed_moe) && !use_disagg_mxf4_pf && (ly.use_w2_qtip  || ly.use_moe_2bit);
-            if(commit_direct && M>=2048 && w8c::env("Q4_W18_RTE_LOG")==1)
-                fprintf(stderr,"[W18_ROUTE] layer=%d M=%d disagg=%d qtip=%d k13=%d k2=%d\n",
+            if(!decode_step && w8c::env("Q4_W18_RTE_LOG")==1)
+                fprintf(stderr,"[W18_ROUTE] layer=%d M=%d disagg=%d qtip=%d k13=%d k2=%d ordered=%d dense_cap=%d\n",
                     layer,M,int(use_disagg_mxf4_pf),int(use_had64_s1 && use_had64_s2),
-                    int(ly.qtip_w13_bits_x2),int(ly.qtip_w2_bits_x2));
+                    int(ly.qtip_w13_bits_x2),int(ly.qtip_w2_bits_x2),ordered_pf ? pf_order : 0,qtip_cap);
             const bool use_nvfp4_moe_pf_tc = (M > 32) && (!ly.skip_routed_moe) && !use_had64_s1 && !use_disagg_mxf4_pf;
             const bool sh_needs_h2 = ((!use_sh_fp8_fast && !use_sh_fp8_dec) && (!sh_use_q13) && ((is_dec && M >= 2) || dm != DenseMode::BF16 || sh_use_q2)) || force_sh_nvfp4_pf;
             const bool moe_need_h2 = ((!ly.skip_routed_moe) && !use_had64_s1 && !use_disagg_mxf4_pf && ((is_dec && M >= 2) || use_nvfp4_moe_pf_tc)) || sh_needs_h2;
@@ -10089,7 +10211,7 @@ struct Q4Engine {
             // Both old kernels loop through whole M16 tiles serially.
             // K6/K7 and opt-in K5 TP1 linear steps can distribute these tiles in grid.y.
             const int w12_sh_bits=ly.qtip_sh_w13_bits_x2>0 ? ly.qtip_sh_w13_bits_x2 : ly.qtip_w13_bits_x2;
-            const bool w12_sh=w12_linear_shared && !w11_reference && !commit_direct && !is_tree && !bmeta_dev &&
+            const bool w12_sh=!decode12 && w12_linear_shared && !w11_reference && !commit_direct && !is_tree && !bmeta_dev &&
                 batch_B==1 && tp_size==1 && M>=64 && M<=160 && M%16==0 && d.shared_inter==512 &&
                 d.moe_n_blks==32 && !ly.skip_routed_moe && sh_use_q13 && sh_use_q2 &&
                 !use_sh_fp8_fast && !pf_nvfp4_sh && !moe_async && moe_hero_mipmap<=0 &&
@@ -10153,7 +10275,7 @@ struct Q4Engine {
                     nullptr, nullptr, nullptr, nullptr, M, d.shared_inter, aux_stream,
                     sh_down_f32);
             } else if (!cut17 && tp_size == 1 && s_async_sh_qtip_top >= 2 && !sp_out && !do_debug_dump && !ly.skip_routed_moe &&
-                       is_dec && M <= 32 && sh_use_q13 && sh_use_q2 && !use_sh_fp8_fast && !moe_async &&
+                       is_dec && (M <= 32 || decode12) && sh_use_q13 && sh_use_q2 && !use_sh_fp8_fast && !moe_async &&
                        !(moe_hero_mipmap > 0 || (moe_prof == 3 && moe_sam_hero_mipmap > 0))) {
                 // V5.6 sm_121a: Full Async QTIP Shared S1 + S2 on aux_stream (overlapped with Router + MoE S1 + MoE S2!)
                 // + Fused tree-sum combine inside q4_hc_combine_norm_k (zero y_buf round-trip, 100% bit-exact!)
@@ -10162,8 +10284,11 @@ struct Q4Engine {
                 ENG_CUDA_CHECK(cudaEventRecord(ev_moe_fork, stream));
                 ENG_CUDA_CHECK(cudaStreamWaitEvent(aux_stream, ev_moe_fork, 0));
                 mark18(w16p::AuxBegin,aux_stream);
-                launch_shared_qtip_fast_s1_tc(ly, M, aux_stream);
-                launch_shared_qtip_fast_s2_tc(ly, M, aux_stream, sh_down_f32);
+                if (decode12) launch_shared12(ly,M,aux_stream);
+                else {
+                    launch_shared_qtip_fast_s1_tc(ly, M, aux_stream);
+                    launch_shared_qtip_fast_s2_tc(ly, M, aux_stream, sh_down_f32);
+                }
                 mark18(w16p::AuxEnd,aux_stream);
             }
             if (w12_aux) {
@@ -10272,7 +10397,28 @@ struct Q4Engine {
             bool router_zeroed_amax = false, w10_hist_valid = false;
             bool w18_full_routes = false;
             int w12_s2_stages = 0;
-            if (is_dec && (!commit_direct || M == 1)) {
+            auto route12 = [&](const int* src) {
+                const auto* phase = mixed12 ? &bmeta_dev->think_mask : nullptr;
+                if (M<=32) {
+                    w32::route12<false><<<1,std::max(8,M)*32,0,stream>>>(
+                        router_out,topk_ids,topk_wts,sh_gate_sig,moe_active_exps,moe_active_offs,
+                        moe_num_active,moe_exp_counts,moe_exp_toks,moe_exp_slots,moe_exp_wts,
+                        M,src,phase,mixed12 ? batch_Mb : 1);
+                } else {
+                    w32::route12<true><<<(M+7)/8,256,0,stream>>>(
+                        router_out,topk_ids,topk_wts,sh_gate_sig,nullptr,nullptr,nullptr,nullptr,
+                        nullptr,nullptr,nullptr,M,src,phase,mixed12 ? batch_Mb : 1);
+                    moe_build_buckets_dyn_k<12><<<1,256,0,stream>>>(topk_ids,topk_wts,
+                        moe_active_exps,moe_active_offs,moe_num_active,moe_exp_counts,
+                        moe_exp_toks,moe_exp_slots,moe_exp_wts,M,true);
+                }
+            };
+            if (decode12) {
+                // Probe the original tree with eight IDs per row. Select
+                // retained rows before indexing their twelve assignments.
+                if (cut17) qbr2::route<8><<<M,32,0,stream>>>(router_out,topk_ids,topk_wts,sh_gate_sig,0);
+                else route12(nullptr);
+            } else if (is_dec && (!commit_direct || M == 1)) {
                 const bool is_outer_l = (moe_ecap_outer > 0) &&
                     (layer < moe_ecap_outer || layer >= Q4Plan::NUM_LAYERS - moe_ecap_outer);
                 const int r_bmb = (bmeta_dev && batch_B >= 2) ? batch_Mb : 0;
@@ -10495,7 +10641,7 @@ struct Q4Engine {
                 mark18(w16p::PreCut);
                 if(!sh_use_q13 || !sh_use_q2 || !use_had64_s1 || !use_had64_s2 ||
                    async_fp8_shared || async_nvfp4_shared || async_qtip_sh_full ||
-                   !router_zeroed_amax || d.moe_n_blks!=32 || mlp_xbuf_suppressed)
+                   (!decode12 && !router_zeroed_amax) || d.moe_n_blks!=32 || mlp_xbuf_suppressed)
                     throw std::logic_error("W17 requires full QTIP routed and shared experts");
                 auto* out=w17_rows+int(layer==13);
                 const int keep=layer==5?w17_k1:w11_keep;
@@ -10525,14 +10671,15 @@ struct Q4Engine {
                         gdn_stash_k,gdn_stash_vt,gdn_stash_dec,ple_stash_toks,d_pos_base,d_pending_gdn,max_ctx};
                     w17::w17_stash_k<<<dim3(21,15),128,0,stream>>>(st,&out->keep,M);
                 }
-                // Rebuild grouped offsets from unchanged IDs and FP32 weights.
-                moe_build_buckets_dyn_k<<<1,256,0,stream>>>(topk_ids,topk_wts,moe_active_exps,
+                // Logits are still in pre-cut order. S1 reads compact activations.
+                if (decode12) route12(out->keep.prev);
+                else moe_build_buckets_dyn_k<<<1,256,0,stream>>>(topk_ids,topk_wts,moe_active_exps,
                     moe_active_offs,moe_num_active,moe_exp_counts,moe_exp_toks,moe_exp_slots,moe_exp_wts,M);
                 mark18(w16p::Cut);
             }
             if(w17_counts && (w16_times || w16_oracle) && !commit_direct && !bmeta_dev && run_lm_head && original_m>=2)
                 w17::w17_count_k<<<1,32,0,stream>>>(w17_counts,moe_num_active,topk_ids,layer,M,
-                    w11_live?w11_keep:M,is_tree && original_m==spec_m,w16_oracle);
+                    w11_live && !decode12?w11_keep:M,is_tree && original_m==spec_m,w16_oracle,decode12?12:8);
             // Diagnostics only. Graph-stable destination, no per-layer host fence.
             if (d_union_trace && !commit_direct && !bmeta_dev && M>=8 && M<=32)
                 ENG_CUDA_CHECK(cudaMemcpyAsync(d_union_trace+layer,moe_num_active,sizeof(int32_t),
@@ -10544,7 +10691,7 @@ struct Q4Engine {
             // ---- Routed 256E MoE Stage 1 + Stage 2 (QTIP L=16 HYB-2048 TC OR Native NVFP4 TC; Symmetric TP=1 & TP=2!) ----
             p_end(sp_out->moe_route_ms);
             p_start();
-            const int max_e = w11_live ? w11_keep*8 : is_dec ? std::min(256, (eff_ecap > 0 && M >= 2) ? eff_ecap : (M * 8)) : (eff_ecap > 0 ? eff_ecap : 256);
+            const int max_e = decode12 ? std::min(256,12*M) : w11_live ? w11_keep*8 : is_dec ? std::min(256, (eff_ecap > 0 && M >= 2) ? eff_ecap : (M * 8)) : (eff_ecap > 0 ? eff_ecap : 256);
             const dim3 g1_moe(max_e, d.moe_n_blks);
             const dim3 g2_moe(max_e, 16);
             static int env_qtip_mt = -1;
@@ -10613,7 +10760,7 @@ struct Q4Engine {
                 fprintf(stderr,"[W6_GROUP] diagnostic K7 target arithmetic mask=%c (can change logits)\n",p[0]);
                 return int(p[0]-'0');
             }();
-            if (mma30 && (!dec_had64_once || !ly.indexed_w13 || !ly.indexed_w2 ||
+            if (mma30 && !decode12 && (!dec_had64_once || !ly.indexed_w13 || !ly.indexed_w2 ||
                     !router_zeroed_amax || d.moe_n_blks!=32)) throw std::logic_error("unsupported Wave 30 indexed MoE");
             const int w6_group=mma30 ? 7 : (w11_stable && (!commit_direct || strict18) && !bmeta_dev && tp_size==1) ? 3 :
                 (!commit_direct && is_dec && tp_size==1 && batch_B<=1 &&
@@ -10623,7 +10770,7 @@ struct Q4Engine {
                 !use_sam_tail_qtip_step && !moe_inter_bf16) ? (w6sam::probe_group<0 ? w6_group_request : w6sam::probe_group) : 0;
             static const int s_async_sh_qtip = []() { const char* e = getenv("Q4_ASYNC_SH_QTIP"); return e ? atoi(e) : 1; }();
             const bool can_fast_sh_qtip = (is_dec && M <= 32 && sh_use_q13 && sh_use_q2 && !use_sh_fp8_fast);
-            const bool do_async_moe = (!async_qtip_sh_full && !async_fp8_shared && !async_fp8_s1_tp2) && ((moe_async || s_async_sh_qtip) && is_dec && !sp_out && (use_hero_mip || can_fast_sh_qtip));
+            const bool do_async_moe = !decode12 && (!async_qtip_sh_full && !async_fp8_shared && !async_fp8_s1_tp2) && ((moe_async || s_async_sh_qtip) && is_dec && !sp_out && (use_hero_mip || can_fast_sh_qtip));
             // router_zeroed_amax is set strictly by the exact router branch taken above!
             if (do_async_moe) {
                 ENG_CUDA_CHECK(cudaEventRecord(ev_moe_fork, stream));
@@ -10633,7 +10780,23 @@ struct Q4Engine {
                     async_sh_s1_done = true;
                 }
             }
-            if (use_hero_mip) {
+            // RC20 mode 1. Use the native singleton warp dot for small
+            // verification batches. Keep the same Eq.4 weights and slot pitch.
+            const bool native12=decode12 && moe_decode_singleton && !commit_direct && M>1 && M<=32;
+            if (native12) {
+                launch_moe_qtip_s1_tc(ly,dim3(d.moe_n_blks,max_e),qtip_mt_s1,nullptr);
+            } else if (decode12) {
+                auto grouped=[&](auto tag) {
+                    grouped12<false,decltype(tag)::value><<<dim3(32,max_e),128,0,stream>>>(
+                        x_had_h2,x_had_sc,ly.moe_w13_qtip_q,ly.moe_w13_qtip_rs,target.qtip_lut_hyb2048,
+                        moe_active_exps,moe_active_offs,moe_num_active,moe_exp_counts,moe_exp_toks,
+                        nullptr,nullptr,moe_inter);
+                };
+                if (ly.indexed_w13) grouped(EngIntTag<8>{});
+                else if (ly.qtip_w13_bits_x2==7) grouped(EngIntTag<7>{});
+                else if (ly.qtip_w13_bits_x2==6) grouped(EngIntTag<6>{});
+                else grouped(EngIntTag<5>{});
+            } else if (use_hero_mip) {
                 // ALDRISE Bindless Compact Anisotropic Per-Expert Mipmapping ("Nanite for MoE"):
                 //   Compacted Hero list (Top-H per token) -> MIP-0 (QTIP 3.11b/3.53b), ZERO early-exit CTAs!
                 //   Compacted Tail list (#H+1..8)         -> Multi-Copy Viterbi Tail QTIP (MIP-1 2.66b or MIP-2 2.01b) OR 2.0b scalar!
@@ -10685,6 +10848,8 @@ struct Q4Engine {
                 const int auto_mxf4_tile = (M <= 2048) ? 64 : ((M >= 12288) ? 640 : ((M >= 6144) ? 320 : 160));
                 const int s_mxf4_pf_tile = (eff_mxf4_tile_env > 0) ? eff_mxf4_tile_env : auto_mxf4_tile;
                 const bool do_async_pf_sh = (s_async_pf_sh > 0 && !sp_out);
+                defer_gate20 = ordered_pf && pf_order==2 && M==8192 && shared11 && !compact13 &&
+                               w10_hist_valid && s_mxf4_pf_tile==128 && w7flag("Q4_W12_MOE");
                 if (do_async_pf_sh) {
                     ENG_CUDA_CHECK(cudaEventRecord(ev_moe_fork, stream));
                     ENG_CUDA_CHECK(cudaStreamWaitEvent(aux_stream, ev_moe_fork, 0));
@@ -11025,7 +11190,24 @@ struct Q4Engine {
             p_end(sp_out->moe_s1_ms);
             mark18(w16p::S1);
             p_start();
-            if (use_hero_mip) {
+            if (decode12) {
+                q4_moe_inter_had64_prerot_k<<<M*12,256,0,stream>>>(
+                    moe_inter,moe_inter_had_h2,moe_inter_amax,M*12,d.moe_inter,mixed12 ? moe_num_active+1 : nullptr);
+            }
+            if (native12) {
+                launch_moe_qtip_s2_tc(ly,dim3(16,max_e),qtip_mt_s2,moe_inter_amax,moe_inter_had_h2);
+            } else if (decode12) {
+                auto grouped=[&](auto tag) {
+                    grouped12<true,decltype(tag)::value><<<dim3(16,max_e),128,0,stream>>>(
+                        moe_inter_had_h2,moe_inter_amax,ly.moe_w2_qtip_q,ly.moe_w2_qtip_rs,target.qtip_lut_hyb2048,
+                        moe_active_exps,moe_active_offs,moe_num_active,moe_exp_counts,moe_exp_toks,
+                        moe_exp_slots,moe_exp_wts,moe_slot_out);
+                };
+                if (ly.indexed_w2) grouped(EngIntTag<8>{});
+                else if (ly.qtip_w2_bits_x2==7) grouped(EngIntTag<7>{});
+                else if (ly.qtip_w2_bits_x2==6) grouped(EngIntTag<6>{});
+                else grouped(EngIntTag<5>{});
+            } else if (use_hero_mip) {
                 const int max_he = std::min(max_e, M * req_hero_k_s);
                 if (ly.use_tail_w2_qtip) {
                     launch_moe_qtip_s2_tc(ly, dim3(16, max_he), qtip_mt_s2, s1_wrote_amax ? moe_inter_amax : nullptr, nullptr, nullptr,
@@ -11108,7 +11290,38 @@ struct Q4Engine {
                         q4_shared_bf16_scale_only_k<<<M, 256, 0, stream>>>(sh_down_bf16, sh_gate_sig, y_buf, M);
                     }
                 }
-                if (w12_s2_stages) {
+                // The auxiliary stream has finished writing the shared seed.
+                // Consume the S1 layout actually selected for this layer.
+                if (defer_gate20 && !w12_s2_stages)
+                    throw std::logic_error("Deferred shared gate requires striped PF128");
+                if (ordered_pf && w10_hist_valid && w12_s2_stages && pf_order==2 && !compact13) {
+                    pf18_pairs<1>(moe_inter_mxf4_q,moe_inter_mxf4_s,ly.moe_w2_q4,ly.moe_w2_s4,
+                        ly.moe_w2_ws2,reinterpret_cast<int*>(moe_inter_amax),moe_exp_counts,
+                        moe_exp_toks,moe_exp_slots,moe_exp_wts,moe_slot_out,M,
+                        y_buf,stream,M>=8192,18*1024,M>=8192 ? 1 : 0,
+                        defer_gate20 ? sh_gate_sig : nullptr);
+                } else if (ordered_pf && w10_hist_valid && w12_s2_stages && !compact13) {
+                    rc17_s2_striped(moe_inter_mxf4_q,moe_inter_mxf4_s,ly.moe_w2_q4,ly.moe_w2_s4,
+                        ly.moe_w2_ws2,reinterpret_cast<int*>(moe_inter_amax),moe_exp_counts,
+                        moe_exp_toks,moe_exp_slots,moe_exp_wts,moe_slot_out,M,topk_ids,y_buf,128,stream,false);
+                } else if (ordered_pf) {
+                    if (w10_hist_valid && M>=2048) {
+                        rc17_s2_slots(moe_inter_mxf4_q,moe_inter_mxf4_s,ly.moe_w2_q4,ly.moe_w2_s4,
+                            ly.moe_w2_ws2,reinterpret_cast<int*>(moe_inter_amax),moe_exp_counts,
+                            moe_exp_toks,moe_exp_slots,moe_exp_wts,moe_slot_out,M,w12_s2_stages!=0,stream);
+                    } else {
+                        if (w12_s2_stages) throw std::logic_error("Missing striped PF128 histogram");
+                        if (built_pf_tile!=128)
+                            moe_build_pf_tiles_k<128><<<1,256,0,stream>>>(
+                                moe_num_active,moe_active_exps,moe_exp_counts,d_moe_pf_tiles,n_pf128_slots);
+                        moe_nvfp4_stage2_pf128_mxf4_k<32,false><<<dim3(n_pf128_slots,16),256,0,stream>>>(
+                            moe_inter_mxf4_q,moe_inter_mxf4_s,ly.moe_w2_q4,ly.moe_w2_s4,ly.moe_w2_ws2,
+                            d_moe_pf_tiles,moe_active_exps,moe_active_offs,moe_exp_counts,moe_exp_toks,
+                            moe_exp_slots,moe_exp_wts,moe_slot_out);
+                    }
+                    const int first = compact13 ? M-1 : 0;
+                    rc17_add_slots_k<<<M-first,256,0,stream>>>(topk_ids,moe_slot_out,y_buf,first);
+                } else if (w12_s2_stages) {
                     w12_s2_launch(moe_inter_mxf4_q,moe_inter_mxf4_s,ly.moe_w2_q4,ly.moe_w2_s4,
                         ly.moe_w2_ws2,reinterpret_cast<int*>(moe_inter_amax),moe_exp_counts,
                         moe_exp_toks,moe_exp_wts,y_buf,M,w12_s2_stages==4,stream,
@@ -11546,7 +11759,15 @@ struct Q4Engine {
             p_end(sp_out->moe_s2_ms);
             mark18(w16p::S2);
             p_start();
-            if (async_nvfp4_shared || async_qtip_sh_full || async_fp8_shared) {
+            if (decode12) {
+                if (async_qtip_sh_full) {
+                    ENG_CUDA_CHECK(cudaEventRecord(ev_moe_join,aux_stream));
+                    ENG_CUDA_CHECK(cudaStreamWaitEvent(stream,ev_moe_join,0));
+                    async_qtip_sh_full=false;  // HC must use y_buf, not the eight-slot fast path.
+                } else launch_shared12(ly,M,stream);
+                w32::combine12<<<dim3(8,M),256,0,stream>>>(sh_down_f32,sh_gate_sig,moe_slot_out,
+                    y_buf,mixed12 ? topk_ids : nullptr);
+            } else if (async_nvfp4_shared || async_qtip_sh_full || async_fp8_shared) {
                 ENG_CUDA_CHECK(cudaEventRecord(ev_moe_join, aux_stream));
                 ENG_CUDA_CHECK(cudaStreamWaitEvent(stream, ev_moe_join, 0));
             } else if (use_sh_fp8_dec) {
@@ -11897,7 +12118,7 @@ struct Q4Engine {
                     enqueue_lm_head(lm_in, lm_M, lm_mode, need_top32, do_debug_dump,
                                 spec_reach_ok ? d_tok_ids : nullptr,
                                 (spec_reach_ok && is_tree) ? t_par : nullptr,
-                                sp_out ? &sp_out->w9_lm : nullptr);
+                                sp_out ? &sp_out->w9_lm : nullptr, bmeta_dev && tp_size == 1);
                 if (do_debug_dump && !debug_dump_dir.empty()) {
                     dump_f32_row(debug_dump_dir + "/final_logits.bin", d_lm_full_logits, lm_M - 1, d.vocab_local);
                 }
@@ -12952,7 +13173,8 @@ struct Q4Engine {
         uint64_t key = (1ull << 40)
                      | (static_cast<uint64_t>(vl1_step_active ? 1 : 0) << 44)
                      | (static_cast<uint64_t>(B) << 32)
-                     | (static_cast<uint64_t>(moe_prof) << 24)
+                     | (static_cast<uint64_t>(moe_prof & (kDirect|kThinking)) << 56)
+                     | (static_cast<uint64_t>(moe_prof & 7) << 45)
                      | (static_cast<uint64_t>(M_b) << 16)
                      | (static_cast<uint64_t>(is_qsa ? 1 : 0) << 8)
                      | (static_cast<uint64_t>(cap_taps ? 1 : 0) << 3)
@@ -14173,6 +14395,7 @@ struct Q4Engine {
         bool need_post_ttft_p_snap0 = false;
         int32_t first_tok = 0;
         int pf_chunk_idx = 0;
+        invalidate_qsa_mirror();
         bool aborted_early = false;
         while (off < P) {
             if (pf_chunk_idx > 0 && ((tp_size == 1) || (pf_chunk_idx & 3) == 0)) {
@@ -14201,6 +14424,7 @@ struct Q4Engine {
             const bool is_qsa = ((cur_pos + chunk) >> 2) > Q4Plan::QSA_GROUP_BUDGET;
             const bool do_dump = is_last_chunk && !debug_dump_dir.empty();
             vmm_ensure(0, std::min(max_ctx, cur_pos + chunk));
+            QsaMirrorChunk mirror_chunk(*this, chunk, chunk_end);
             static const int s_pf_graph_last = []() {
                 const char* e = getenv("Q4_PREFILL_GRAPH_LAST");
                 return e ? (atoi(e) != 0) : 1;
@@ -14562,7 +14786,7 @@ struct Q4Engine {
                 ENG_CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, &h_pin->tok_ids[0], sizeof(int32_t), cudaMemcpyHostToDevice, stream));
 
                 const bool is_qsa = ((cur_pos + 1) >> 2) > Q4Plan::QSA_GROUP_BUDGET;
-                run_target_step_graphed(1, true, is_qsa, false, false, sp, is_stoch, 0);
+                run_target_step_graphed(1, true, is_qsa, false, false, sp, is_stoch, decode_profile(j_in_think,0,true));
 
                 int32_t nxt = 0;
                 if (!is_stoch) {
@@ -14609,7 +14833,7 @@ struct Q4Engine {
                         ENG_CUDA_CHECK(cudaMemcpyAsync(d_pos_base, &h_pin->pos_base, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
                         ENG_CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, &h_pin->tok_ids[0], L_fwd * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
                         const bool is_qsa_brk = ((cur_pos + L_fwd) >> 2) > Q4Plan::QSA_GROUP_BUDGET;
-                        enqueue_target_forward(L_fwd, true, is_qsa_brk, false, false, false, false, sp.lm_mode, false, 0);
+                        enqueue_target_forward(L_fwd, true, is_qsa_brk, false, false, false, false, sp.lm_mode, false, decode_profile(true,0,true));
                         ENG_CUDA_CHECK(cudaStreamSynchronize(stream));
                         if (prefix_cache.enabled && debug_dump_dir.empty()) {
                             prefix_cache.cached_tokens.push_back(anchor);
@@ -15058,7 +15282,7 @@ struct Q4Engine {
                     }
                 }
                 const int step_moe_base = (sam_bypass && step_M >= 16 && (moe_sam_ecap >= 0 || moe_sam_2bit || moe_sam_tail_qtip || moe_sam_hero_mipmap >= 0)) ? 3 : ((j_ctx_step == 2 && moe_think_ecap >= 0) ? 1 : (step_code_moe ? 2 : 0));
-                const int step_moe_prof=w12_sam_profile(sam_bypass,step_M,step_moe_base);
+                const int step_moe_prof=decode_profile(j_in_think,w12_sam_profile(sam_bypass,step_M,step_moe_base));
                 int tr_km = step_M, tr_kavail = 0, tr_bs = 0, tr_ctx = j_ctx_step, tr_stepidx = static_cast<int>(step_idx);
                 float tr_temp = step_sp.temperature;
                 double best_rate = -1.0;
@@ -15767,7 +15991,7 @@ struct Q4Engine {
                         ENG_CUDA_CHECK(cudaMemcpyAsync(d_pos_base,&h_pin->pos_base,4,cudaMemcpyHostToDevice,stream));
                         ENG_CUDA_CHECK(cudaMemcpyAsync(d_tok_ids,h_pin->tok_ids,4,cudaMemcpyHostToDevice,stream));
                         const bool sparse=((pos+1)>>2)>Q4Plan::QSA_GROUP_BUDGET;
-                        run_target_step_graphed(1,true,sparse,false,false,sp,false,0);
+                        run_target_step_graphed(1,true,sparse,false,false,sp,false,decode_profile(j_in_think,0,true));
                         ENG_CUDA_CHECK(cudaMemcpyAsync(h_pin->top1_p,d_top1_packed,8,cudaMemcpyDeviceToHost,stream));
                         ENG_CUDA_CHECK(cudaStreamSynchronize(stream));
                         const int next=int(uint32_t(h_pin->top1_p[0]));
@@ -15777,7 +16001,8 @@ struct Q4Engine {
                             if (w11_first<0) w11_first=int(res.generated_ids.size())+j;
                             ++w11_misses;
                         }
-                        if (j==n_acc || next!=proposal || next==eos_id) {
+                        const bool switch_phase=moe_decode_thinking_only && next==(j_in_think?248069:248068);
+                        if (j==n_acc || next!=proposal || next==eos_id || switch_phase) {
                             n_acc=j;
                             bonus_tok=next;
                             break;
@@ -15785,12 +16010,12 @@ struct Q4Engine {
                         input=next;
                     }
                 }
-                if (is_stoch && has_phase_temp_cfg()) {
+                if (moe_decode_thinking_only || (is_stoch && has_phase_temp_cfg())) {
                     for (int i = 0; i < n_acc; ++i) {
                         const int32_t tk_i = h_pin->vout[3 + i];
-                        const bool hit_think_edge = (temp_think >= 0.0f || thermal_kick_temp > 0.0f) &&
+                        const bool hit_think_edge = (moe_decode_thinking_only || temp_think >= 0.0f || thermal_kick_temp > 0.0f) &&
                                                     ((j_in_think && tk_i == 248069) || (!j_in_think && tk_i == 248068));
-                        const bool hit_code_edge  = (!j_in_think && temp_code >= 0.0f) &&
+                        const bool hit_code_edge  = is_stoch && (!j_in_think && temp_code >= 0.0f) &&
                                                     (tk_i == 52451 || tk_i == 71093);
                         if (hit_think_edge || hit_code_edge) {
                             // Exact 0-TV phase boundary: commit up to tk_i at current phase temperature,
@@ -15948,7 +16173,7 @@ struct Q4Engine {
                         ENG_CUDA_CHECK(cudaMemcpyAsync(d_pos_base, &h_pin->pos_base, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
                         ENG_CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, &h_pin->tok_ids[0], L_fwd * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
                         const bool is_qsa_brk = ((cur_pos + L_fwd) >> 2) > Q4Plan::QSA_GROUP_BUDGET;
-                        enqueue_target_forward(L_fwd, false, is_qsa_brk, false, true, false, false, sp.lm_mode, false, 0);
+                        enqueue_target_forward(L_fwd, false, is_qsa_brk, false, true, false, false, sp.lm_mode, false, decode_profile(true,0,true));
                         enqueue_post_commit_c1_core(L_fwd, false, true);
                         ENG_CUDA_CHECK(cudaStreamSynchronize(stream));
                         if (prefix_cache.enabled && debug_dump_dir.empty()) {
@@ -16559,6 +16784,7 @@ struct Q4Engine {
     }
 
     void prefill_into_batch_slot(BatchStreamSlot& sl, std::vector<BatchStreamSlot*>* decode_interleave = nullptr) {
+        invalidate_qsa_mirror();
         sl.res = GenResult{};
         sl.res.prompt_tokens = static_cast<int>(sl.prompt_ids.size());
         if (decode_interleave) for (auto* other : *decode_interleave) {
@@ -16597,13 +16823,13 @@ struct Q4Engine {
         }
         sl.max_tokens = std::min(sl.max_tokens, max_ctx - static_cast<int>(sl.prompt_ids.size()));
         if(w19_stoch.state) {
-            bool eligible=sl.sp.temperature>0.f && sl.sp.top_k>=1 && sl.sp.top_k<=64 &&
-                sl.sp.presence_penalty==0.f;
+            const bool eligible=sl.sp.temperature>0.f &&
+                !w81_full::needs_row(sl.sp.temperature,sl.sp.top_k,sl.sp.presence_penalty,false);
             if(eligible && (w16_oracle || sl.sp.lm_mode!=LmHeadMode::EXACT || !w17_k1 ||
                 !w15_pc || !w11_sam_graph_graft || has_phase_temp_cfg()))
                 throw std::invalid_argument("W19 stochastic requires fixed temperature, exact head, compact PCTree and no greedy audit");
             w19_stoch.begin(eligible?sl.sp.top_k:0,stream);
-            if(sl.sp.temperature>0.f) {
+            if(sl.sp.temperature>0.f || sl.sp.presence_penalty!=0.f) {
                 fprintf(stderr,"[W19_ROUTE] T=%g k=%d p=%g pp=%g certified=%d ar=%d\n",
                     sl.sp.temperature,sl.sp.top_k,sl.sp.top_p,sl.sp.presence_penalty,int(eligible),int(w19_ar));
                 if(!eligible)sl.sp.lm_mode=LmHeadMode::FULL_BF16;
@@ -16615,7 +16841,7 @@ struct Q4Engine {
         sl.prompt_pool_slot = prompt_dspark_slot;
         sl.certified_k = w19_stoch.k;
         sl.w18_prepared_slot = -1;
-        const bool is_stoch = (sl.sp.temperature > 0.0f);
+        const bool is_stoch = sl.sp.temperature>0.f || (w19_stoch.state && sl.sp.presence_penalty!=0.f);
         auto t_pf0 = std::chrono::steady_clock::now();
         const int P = static_cast<int>(sl.prompt_ids.size());
         const auto& cids = sl.cache_ids();
@@ -16773,6 +16999,7 @@ struct Q4Engine {
 
             const bool is_qsa = ((sl.pos + chunk) >> 2) > Q4Plan::QSA_GROUP_BUDGET;
             vmm_ensure(sl.slot_id, std::min(max_ctx, sl.pos + chunk));
+            QsaMirrorChunk mirror_chunk(*this, chunk, chunk_end);
             static const int s_pf_graph_last_slot = []() {
                 const char* e = getenv("Q4_PREFILL_GRAPH_LAST");
                 return e ? (atoi(e) != 0) : 1;
@@ -16881,6 +17108,9 @@ struct Q4Engine {
                     const float pf_temp = resolve_phase_temp(sl.sp.temperature, sl.ctx.in_think, false, 0, sl.want_think_cap_50pct);
                     if(w21_trace && w19_stoch.k) w21_save(x_buf+size_t(chunk-1)*2048,1,0,1,false);
                     if(w19_stoch.k)w19_stoch.sample(pf_temp,sl.sp.top_p,sl.sp.seed,0,d_vout,stream);
+                    else if(w19_stoch.state) // First token has no generated history, even on a cache hit.
+                        w19_stoch.sample_full(d_lm_full_logits,sl.sp.top_k,pf_temp,sl.sp.top_p,0.f,
+                                              nullptr,sl.sp.seed,0,d_vout,stream);
                     else gpu_build_dist_top96_k<<<1, 128, 0, stream>>>(
                         lm_top32_dist_ptr(), 1, pf_temp, sl.sp.top_k, sl.sp.top_p,
                         d_p_ids, d_p_probs, d_p_lens, d_p_logits, d_p_ent,
@@ -16944,6 +17174,9 @@ struct Q4Engine {
                 sl.ctx.init_from_prompt(sl.prompt_ids);
                 const float pf_temp = resolve_phase_temp(sl.sp.temperature, sl.ctx.in_think, false, 0, sl.want_think_cap_50pct);
                 if(w19_stoch.k)w19_stoch.sample(pf_temp,sl.sp.top_p,sl.sp.seed,0,d_vout,stream);
+                else if(w19_stoch.state) // First token has no generated history, even on a cache hit.
+                    w19_stoch.sample_full(d_lm_full_logits,sl.sp.top_k,pf_temp,sl.sp.top_p,0.f,
+                                          nullptr,sl.sp.seed,0,d_vout,stream);
                 else gpu_build_dist_top96_k<<<1, 128, 0, stream>>>(
                     lm_top32_dist_ptr(), 1, pf_temp, sl.sp.top_k, sl.sp.top_p,
                     d_p_ids, d_p_probs, d_p_lens, d_p_logits, d_p_ent,
@@ -16958,7 +17191,7 @@ struct Q4Engine {
         auto t_pf1 = std::chrono::steady_clock::now();
         sl.res.prefill_ms = std::chrono::duration<double, std::milli>(t_pf1 - t_pf0).count();
 
-        if(w19_stoch.k && unsigned(first_tok)>=248320u)throw std::runtime_error("invalid W19 prefill sample");
+        if(w19_stoch.state && is_stoch && unsigned(first_tok)>=248320u)throw std::runtime_error("invalid W19 prefill sample");
         sl.history = sl.prompt_ids;
         sl.history.push_back(first_tok);
         sl.res.generated_ids.push_back(first_tok);
@@ -17202,7 +17435,7 @@ struct Q4Engine {
             vmm_ensure(0, std::min(max_ctx, sl->pos + ENG_MAX_SPEC_M + 64));
             if (sl->step_idx <= 1) conf_tune.refresh();
             if (sl->pend_L > 0) flush_pending_gdn_slot(0, sl->pend_L, sl->pend_parity);
-            const bool is_stoch = (sl->sp.temperature > 0.0f);
+            const bool is_stoch = sl->sp.temperature>0.f || (w19_stoch.state && sl->sp.presence_penalty!=0.f);
             const bool use_pc = prefix_cache.enabled && debug_dump_dir.empty() && (sl->slot_id == prefix_cache.active_slot_id);
 
             const bool point=is_stoch && w19_stoch.k; // positional prefill and direct tails for every certified arm
@@ -17221,7 +17454,7 @@ struct Q4Engine {
                 ENG_CUDA_CHECK(cudaMemcpyAsync(d_pos_base, &h_pin->pos_base, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
                 ENG_CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, &h_pin->tok_ids[0], sizeof(int32_t), cudaMemcpyHostToDevice, stream));
                 const bool is_qsa = ((sl->pos + 1) >> 2) > Q4Plan::QSA_GROUP_BUDGET;
-                run_target_step_graphed(1, true, is_qsa, false, refresh, sl->sp, is_stoch, 0);
+                run_target_step_graphed(1, true, is_qsa, false, refresh, sl->sp, is_stoch, decode_profile(sl->ctx.in_think,0,true));
                 if(refresh) {
                     enqueue_drafter_store_ctx_kv(1,sl->pos);
                     sl->dr_ctx_pos=sl->pos+1;
@@ -17237,6 +17470,10 @@ struct Q4Engine {
                 } else {
                     const float ar_temp = resolve_phase_temp(sl->sp.temperature, sl->ctx.in_think, sl->ctx.in_code_fence, sl->ctx.thermal_kick_rem, sl->want_think_cap_50pct);
                     if(point)w19_stoch.sample(ar_temp,sl->sp.top_p,sl->sp.seed,sl->res.generated_ids.size(),d_vout,stream);
+                    else if(w19_stoch.state)
+                        w19_stoch.sample_full(d_lm_full_logits,sl->sp.top_k,ar_temp,sl->sp.top_p,
+                            sl->sp.presence_penalty,sl->sp.presence_penalty!=0.f ? d_gen_seen : nullptr,
+                            sl->sp.seed,sl->res.generated_ids.size(),d_vout,stream);
                     else gpu_build_dist_top96_k<<<1, 128, 0, stream>>>(
                         lm_top32_dist_ptr(), 1, ar_temp, sl->sp.top_k, sl->sp.top_p,
                         d_p_ids, d_p_probs, d_p_lens, d_p_logits, d_p_ent,
@@ -17245,7 +17482,7 @@ struct Q4Engine {
                     ENG_CUDA_CHECK(cudaMemcpyAsync(&h_pin->vout[0], d_vout, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
                     ENG_CUDA_CHECK(cudaStreamSynchronize(stream));
                     nxt = h_pin->vout[0];
-                    if(point && unsigned(nxt)>=248320u)throw std::runtime_error("invalid W19 AR sample");
+                    if(w19_stoch.state && unsigned(nxt)>=248320u)throw std::runtime_error("invalid W19 AR sample");
                     if(sl->sp.presence_penalty!=0 && d_gen_seen)q4_mark_seen_tok_k<<<1,1,0,stream>>>(d_gen_seen,nxt);
                 }
                 if(w21_trace) w21_save(x_buf,1,int(sl->res.generated_ids.size()),1,false,nxt);
@@ -17629,7 +17866,7 @@ struct Q4Engine {
             const bool step_code_moe = want_code_moe && (sl->ctx.in_code_fence || sl->ctx.in_raw_code || sl->ctx.anti_loop_lock > 0);
             const int step_moe_base = (sam_bypass && step_M >= 16 && (moe_sam_ecap >= 0 || moe_sam_2bit || moe_sam_tail_qtip || moe_sam_hero_mipmap >= 0))
                                     ? 3 : ((j_ctx_step == 2 && moe_think_ecap >= 0) ? 1 : (step_code_moe ? 2 : 0));
-            const int step_moe_prof = w12_sam_profile(sam_bypass, step_M, step_moe_base);
+            const int step_moe_prof = decode_profile(sl->ctx.in_think,w12_sam_profile(sam_bypass,step_M,step_moe_base));
             int tr_km = step_M, tr_kavail = 0, tr_bs = 0, tr_ctx = j_ctx_step, tr_stepidx = static_cast<int>(sl->step_idx);
             float tr_temp = step_sp.temperature;
             double best_rate = -1.0;
@@ -18376,12 +18613,12 @@ struct Q4Engine {
                 conf_trace_step(tr_stepidx, tr_ctx, tr_temp, tr_bs, tr_kavail, h_pin->dr_conf, tr_km, n_acc, n_acc + 1);
             }
             int32_t bonus_tok = h_pin->vout[1];
-            if (is_stoch && has_phase_temp_cfg()) {
+            if (moe_decode_thinking_only || (is_stoch && has_phase_temp_cfg())) {
                 for (int i = 0; i < n_acc; ++i) {
                     const int32_t tk_i = h_pin->vout[3 + i];
-                    const bool hit_think_edge = (temp_think >= 0.0f || thermal_kick_temp > 0.0f) &&
+                    const bool hit_think_edge = (moe_decode_thinking_only || temp_think >= 0.0f || thermal_kick_temp > 0.0f) &&
                                                 ((sl->ctx.in_think && tk_i == 248069) || (!sl->ctx.in_think && tk_i == 248068));
-                    const bool hit_code_edge  = (!sl->ctx.in_think && temp_code >= 0.0f) &&
+                    const bool hit_code_edge  = is_stoch && (!sl->ctx.in_think && temp_code >= 0.0f) &&
                                                 (tk_i == 52451 || tk_i == 71093);
                     if (hit_think_edge || hit_code_edge) {
                         n_acc = i;
@@ -18563,7 +18800,7 @@ struct Q4Engine {
                     ENG_CUDA_CHECK(cudaMemcpyAsync(d_pos_base, &h_pin->pos_base, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
                     ENG_CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, &h_pin->tok_ids[0], L_fwd * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
                     const bool is_qsa_brk = ((sl->pos + L_fwd) >> 2) > Q4Plan::QSA_GROUP_BUDGET;
-                    enqueue_target_forward(L_fwd, false, is_qsa_brk, false, true, false, false, sl->sp.lm_mode, false, 0);
+                    enqueue_target_forward(L_fwd, false, is_qsa_brk, false, true, false, false, sl->sp.lm_mode, false, decode_profile(true,0,true));
                     enqueue_post_commit_c1_core(L_fwd, false, true);
                     ENG_CUDA_CHECK(cudaStreamSynchronize(stream));
                     if (use_pc) {
@@ -18634,6 +18871,8 @@ struct Q4Engine {
         bool all_think = true;
         bool any_qsa = false;
         bool any_stoch = false;
+        bool full_row[ENG_MAX_BATCH]={};
+        bool any_full=false;
 
         // 1. Batched Packed Drafting & Packing (ONE 5L weight pass + ONE lm_head + ZERO host sync!)
         int slot_ids_b[ENG_MAX_BATCH];
@@ -18645,7 +18884,10 @@ struct Q4Engine {
             BatchStreamSlot* sl = active[b];
             vmm_ensure(sl->slot_id, std::min(max_ctx, sl->pos + ENG_MAX_SPEC_M + 64));
             const bool s_stoch = (sl->sp.temperature > 0.0f);
-            any_stoch |= s_stoch;
+            full_row[b]=w19_stoch.state && w81_full::needs_row(sl->sp.temperature,sl->sp.top_k,
+                sl->sp.presence_penalty,true);
+            any_full |= full_row[b];
+            any_stoch |= s_stoch || full_row[b];
             any_qsa |= (((sl->pos + M_b) >> 2) > Q4Plan::QSA_GROUP_BUDGET);
 
             sl->ctx.update_anti_loop(sl->history, h_tok_safety_lut, (d_tok_safety_lut || want_code_moe || sl->sp.soft_beta > 1.0f || thermal_kick_temp > 0.0f), sl->prompt_ids.size());
@@ -18705,6 +18947,7 @@ struct Q4Engine {
         h_pin->bmeta.B = B;
         h_pin->bmeta.M_b = M_b;
         for (int b = 0; b < B; ++b) {
+            if (active[b]->ctx.in_think) h_pin->bmeta.think_mask |= 1ull<<b;
             h_pin->bmeta.slot_id[b]     = active[b]->slot_id;
             h_pin->bmeta.pos_base[b]    = active[b]->pos;
             h_pin->bmeta.pend_L[b]      = active[b]->pend_L;
@@ -18712,7 +18955,8 @@ struct Q4Engine {
         }
         ENG_CUDA_CHECK(cudaMemcpyAsync(d_bmeta, &h_pin->bmeta, sizeof(BatchPackMeta), cudaMemcpyHostToDevice, stream));
 
-        const int batch_moe_prof = any_code_moe ? 2 : ((all_think && moe_think_ecap >= 0) ? 1 : 0);
+        const int batch_moe_prof = decode_profile(h_pin->bmeta.think_mask!=0,
+            any_code_moe ? 2 : ((all_think && moe_think_ecap >= 0) ? 1 : 0));
         static const float s_vl1_tau_bat = []() { const char* e = getenv("Q4_VL1_TAU"); return e ? static_cast<float>(atof(e)) : 0.0f; }();
         const float eff_vl1_tau_b = (vl1_tau > 0.0f) ? vl1_tau : s_vl1_tau_bat;
         vl1_step_active = (eff_vl1_tau_b > 0.0f && M_b >= 2 && drafter.loaded);
@@ -18724,7 +18968,7 @@ struct Q4Engine {
             any_stoch ? LmHeadMode::FULL_BF16 : active[0]->sp.lm_mode, batch_moe_prof);
 
         // 3. Zero-Loop Batched GPU Verification (1 bulk H2D + 2 kernel launches + 1 sync!)
-        bool homo_std = (any_stoch && B > 1 && M_b > 1 && judge_max_bridges == 0 && judge_direct_dz <= 0.0f &&
+        bool homo_std = (!any_full && any_stoch && B > 1 && M_b > 1 && judge_max_bridges == 0 && judge_direct_dz <= 0.0f &&
                          active[0]->sp.rsm == RsmMode::STANDARD && active[0]->sp.soft_beta <= 1.0f &&
                          active[0]->sp.fly_tau <= 0.0f && !active[0]->sp.safefly_w1 &&
                          active[0]->sp.presence_penalty == 0.0f);
@@ -18770,7 +19014,23 @@ struct Q4Engine {
             uint8_t* slot_seen = (sl->sp.presence_penalty != 0.0f && d_gen_seen != nullptr)
                 ? (d_gen_seen + static_cast<size_t>(sl->slot_id) * Q4Plan::VOCAB_SIZE)
                 : nullptr;
-            if (M_b == 1) {
+            if (full_row[b]) {
+                // Keep M_b, taps and ring updates for the rest of this batch.
+                // Only the root is committed for this slot. Ignore every draft.
+                const uint64_t draw=sl->res.generated_ids.size();
+                if(sl->certified_k) {
+                    // k=33..64. Replay the single-row W19 projector *after*
+                    // graph execution. Its scratch is serialized on stream.
+                    // This view borrows the shared state without rebinding k.
+                    w19st::Head one{w19_stoch.state,sl->certified_k};
+                    one.project(x_buf+size_t(tok_off)*2048,1,stream);
+                    one.sample(temps_b[b],sl->sp.top_p,sl->sp.seed,draw,d_vout_b+b*32,stream);
+                } else {
+                    w19_stoch.sample_full(d_lm_full_logits+size_t(tok_off)*Q4Plan::VOCAB_SIZE,
+                        sl->sp.top_k,temps_b[b],sl->sp.top_p,sl->sp.presence_penalty,slot_seen,
+                        sl->sp.seed,draw,d_vout_b+b*32,stream);
+                }
+            } else if (M_b == 1) {
                 if (s_stoch) {
                     gpu_build_dist_top96_k<<<1, 128, 0, stream>>>(
                         lm_top32_dist_ptr() + tok_off * 32, 1, temps_b[b], sl->sp.top_k, sl->sp.top_p,
@@ -18850,25 +19110,38 @@ struct Q4Engine {
 
             int n_acc = 0;
             int32_t bonus_tok = 0;
-            if (M_b == 1) {
+            if (full_row[b]) {
+                bonus_tok=h_pin->vout_b[b][0];
+                if (unsigned(bonus_tok)>=Q4Plan::VOCAB_SIZE)
+                    throw std::runtime_error("invalid full-vocabulary packed sample");
+            } else if (M_b == 1) {
                 bonus_tok = (temps_b[b] > 0.0f) ? h_pin->vout_b[b][0]
                                                 : static_cast<int32_t>(h_pin->top1_p[b] & 0xFFFFFFFFull);
             } else {
                 n_acc = h_pin->vout_b[b][0];
                 bonus_tok = h_pin->vout_b[b][1];
-                if (temps_b[b] > 0.0f && has_phase_temp_cfg()) {
-                    for (int i = 0; i < n_acc; ++i) {
-                        const int32_t tk_i = h_pin->vout_b[b][3 + i];
-                        const bool hit_think_edge = (temp_think >= 0.0f || thermal_kick_temp > 0.0f) &&
-                                                    ((sl->ctx.in_think && tk_i == 248069) || (!sl->ctx.in_think && tk_i == 248068));
-                        const bool hit_code_edge  = (!sl->ctx.in_think && temp_code >= 0.0f) &&
-                                                    (tk_i == 52451 || tk_i == 71093);
-                        if (hit_think_edge || hit_code_edge) {
-                            n_acc = i;
-                            bonus_tok = tk_i;
-                            break;
-                        }
-                    }
+            }
+            // The final emitted token is the anchor for the next step.
+            // Commit its predecessors only, including the old anchor.
+            const int left = std::min(sl->max_tokens - int(sl->res.generated_ids.size()),
+                                      max_ctx - sl->pos - 1);
+            const int packet_limit = int(sizeof(h_pin->vout_b[b]) / sizeof(int32_t)) - 3;
+            if (tp_size == 1 && (left <= 0 || n_acc < 0 || n_acc > K_b || n_acc > packet_limit))
+                throw std::runtime_error("invalid packed TP1 commit bounds");
+            const bool phase_temp = tp_size == 1 ? sl->sp.temperature > 0.f : temps_b[b] > 0.f;
+            const bool stop_think = moe_decode_thinking_only ||
+                (phase_temp && (temp_think >= 0.f || thermal_kick_temp > 0.f ||
+                                (tp_size == 1 && temp_code >= 0.f)));
+            const bool stop_code = phase_temp && !sl->ctx.in_think && temp_code >= 0.f;
+            for (int i = 0; i < n_acc; ++i) {
+                const int32_t token = h_pin->vout_b[b][3 + i];
+                const bool last = tp_size == 1 && (i + 1 >= left || q4_is_eos_tok(token, sl->eos_id));
+                const bool think_edge = stop_think && token == (sl->ctx.in_think ? 248069 : 248068);
+                const bool code_edge = stop_code && (token == 52451 || token == 71093);
+                if (last || think_edge || code_edge) {
+                    n_acc = i;
+                    bonus_tok = token;
+                    break;
                 }
             }
             const int L_commit = n_acc + 1;
@@ -18976,7 +19249,7 @@ struct Q4Engine {
             ENG_CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, &h_pin->tok_ids[0], L_fwd * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
             const bool is_qsa_brk = ((sl->pos + L_fwd) >> 2) > Q4Plan::QSA_GROUP_BUDGET;
             enqueue_target_forward(L_fwd, true, is_qsa_brk, false, drafter.loaded, false, false, sl->sp.lm_mode,
-                                   false, 0, sid, nullptr, 1, 0, sl->pos);
+                                   false, decode_profile(true,0,true), sid, nullptr, 1, 0, sl->pos);
             if (drafter.loaded) {
                 enqueue_drafter_store_ctx_kv(L_fwd, sl->pos, sid, 0);
             }
@@ -18988,8 +19261,11 @@ struct Q4Engine {
             sl->pos += L_fwd;
             sl->dr_ctx_pos = sl->pos;
             if (sid == prefix_cache.active_slot_id) { cur_pos = sl->pos; dr_ctx_pos = sl->pos; }
+            uint8_t* slot_seen = (w19_stoch.state && sl->sp.presence_penalty!=0.f && d_gen_seen)
+                ? d_gen_seen+size_t(sid)*Q4Plan::VOCAB_SIZE : nullptr;
             for (int ni = 0; ni < n_note; ++ni) {
                 const int32_t tnote = kThinkCloseNoteIds[ni];
+                if (slot_seen) q4_mark_seen_tok_k<<<1,1,0,stream>>>(slot_seen,tnote);
                 sl->res.generated_ids.push_back(tnote);
                 sl->history.push_back(tnote);
                 sl->ctx.track_tok(tnote, h_tok_safety_lut, judge_lut_ver, judge_code_strict, want_code_fence_trk);
@@ -18997,6 +19273,7 @@ struct Q4Engine {
                 if (sl->cb) sl->cb(tnote, sl->cb_ctx);
             }
             constexpr int32_t kThinkEndId = 248069;
+            if (slot_seen) q4_mark_seen_tok_k<<<1,1,0,stream>>>(slot_seen,kThinkEndId);
             sl->res.generated_ids.push_back(kThinkEndId);
             sl->history.push_back(kThinkEndId);
             sl->ctx.track_tok(kThinkEndId, h_tok_safety_lut, judge_lut_ver, judge_code_strict, want_code_fence_trk);
@@ -19561,6 +19838,8 @@ struct Q4Engine {
         for (auto& kv : post_commit_graphs) kv.second.destroy();
         for (auto& kv : w16_backbones) kv.second.destroy();
         if (w16_storage) cudaFree(w16_storage);
+        qsa_mirror.destroy();
+        if (qsa_valid_end) cudaFree(qsa_valid_end);
         vmm_kv.destroy();
         for (auto& kv : nvfp4_w_cache) {
             if (kv.second.q) cudaFree(kv.second.q);
@@ -20363,10 +20642,10 @@ static void q4_print_mem_plan(const MemoryPlan& p) {
     const double G = 1024.0 * 1024.0 * 1024.0;
     fprintf(stderr,
         "[q4_preflight] weights=%.2f drafter=%.2f disagg=%.2f kv=%.2f qsa=%.2f "
-        "gdn_state=%.2f gdn_rollback=%.2f scratch=%.2f graph=%.2f misc=%.2f "
+        "gdn_state=%.2f gdn_rollback=%.2f scratch=%.2f graph=%.2f misc=%.2f snapshots=%.2f "
         "TOTAL=%.2f GiB available=%.2f GiB (%s)\n",
         p.weights / G, p.drafter / G, p.disagg / G, p.kv / G, p.qsa / G,
-        p.gdn_state / G, p.gdn_rollback / G, p.scratch / G, p.graph / G, p.misc / G,
+        p.gdn_state / G, p.gdn_rollback / G, p.scratch / G, p.graph / G, p.misc / G, p.snapshot / G,
         p.total / G, p.available / G, p.reason);
 }
 
@@ -20514,6 +20793,15 @@ int main(int argc, char** argv) {
         else if (a == "--unsafe-raw-sam-ecap") eng.unsafe_raw_sam_ecap = true;
         else if (a == "--moe-sam-2bit")     eng.moe_sam_2bit = true;
         else if (a == "--moe-sam-tail-qtip") eng.moe_sam_tail_qtip = true;
+        else if (a == "--moe-decode-topk") {
+            const auto k=next_str();
+            if (k!="8" && k!="12") {
+                fprintf(stderr,"--moe-decode-topk expects 8 or 12\n");
+                return 1;
+            }
+            eng.moe_decode_topk=std::stoi(k);
+        }
+        else if (a == "--moe-decode-thinking-only") eng.moe_decode_thinking_only=true;
         else if (a == "--moe-topk16-eq4") eng.routed_decode.top16 = true;
         else if (a == "--moe-qbr2") {
             eng.routed_decode.file = next_str();
@@ -20661,6 +20949,30 @@ int main(int argc, char** argv) {
                 eng.rsm_force_block ? 1 : 0, eng.conf_dtfork, eng.conf_dtfork_margin, eng.dspark_2pass, eng.dspark_2pass_mode);
     }
 
+    if (eng.moe_decode_thinking_only && eng.moe_decode_topk!=12) {
+        fprintf(stderr,"--moe-decode-thinking-only requires --moe-decode-topk 12\n");
+        return 1;
+    }
+    if (eng.moe_decode_topk==12) {
+        const char* mode=getenv("Q4_TOP12_EQ4");
+        if (const char* p=getenv("Q4_V81_SINGLETON")) {
+            if (strcmp(p,"0") && strcmp(p,"1")) {
+                fprintf(stderr,"Q4_V81_SINGLETON must be 0 or 1\n");
+                return 1;
+            }
+            eng.moe_decode_singleton=(*p=='1');
+        }
+        if (eng.moe_decode_singleton)
+            fprintf(stderr,"[V8.1] RC20 singleton dot enabled for 2..32 verification rows\n");
+        if (eng.tp_size!=1 || eng.routed_decode.enabled() || (mode && strcmp(mode,"2")) ||
+            eng.moe_ecap>0 || eng.moe_async || eng.moe_hero_mipmap>0 || eng.moe_sam_hero_mipmap>0 ||
+            eng.moe_sam_2bit || eng.moe_sam_tail_qtip || eng.vl1_tau>0 || w8c::env("Q4_W11_CHECK")) {
+            fprintf(stderr,"Top-12 Eq.4 requires TP1, Q4_TOP12_EQ4=2 and no alternate MoE policy\n");
+            return 1;
+        }
+        if (eng.max_verify_rows<=0 || eng.max_verify_rows>ENG_MAX_SPEC_M)
+            eng.max_verify_rows=ENG_MAX_SPEC_M;
+    }
     if (eng.tp_size != 1 && eng.tp_size != 2) {
         fprintf(stderr, "FATAL: --tp must be 1 or 2 (got %d)\n", eng.tp_size);
         return 1;
@@ -20768,7 +21080,12 @@ int main(int argc, char** argv) {
         in.gdn_other_depth = ENG_MAX_SPEC_M;
         in.kv_elem_bytes = eng.kv_is_bf16 ? 2 : 1;
         in.gdn_state_bytes = eng.gdn_state_int8 ? 1 : (eng.gdn_state_fp16 ? 2 : 4);
-        const bool want_vmm = !eng.vmm_kv_disabled && eng.max_ctx >= 32768;
+        bool want_vmm = !eng.vmm_kv_disabled;
+        if (const char* e = getenv("Q4_VMM_KV")) want_vmm = (atoi(e) != 0);
+        want_vmm = want_vmm && eng.max_ctx >= 32768;
+        in.qsa_mirror = Q4Engine::w7flag("Q4_RC20_FP8_QSA");
+        if (eng.prefix_cache.enabled)
+            in.snapshot_bytes += Q4PrefixCache::max_archive_bytes();
         in.vmm_kv = want_vmm;
         const MemoryPlan plan = compute_memory_plan(in);
         q4_print_mem_plan(plan);
@@ -20794,6 +21111,20 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (eng.moe_decode_topk==12) {
+        for (int i=0;i<Q4Plan::NUM_LAYERS;++i) {
+            const auto& ly=eng.target.layers[i];
+            auto valid=[](int k) { return k>=5 && k<=7; };
+            if (ly.skip_routed_moe || !ly.use_w13_qtip || !ly.use_w2_qtip ||
+                !ly.sh_w13_qtip_q || !ly.sh_w2_qtip_q ||
+                !valid(ly.qtip_w13_bits_x2) || !valid(ly.qtip_w2_bits_x2)) {
+                fprintf(stderr,"Top-12 Eq.4 requires routed and shared K5..K7 QTIP at layer %d\n",i);
+                return 1;
+            }
+        }
+        fprintf(stderr,"[V8.1] Top-8 prefill, Top-12 Eq.4 decode (%s), packed ordered reduction\n",
+                eng.moe_decode_thinking_only ? "thinking only" : "full");
+    }
     if (eng.routed_decode.enabled()) {
         if (eng.tp_size != 1 || eng.dims().moe_inter != qbr2::I || Q4Plan::TOP_K != 8) {
             fprintf(stderr, "Experimental MoE requires TP=1, intermediate=512, base top-k=8\n");

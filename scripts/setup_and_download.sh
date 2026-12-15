@@ -13,7 +13,14 @@ hf download RadixArk/Qwen4-35B-A3B-NVFP4 --revision "$rev" "${dest[@]}"
 if [[ $sidecar_repo != none ]]; then
   mkdir -p "$cal"
   mapfile -t files < <(awk '{print $2}' "$repo/SHA256SUMS.sidecars")
-  hf download "$sidecar_repo" "${files[@]}" --local-dir "$cal"
+  sidecar_revision=()
+  if [[ $sidecar_repo == ALDRISE/Qwen4-35B-A3B-ALDRISE-SM121 ]]; then
+    sidecar_revision=(--revision c3ec3195aad055550da53d7508ea34936b79fd0b)
+  else
+    [[ ${V8_SIDECAR_REVISION:-} =~ ^[0-9a-f]{40}$ ]] || { echo "Set V8_SIDECAR_REVISION to the mirror commit." >&2; exit 1; }
+    sidecar_revision=(--revision "$V8_SIDECAR_REVISION")
+  fi
+  hf download "$sidecar_repo" "${files[@]}" "${sidecar_revision[@]}" --local-dir "$cal"
   (cd "$cal" && sha256sum --strict -c "$repo/SHA256SUMS.sidecars")
 else
   echo "Install the V8 sidecars in $cal as described in scripts/download_v8_sidecars.md."

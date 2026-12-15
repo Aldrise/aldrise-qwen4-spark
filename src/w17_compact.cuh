@@ -111,11 +111,11 @@ struct Counts {
     int steps, total;
 };
 
-// One warp checks each live row has exactly eight distinct, valid IDs.
+// One warp checks each live row has exactly K distinct, valid IDs.
 // Cross-check the bucket count against an independent bitmap on audit runs.
 // The stream serializes successive updates. No per-layer host synchronization.
 __global__ void w17_count_k(Counts* stat,const int* count,const int* ids,
-        int layer,int m,int expected,bool measured,bool audit) {
+        int layer,int m,int expected,bool measured,bool audit,int K=8) {
     const int t=threadIdx.x;
     const int u=*count;
     if(audit && measured) {
@@ -123,8 +123,8 @@ __global__ void w17_count_k(Counts* stat,const int* count,const int* ids,
         int valid=0;
         if(t<m) {
             #pragma unroll
-            for(int i=0;i<8;++i) {
-                unsigned id=ids[t*8+i];
+            for(int i=0;i<K;++i) {
+                unsigned id=ids[t*K+i];
                 #pragma unroll
                 for(int b=0;b<8;++b) bits[b]|=(id>>5)==unsigned(b)?1u<<(id&31):0u;
             }
@@ -134,8 +134,8 @@ __global__ void w17_count_k(Counts* stat,const int* count,const int* ids,
         int seen=0;
         #pragma unroll
         for(int b=0;b<8;++b) seen+=__popc(__reduce_or_sync(0xffffffffu,bits[b]));
-        const int full=__popc(__ballot_sync(0xffffffffu,valid==8));
-        if(full!=expected || seen!=u || (valid!=0 && valid!=8)) asm volatile("trap;");
+        const int full=__popc(__ballot_sync(0xffffffffu,valid==K));
+        if(full!=expected || seen!=u || (valid!=0 && valid!=K)) asm volatile("trap;");
     }
     if(!t) {
         stat->all[layer]+=u;

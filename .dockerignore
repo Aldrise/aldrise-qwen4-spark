@@ -2,11 +2,6 @@
 !Makefile
 !src/
 !src/**
-!profiles/
-!profiles/leaderboard/
-!profiles/leaderboard/Makefile
-!profiles/leaderboard/src/
-!profiles/leaderboard/src/**
 **/*.bin
 **/*.safetensors
 **/*.ssam3

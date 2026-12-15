@@ -220,7 +220,7 @@ struct alignas(16) BatchPackMeta {
     int32_t pos_base[ENG_MAX_BATCH];      // KV/QSA position base for stream b
     int32_t pend_L[ENG_MAX_BATCH];        // pending lazy GDN commit length (0 = already committed)
     int32_t pend_parity[ENG_MAX_BATCH];   // current GDN stash write parity for stream b
-    int32_t pad[2];
+    unsigned long long think_mask;        // one bit per packed stream, updated before graph replay
 };
 
 struct DrHeadMeta {
@@ -8471,6 +8471,7 @@ __global__ void moe_router_topk_warp_k(
 }
 
 // Parallel 256-Thread Shared-Memory Histogram + Heavy-First Bucket Builder (512x less work on M=512 prefill!)
+template<int Pitch=8>
 __global__ void moe_build_buckets_dyn_k(
     const int32_t* __restrict__ topk_ids,
     const float* __restrict__ topk_wts,
@@ -8485,7 +8486,8 @@ __global__ void moe_build_buckets_dyn_k(
 ) {
     const int tid = threadIdx.x; // 0..255 (1 thread per expert!)
     const int wid = tid >> 5, lane = tid & 31;
-    const int total = M * 8;
+    static_assert(Pitch == 8 || Pitch == 12);
+    const int total = M * Pitch;
 
     __shared__ int s_cnt[256];
     __shared__ int s_off[256];
@@ -8549,6 +8551,7 @@ __global__ void moe_build_buckets_dyn_k(
     if (tid == 255) {
         const int na = a_base + a_scan;
         *num_active_out = na;
+        if constexpr (Pitch==12) num_active_out[1] = c_base + c_scan;
         s_nact = na;
     }
     if (act) s_act_ids[my_pos] = static_cast<uint16_t>(tid);
@@ -8600,28 +8603,19 @@ __global__ void moe_build_buckets_dyn_k(
         const int base = i4 << 2;
         if (static_cast<uint32_t>(e4.x) < 256u) {
             const int dst = atomicAdd(&s_off[e4.x], 1);
-            exp_toks[dst] = base >> 3; exp_slots[dst] = base & 7; exp_wts[dst] = w4.x;
+            exp_toks[dst] = base / Pitch; exp_slots[dst] = base - (base / Pitch)*8; exp_wts[dst] = w4.x;
         }
         if (static_cast<uint32_t>(e4.y) < 256u) {
             const int dst = atomicAdd(&s_off[e4.y], 1);
-            exp_toks[dst] = (base + 1) >> 3; exp_slots[dst] = (base + 1) & 7; exp_wts[dst] = w4.y;
+            exp_toks[dst] = base / Pitch; exp_slots[dst] = (base + 1) - (base / Pitch)*8; exp_wts[dst] = w4.y;
         }
         if (static_cast<uint32_t>(e4.z) < 256u) {
             const int dst = atomicAdd(&s_off[e4.z], 1);
-            exp_toks[dst] = (base + 2) >> 3; exp_slots[dst] = (base + 2) & 7; exp_wts[dst] = w4.z;
+            exp_toks[dst] = base / Pitch; exp_slots[dst] = (base + 2) - (base / Pitch)*8; exp_wts[dst] = w4.z;
         }
         if (static_cast<uint32_t>(e4.w) < 256u) {
             const int dst = atomicAdd(&s_off[e4.w], 1);
-            exp_toks[dst] = (base + 3) >> 3; exp_slots[dst] = (base + 3) & 7; exp_wts[dst] = w4.w;
-        }
-    }
-    for (int i = (total4 << 2) + tid; i < total; i += 256) {
-        const int e = topk_ids[i];
-        if (static_cast<uint32_t>(e) < 256u) {
-            const int dst = atomicAdd(&s_off[e], 1);
-            exp_toks[dst]  = i >> 3;
-            exp_slots[dst] = i & 7;
-            exp_wts[dst]   = topk_wts[i];
+            exp_toks[dst] = base / Pitch; exp_slots[dst] = (base + 3) - (base / Pitch)*8; exp_wts[dst] = w4.w;
         }
     }
 }
@@ -14491,13 +14485,30 @@ __global__ void gpu_prep_verify_ids_k(int32_t anchor, const int32_t* __restrict_
     }
 }
 
+// Packed TP1. Higher finite score wins, then lower token ID. ±0 tie.
+// Inverting the ID makes the key unique, even for a constant logit row.
+__device__ __forceinline__ uint64_t packed32_key(float value, int32_t id) {
+    uint32_t bits = __float_as_uint(value);
+    if ((bits & 0x7fffffffu) == 0) bits = 0;
+    const uint32_t ord = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+    return (uint64_t(ord) << 32) | ~uint32_t(id);
+}
+
+// Rank is one-based within the current prefix. Return its next radix byte
+// and the residual rank within that byte for the next iteration.
+__device__ __forceinline__ int packed32_byte(const int* histogram, int& rank) {
+    int byte = 255;
+    while (byte > 0 && rank > histogram[byte]) rank -= histogram[byte--];
+    return byte;
+}
+
 // Exact 1-CTA-per-position Histogram Top-R_cand Extractor (512 threads + 2-pass single-scan -> 2x faster!)
 __global__ void lm_head_extract_top_cands_k(
     const float* __restrict__ logits,              // [M, V_r]
     const unsigned long long* __restrict__ top1_p, // [M]
     float* __restrict__ out_vals,                  // [M, R_cand]
     int32_t* __restrict__ out_ids,                 // [M, R_cand]
-    int V_r, int vocab_off, int R_cand
+    int V_r, int vocab_off, int R_cand, bool packed_tp1 = false
 ) {
     const int m = blockIdx.x;
     const int tid = threadIdx.x; // 0..511
@@ -14543,26 +14554,59 @@ __global__ void lm_head_extract_top_cands_k(
             acc += s_hist[b];
             if (acc >= R_cand) { bc = b; break; }
         }
-        s_bcut = bc;
+        // Bin 255 is implicit. With fewer than 32 scores above it the
+        // entire remaining vocabulary lands in the uncounted last bin.
+        s_bcut = packed_tp1 && (bc == 255 || s_hist[bc] > 256) ? -1 : bc;
     }
     __syncthreads();
     const int b_cut = s_bcut;
 
-    // Pass 2 (SINGLE PASS!): collect (< b_cut) into s_vals and (== b_cut) into s_eq_vals simultaneously!
-    for (int i = tid; i < V4; i += 512) {
-        float4 v4 = row4[i];
-        float vs[4] = {v4.x, v4.y, v4.z, v4.w};
-        #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            float v = vs[k];
-            float d = max_v - v;
-            int b = (d <= 0.0f) ? 0 : ((d >= 31.875f) ? 255 : static_cast<int>(d * 8.0f));
-            if (b < b_cut) {
-                int pos = atomicAdd(&s_cnt, 1);
-                if (pos < 512) { s_vals[pos] = v; s_ids[pos] = vocab_off + i * 4 + k; }
-            } else if (b == b_cut && s_eq_cnt < 256) {
-                int pos = atomicAdd(&s_eq_cnt, 1);
-                if (pos < 256) { s_eq_vals[pos] = v; s_eq_ids[pos] = vocab_off + i * 4 + k; }
+    if (b_cut < 0) {
+        // Rare overflow. Select the exact 32nd key using the existing CTA
+        // histogram. All threads follow the same branch and shared barriers.
+        uint64_t prefix = 0, mask = 0;
+        int remaining = 32;
+        #pragma unroll 1
+        for (int shift = 56; shift >= 0; shift -= 8) {
+            if (tid < 256) s_hist[tid] = 0;
+            __syncthreads();
+            for (int i = tid; i < V_r; i += 512) {
+                const uint64_t key = packed32_key(row[i], i);
+                if ((key & mask) == prefix) atomicAdd(&s_hist[(key >> shift) & 255u], 1);
+            }
+            __syncthreads();
+            if (tid == 0) s_bcut = packed32_byte(s_hist, remaining);
+            __syncthreads();
+            prefix |= uint64_t(s_bcut) << shift;
+            mask |= uint64_t(255) << shift;
+        }
+        // Exactly 32 keys survive. Their atomic arrival order cannot affect
+        // the rank comparison below. No extra global workspace or host sync.
+        for (int i = tid; i < V_r; i += 512) {
+            const float value = row[i];
+            if (packed32_key(value, i) >= prefix) {
+                const int pos = atomicAdd(&s_cnt, 1);
+                s_vals[pos] = value;
+                s_ids[pos] = i;
+            }
+        }
+    } else {
+        // Pass 2 (SINGLE PASS!): collect (< b_cut) into s_vals and (== b_cut) into s_eq_vals simultaneously!
+        for (int i = tid; i < V4; i += 512) {
+            float4 v4 = row4[i];
+            float vs[4] = {v4.x, v4.y, v4.z, v4.w};
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float v = vs[k];
+                float d = max_v - v;
+                int b = (d <= 0.0f) ? 0 : ((d >= 31.875f) ? 255 : static_cast<int>(d * 8.0f));
+                if (b < b_cut) {
+                    int pos = atomicAdd(&s_cnt, 1);
+                    if (pos < 512) { s_vals[pos] = v; s_ids[pos] = vocab_off + i * 4 + k; }
+                } else if (b == b_cut && (packed_tp1 || s_eq_cnt < 256)) {
+                    int pos = atomicAdd(&s_eq_cnt, 1);
+                    if (pos < 256) { s_eq_vals[pos] = v; s_eq_ids[pos] = vocab_off + i * 4 + k; }
+                }
             }
         }
     }
@@ -14583,7 +14627,8 @@ __global__ void lm_head_extract_top_cands_k(
         int rnk = 0;
         for (int j = 0; j < n_col; ++j) {
             float ov = s_vals[j];
-            if (ov > mv || (ov == mv && s_ids[j] < mi)) rnk++;
+            if (packed_tp1 ? (packed32_key(ov, s_ids[j]) > packed32_key(mv, mi))
+                           : (ov > mv || (ov == mv && s_ids[j] < mi))) rnk++;
         }
         if (rnk < R_cand) {
             out_vals[m * R_cand + rnk] = mv;

@@ -6,51 +6,25 @@
 #include <cstdio>
 #include <cstdlib>
 namespace w32 {
-// Fixed for the process lifetime, including graph capture and replay.
-inline int mode() {
-    static const int value=[](){
-        const char* p=std::getenv("Q4_TOP12_EQ4");
-        if (!p) return 0;
-        if (*p<'0' || *p>'2' || p[1]) {
-            std::fprintf(stderr,"Q4_TOP12_EQ4 expects 0 (stock), 1 (planes) or 2 (packed).\n");
-            std::abort();
-        }
-        return int(*p-'0');
-    }();
-    return value;
-}
-// Immutable per process. Changing theta changes the speculative target.
-inline float verify_theta() {
-    static const float theta=[](){
-        const char* p=std::getenv("Q4_RC20_THETA");
-        if (!p) return 0.f;
-        char* end=nullptr;
-        const float value=std::strtof(p,&end);
-        if (end==p || *end || !(value>=0.f && value<=1.f)) {
-            std::fprintf(stderr,"Q4_RC20_THETA expects 0 (always Top-12) or a threshold in (0,1].\n");
-            std::abort();
-        }
-        return value;
-    }();
-    return theta;
-}
 constexpr unsigned ALL = 0xffffffffu;
 
 // Launch one CTA of max(8,M) warps. One warp ranks each row of the
 // physical [M,272] tensor. No expert appears twice in one finite row,
 // so the complete inverted index fits in 256 shared uint32 masks.
-template<bool Dynamic=false>
+// Beyond 32 rows use one warp per row and build the bucket index
+// separately. In mixed batches each slot supplies its own phase bit.
+template<bool RankOnly=false>
 __global__ void __launch_bounds__(1024) route12(
     const float* __restrict__ router, int* __restrict__ ids, float* __restrict__ wts,
     float* __restrict__ gate, int* __restrict__ active, int* __restrict__ offsets,
     int* __restrict__ nactive, int* __restrict__ counts, int* __restrict__ toks,
     int* __restrict__ slots, float* __restrict__ weights, int M,
-    const int* __restrict__ src_row=nullptr, float theta=0.f,
-    int* __restrict__ nassign=nullptr, int* __restrict__ trace=nullptr) {
-    const int tid=threadIdx.x, m=tid>>5, lane=tid&31;
+    const int* __restrict__ src_row=nullptr,
+    const unsigned long long* __restrict__ think_mask=nullptr, int rows_per_slot=1) {
+    const int tid=threadIdx.x, m=(RankOnly ? blockIdx.x*blockDim.x : 0)/32+(tid>>5), lane=tid&31;
     __shared__ unsigned mask[256];
     __shared__ int scan[8], base[256];
-    if (tid<256) mask[tid]=0;
+    if (!RankOnly && tid<256) mask[tid]=0;
     int chosen=0;
     float prob=0.f;
     int keff=12;
@@ -63,23 +37,10 @@ __global__ void __launch_bounds__(1024) route12(
         float x[8];
         #pragma unroll
         for (int i=0;i<8;i++) x[i]=r[lane+32*i];
-        // Wave 34 mass gate uses the full 256-way denominator. The
-        // shared gate at offset 256 is independent of routed probabilities.
-        float all_mass=0.f;
-        if constexpr (Dynamic) {
-            float mx=-CUDART_INF_F;
-            #pragma unroll
-            for (int i=0;i<8;++i) mx=fmaxf(mx,x[i]);
-            #pragma unroll
-            for (int off=16;off;off>>=1) mx=fmaxf(mx,__shfl_xor_sync(ALL,mx,off));
-            #pragma unroll
-            for (int i=0;i<8;++i) all_mass+=expf(x[i]-mx);
-            #pragma unroll
-            for (int off=16;off;off>>=1) all_mass+=__shfl_xor_sync(ALL,all_mass,off);
-        }
+        if (think_mask && !((*think_mask >> (m/rows_per_slot)) & 1ull)) keff=8;
         float vmax=0.f, s8=0.f;
         #pragma unroll 1
-        for (int k=0;k<12;k++) {
+        for (int k=0;k<keff;k++) {
             float v=-CUDART_INF_F;
             int id=256;
             #pragma unroll
@@ -96,21 +57,18 @@ __global__ void __launch_bounds__(1024) route12(
             float p=expf(v-vmax);
             if (k<8) s8+=p;
             if (k==lane){ chosen=winner; prob=p; }
-            if constexpr (Dynamic) {
-                // Every lane sees the same mass and exits together.
-                if (k==7 && s8/all_mass>=theta) { keff=8; break; }
-            }
             #pragma unroll
             for(int i=0;i<8;i++) if(lane+32*i==winner) x[i]=-CUDART_INF_F;
         }
         if (lane<keff) {
-            atomicOr(mask+chosen,1u<<m);
+            if constexpr (!RankOnly) atomicOr(mask+chosen,1u<<m);
             prob/=s8;
             ids[12*m+lane]=chosen; wts[12*m+lane]=prob;
         } else if (lane<12) {
             ids[12*m+lane]=-1; wts[12*m+lane]=0.f;
         }
     }
+    if constexpr (RankOnly) return;
     __syncthreads();
     // Scan three integer fields jointly, 10 bits per field. Low field
     // counts slots (<=384), middle counts active experts (<=256), high
@@ -139,12 +97,7 @@ __global__ void __launch_bounds__(1024) route12(
         if(lane==7) {
             const int active_count=(p>>10)&1023;
             *nactive=active_count;
-            if constexpr (Dynamic) {
-                const int live=p&1023;
-                *nassign=live;
-                // Existing optional Q4_VERIFY_TRACE, one word per layer.
-                if (trace) *trace=active_count | (M<<10) | (((12*M-live)/4)<<16);
-            }
+            nactive[1]=p&1023; // live assignments for mixed-batch Hadamard
         }
     }
     __syncthreads();

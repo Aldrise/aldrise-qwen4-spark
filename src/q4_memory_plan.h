@@ -31,6 +31,9 @@ static inline uint64_t read_proc_mem_available_bytes(const char* path = "/proc/m
     return kb * 1024ull;
 }
 
+// Keep the mirror independent of request concurrency. Larger prefixes use BF16.
+inline constexpr int QSA_MIRROR_ROWS = 320 * 1024;
+
 struct MemoryPlanInputs {
     uint64_t weight_bytes = 0;
     uint64_t drafter_bytes = 0;
@@ -45,6 +48,7 @@ struct MemoryPlanInputs {
     int  kv_elem_bytes = 1;             // FP8 KV = 1, BF16 = 2
     int  gdn_state_bytes = 4;           // FP32 = 4, FP16 = 2, INT8 = 1
     bool qsa_k_bf16 = false;
+    bool qsa_mirror = false;
     bool vmm_kv = true;                 // VMM elastic KV allocates lazily
     bool gdn_asym = true;               // 192-row slot 0 + narrow other slots
     int  gdn_other_depth = 16;
@@ -124,6 +128,19 @@ static inline MemoryPlan compute_memory_plan(const MemoryPlanInputs& in) {
     const uint64_t qsa_group = in.qsa_k_bf16 ? 256ull : 72ull;
     ok &= q4_mp_mul((ctx + 3) / 4, al, u);
     ok &= q4_mp_mul(u, B * qsa_group, p.qsa);
+
+    // Charge one long stream alongside the other VMM slot floors in either
+    // precision. Without VMM the full capacity is already budgeted above.
+    ok &= q4_mp_mul(ctx - kv_tokens, 2ull * al * Q4Plan::ATTN_KV_DIM, u);
+    ok &= q4_mp_mul(u, static_cast<uint64_t>(in.kv_elem_bytes), u);
+    ok &= q4_mp_add(p.kv, u);
+    if (in.qsa_mirror) {
+        // The private mirror survives a transition to a longer BF16 prefix.
+        const uint64_t rows = ctx < QSA_MIRROR_ROWS ? ctx : QSA_MIRROR_ROWS;
+        ok &= q4_mp_mul(rows, 2ull * al * Q4Plan::ATTN_KV_DIM, u);
+        ok &= q4_mp_add(p.qsa, u);
+        ok &= q4_mp_add(p.qsa, al * sizeof(int));
+    }
 
     // GDN recurrent state (30 layers).
     ok &= q4_mp_mul(gl * Q4Plan::GDN_HV * 128ull * 128ull, B * static_cast<uint64_t>(in.gdn_state_bytes), p.gdn_state);

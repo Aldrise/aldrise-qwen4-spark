@@ -8,8 +8,12 @@ namespace q4_eng {
 // consume this scratch, and only on an uninterrupted step of the same request.
 __global__ void w16_prepare_k(const int* base, int committed, const int* vout,
                               int mask, int* dr_pos, int* ids) {
-    if (!threadIdx.x) *dr_pos=*base+committed;
-    if (threadIdx.x<24) ids[threadIdx.x]=threadIdx.x ? mask : vout[1];
+    if (!threadIdx.x) {
+        *dr_pos=*base+committed;
+        // A phase change can shorten the accepted prefix on the host.
+        // Then the new anchor is the first uncommitted verified token.
+        ids[0]=(committed<=vout[0]) ? vout[2+committed] : vout[1];
+    } else if (threadIdx.x<24) ids[threadIdx.x]=mask;
 }
 
 namespace w16p {

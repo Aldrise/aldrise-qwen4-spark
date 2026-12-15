@@ -19,6 +19,8 @@ struct Head {
     void propose16(const int* ids,const double* probs,const int* lens,int* drafts,
                    int* parent,int* depth,uint64_t* mask,int* fork_slot,int* branch,float* reach,
                    uint64_t seed,uint64_t draw,cudaStream_t stream);
+    void sample_full(const float* logits,int top_k,double t,double p,float penalty,
+                     const uint8_t* seen,uint64_t seed,uint64_t draw,int* token,cudaStream_t stream);
     void sample(double t,double p,uint64_t seed,uint64_t draw,int* token,cudaStream_t stream);
     void verify(int m,const int* drafts,const int* parent,double t,double p,
                 const uint64_t* seed,const uint64_t* draw,int* packet,int* path,cudaStream_t stream,bool leviathan=false);

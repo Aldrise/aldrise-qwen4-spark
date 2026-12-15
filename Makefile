@@ -23,7 +23,7 @@ $(BUILD_DIR)/q4_weight_loader.o: src/q4_weight_loader.cpp src/q4_weight_loader.h
 $(BUILD_DIR)/w17_span.o: NVCC += --use_fast_math
 W17_OBJECTS = $(BUILD_DIR)/w19_stoch.o $(BUILD_DIR)/w17_cs.o $(BUILD_DIR)/w17_span.o
 $(BUILD_DIR)/w%.o: src/w%.cu | $(BUILD_DIR)
-	$(NVCC) -std=c++17 -Isrc -O3 -lineinfo -Xptxas=-v -gencode arch=$(COMPUTE_ARCH),code=$(SM_ARCH) $(DEPFLAGS) -MF $(@:.o=.d) -c $< -o $@
+	$(NVCC) -std=c++17 -Isrc -O3 -Xptxas=-v -gencode arch=$(COMPUTE_ARCH),code=$(SM_ARCH) $(DEPFLAGS) -MF $(@:.o=.d) -c $< -o $@
 
 $(BUILD_DIR)/q4_engine.o: src/q4_engine.cu | $(BUILD_DIR)
 	$(NVCC) --Ofast-compile=0 --split-compile 1 --threads 1 -O3 -Xptxas=-v,--register-usage-level=3 -gencode arch=$(COMPUTE_ARCH),code=$(SM_ARCH) -std=c++17 --use_fast_math \
@@ -51,9 +51,3 @@ clean:
 -include $(wildcard $(BUILD_DIR)/*.d)
 
 .PHONY: all rdma clean
-
-# Optional BF16-KV + Top-12 Eq. 4 precision verifier (isolated headers/intermediates).
-.PHONY: precision leaderboard
-precision:
-	$(MAKE) -C modes/precision BUILD_DIR="$(abspath $(BUILD_DIR))/precision"
-leaderboard: precision

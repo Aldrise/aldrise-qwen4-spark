@@ -1336,13 +1336,17 @@ __global__ void w11_shared_scale_k(
 
 inline void w11_shared(DynLtFp8& lt, const __nv_fp8_e4m3* w13, const __nv_fp8_e4m3* w2,
     const __nv_fp8_e4m3* x, const float* g, __nv_bfloat16* gu, __nv_fp8_e4m3* act,
-    __nv_bfloat16* down, __nv_bfloat16* y, int M, int slab, float a, float b, cudaStream_t st) {
+    __nv_bfloat16* down, __nv_bfloat16* y, int M, int slab, float a, float b,
+    cudaStream_t st, bool defer_gate=false) {
     for (int row=0;row<M;row+=slab) {
         const int m=std::min(M-row,slab);
         lt.run(w13,x+2048*row,gu,m,1024,2048,a,st);
         w11_shared_gate_k<<<m/4,256,0,st>>>(gu,act,m,512);
-        lt.run(w2,act,down,m,2048,512,b,st);
-        w11_shared_scale_k<<<m,256,0,st>>>(down,g+row,y+2048*row,m);
+        // When the paired S2 fold consumes the scale, save the raw BF16
+        // output at its final slot. Keep the GEMM shape and slab unchanged.
+        auto* dst=y+2048*row;
+        lt.run(w2,act,defer_gate ? dst : down,m,2048,512,b,st);
+        if (!defer_gate) w11_shared_scale_k<<<m,256,0,st>>>(down,g+row,dst,m);
     }
 }
 
@@ -1355,10 +1359,10 @@ __global__ void q4_moe_inter_had64_prerot_k(
     __half2* __restrict__ inter_had_h2,      // [M * 8, inter_dim / 2] __half2 (scaled by 1 / (amax/256))
     float* __restrict__ inter_amax,          // [M * 8] FP32 row amax
     int N_rows,
-    int inter_dim = 512
+    int inter_dim = 512, const int* live_rows = nullptr
 ) {
     const int row = blockIdx.x;
-    if (row >= N_rows) return;
+    if (row >= N_rows || (live_rows && row >= *live_rows)) return;
     const int tid  = threadIdx.x; // 0..255
     const int wid  = tid >> 5;    // 0..7
     const int lane = tid & 31;

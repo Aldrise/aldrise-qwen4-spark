@@ -4464,7 +4464,7 @@ w11_pf128_s1_k(
     }
 }
 
-template <bool QUEUE, bool STRIPS=false, int GROUP=4, bool COLD=false>
+template <bool QUEUE, bool STRIPS=false, int GROUP=4, bool COLD=false, bool PER_SLOT=false, bool TILED=false, bool PAIR_SUM=false>
 __global__ void __launch_bounds__(256, 2)
 w11_pf128_s2_k(
     const uint32_t* __restrict__ inter_q4,
@@ -4476,7 +4476,8 @@ w11_pf128_s2_k(
     const int32_t* __restrict__ exp_toks,
     const float* __restrict__ exp_wts,
     __nv_bfloat16* __restrict__ out_bf16,
-    int* __restrict__ counter, int slots, int pitch=0
+    int* __restrict__ counter, int slots, int pitch=0,
+    const int32_t* __restrict__ exp_slots=nullptr, int first=0, int lg=0
 ) {
     constexpr int N_BLKS = 32, S = 4;
     constexpr int M_TILE = 128;
@@ -4494,10 +4495,20 @@ w11_pf128_s2_k(
     do {
     // Retain the same alternating traversal for each output stripe.
     static_assert(GROUP==2 || GROUP==4 || GROUP==8);
-    const int stripe = (job/GROUP)/slots;
-    const int col = stripe*GROUP + job%GROUP;
-    const int y = job/GROUP-stripe*slots;
-    const int idx = (stripe&1) ? slots-1-y : y;
+    int col, idx;
+    if constexpr (TILED) {
+        static_assert(!QUEUE && PER_SLOT && STRIPS);
+        // One launch per contiguous range of 2^lg output tiles. Alternate
+        // expert traversal to reuse the most recent S1 input rows in L2.
+        col = first + (job & ((1<<lg)-1));
+        const int y = job >> lg;
+        idx = ((first>>lg)&1) ? slots-1-y : y;
+    } else {
+        const int stripe = (job/GROUP)/slots;
+        col = stripe*GROUP + job%GROUP;
+        const int y = job/GROUP-stripe*slots;
+        idx = (stripe&1) ? slots-1-y : y;
+    }
     const int4 tile = plan[idx];
     const int e = tile.x, off_base = tile.y, nc = tile.z;
     if constexpr (QUEUE) {
@@ -4553,7 +4564,15 @@ w11_pf128_s2_k(
     for (int i=0; i<S-1; ++i) issue(i,i);
     for (int t = tid; t < M_TILE; t += 256) {
         const int o = off_base + t;
-        s_toks[t] = (t < nc) ? eng_ld_cg_i32(exp_toks + o) : 0;
+        int row = (t < nc) ? eng_ld_cg_i32(exp_toks + o) : 0;
+        // The W7 scatter is free to permute rows inside an expert bucket.
+        // Recover the original (token, rank) before writing BF16 rows.
+        if constexpr (PER_SLOT) {
+            if (t < nc) row = 8*row + eng_ld_cg_i32(exp_slots + o);
+            // 8*M offsets for the expanded plane become 4*M here.
+            if constexpr (PAIR_SUM) row >>= 1;
+        }
+        s_toks[t] = row;
         s_wts[t] = (t < nc) ? eng_ld_cg_f32(exp_wts + o) * ws2 : 0.0f;
     }
     #pragma unroll
@@ -4638,7 +4657,19 @@ w11_pf128_s2_k(
             if (ci < nc) {
                 const uint4 v = slot[get];
                 auto* out = out_bf16 + int64_t(s_toks[ci])*2048 + h_blk*32 + t4*8;
-                if constexpr (KEEP_Y) {
+                if constexpr (TILED) {
+                    auto* dst = out_bf16 + (int64_t(s_toks[ci])<<(7+lg))
+                              + h_blk*32 - first*128 + t4*8;
+                    if constexpr (PAIR_SUM) {
+                        asm volatile("red.global.L2::cache_hint.add.noftz.v4.bf16x2 [%0], {%1, %2, %3, %4}, %5;"
+                            :: "l"(dst),"r"(v.x),"r"(v.y),"r"(v.z),"r"(v.w),"l"(hot) : "memory");
+                    } else {
+                        asm volatile("st.global.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
+                            :: "l"(dst),"r"(v.x),"r"(v.y),"r"(v.z),"r"(v.w),"l"(hot) : "memory");
+                    }
+                } else if constexpr (PER_SLOT) {
+                    *reinterpret_cast<uint4*>(out) = v;
+                } else if constexpr (KEEP_Y) {
                     asm volatile("red.global.L2::cache_hint.add.noftz.v4.bf16x2 [%0], {%1, %2, %3, %4}, %5;"
                                  :: "l"(out), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "l"(hot) : "memory");
                 } else asm volatile("red.global.add.noftz.v4.bf16x2 [%0], {%1, %2, %3, %4};"
@@ -4653,6 +4684,160 @@ w11_pf128_s2_k(
         __syncthreads();
     } else break;
     } while (job<16*slots);
+}
+
+
+// At most two routes update each zero-initialized BF16 cell. The first
+// addition to +0 preserves any finite BF16 contribution exactly, and the
+// second is commutative. Missing routes leave a zero contribution. Fold
+// adjacent rank pairs in a fixed order in FP32, including the shared term.
+// Each thread clears the same vectors it consumed before reusing the tile.
+template<int PLANES>
+__global__ void rc17_add_pairs_k(uint4* __restrict__ pairs,
+        uint4* __restrict__ y, int first, int M, int lg, bool last) {
+    const int t = blockIdx.x*256 + threadIdx.x;
+    const int m = t >> (4+lg);
+    if (m >= M) return;
+    const int width = 16<<lg;
+    const int col = t & (width-1);
+    auto* out = y + m*256 + first*16 + col;
+    uint4 sum[PLANES*4];
+    #pragma unroll
+    for (int i=0; i<PLANES*4; ++i)
+        sum[i] = pairs[((m+(i/4)*M)*4 + i%4)*width + col];
+    if (first+(1<<lg)<16) {
+        unsigned long long hot;
+        asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(hot));
+        #pragma unroll
+        for (int i=0; i<PLANES*4; ++i) {
+            auto* dst = pairs + ((m+(i/4)*M)*4 + i%4)*width + col;
+            asm volatile("st.global.L2::cache_hint.v4.u32 [%0], {%2,%2,%2,%2}, %1;"
+                :: "l"(dst),"l"(hot),"r"(0u) : "memory");
+        }
+    }
+    if (last && m!=M-1) return;
+    const uint4 seed = *out;
+    uint4 result;
+    #pragma unroll
+    for (int j=0; j<4; ++j) {
+        auto a = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(&seed)[j]);
+        #pragma unroll
+        for (int i=0; i<PLANES*4; ++i) {
+            const auto b = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(&sum[i])[j]);
+            a.x += b.x;
+            a.y += b.y;
+        }
+        reinterpret_cast<__nv_bfloat162*>(&result)[j] = __floats2bfloat162_rn(a.x,a.y);
+    }
+    *out = result;
+}
+
+inline void rc17_s2_pairs(const uint32_t* iq, const uint32_t* is, const uint4* wq,
+        const uint16_t* ws, const float* wt, int* hist, const int* counts, const int* tok,
+        const int* rank, const float* weights, __nv_bfloat16* buf, int M,
+        __nv_bfloat16* y, int width, cudaStream_t stream, bool expanded=false, bool last=false) {
+    const int rows = expanded ? 2*M : M;
+    const int slots = rows/16+256;
+    int4* plan = reinterpret_cast<int4*>(hist+((rows+127)/128)*256);
+    const int lg = width==128 ? 0 : width==256 ? 1 : width==512 ? 2 : width==1024 ? 3 : 4;
+    ENG_CUDA_CHECK(cudaMemsetAsync(buf,0,size_t(rows)*4*width*sizeof(*buf),stream));
+    w10_s2_plan_k<<<1,256,0,stream>>>(hist,counts,plan,rows,slots);
+    auto* sums = reinterpret_cast<uint4*>(buf);
+    auto* out = reinterpret_cast<uint4*>(y);
+    for (int first=0; first<16; first+=1<<lg) {
+        w11_pf128_s2_k<false,true,4,true,true,true,true><<<(slots<<lg),256,0,stream>>>(
+            iq,is,wq,ws,wt,plan,tok,weights,buf,nullptr,slots,8*rows,rank,first,lg);
+        const int n = ((M<<lg)+15)/16;
+        if (expanded)
+            rc17_add_pairs_k<2><<<n,256,0,stream>>>(sums,out,first,M,lg,last);
+        else
+            rc17_add_pairs_k<1><<<n,256,0,stream>>>(sums,out,first,M,lg,last);
+    }
+}
+
+// Ordered reduction starts with the already gated shared term in y_buf.
+// Each lane accumulates eight adjacent channels in FP32, always in router
+// rank order. Never read a slot for a skipped expert, including padded
+// second waves. Only the live row is touched on a compacted last layer.
+__device__ __forceinline__ void rc17_sum_ranks(const int* __restrict__ ids,
+        const __nv_bfloat16* __restrict__ slots, uint4* __restrict__ out, int m, int col, int width) {
+    const uint4 seed = *out;
+    float2 acc[4];
+    #pragma unroll
+    for (int j=0; j<4; ++j)
+        acc[j] = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(&seed)[j]);
+    #pragma unroll
+    for (int k=0; k<8; ++k) {
+        const int row = m*8+k;
+        if (ids[row] >= 0) {
+            const uint4 v = reinterpret_cast<const uint4*>(slots)[row*width+col];
+            #pragma unroll
+            for (int j=0; j<4; ++j) {
+                float2 x = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(&v)[j]);
+                acc[j].x += x.x;
+                acc[j].y += x.y;
+            }
+        }
+    }
+    uint4 result;
+    #pragma unroll
+    for (int j=0; j<4; ++j)
+        reinterpret_cast<__nv_bfloat162*>(&result)[j] = __floats2bfloat162_rn(acc[j].x,acc[j].y);
+    *out = result;
+}
+
+__global__ void rc17_add_slots_k(const int* __restrict__ ids,
+        const __nv_bfloat16* __restrict__ slots, __nv_bfloat16* __restrict__ y, int first) {
+    const int m = first + blockIdx.x;
+    const int col = threadIdx.x;
+    rc17_sum_ranks(ids,slots,reinterpret_cast<uint4*>(y)+m*256+col,m,col,256);
+}
+
+__global__ void rc17_add_stripe_k(const int* __restrict__ ids,
+        const __nv_bfloat16* __restrict__ slots, __nv_bfloat16* __restrict__ y, int first, int M, int lg) {
+    const int t = blockIdx.x*256 + threadIdx.x;
+    const int m = t >> (4+lg);
+    if (m >= M) return;
+    const int width = 16<<lg;
+    const int col = t & (width-1);
+    rc17_sum_ranks(ids,slots,reinterpret_cast<uint4*>(y)+m*256+first*16+col,m,col,width);
+}
+
+inline void rc17_s2_slots(const uint32_t* iq, const uint32_t* is, const uint4* wq,
+        const uint16_t* ws, const float* wt, int* hist, const int* counts, const int* tok,
+        const int* rank, const float* weights, __nv_bfloat16* out, int M, bool strips, cudaStream_t stream) {
+    const int slots = M/16+256;
+    int4* plan = reinterpret_cast<int4*>(hist+((M+127)/128)*256);
+    w10_s2_plan_k<<<1,256,0,stream>>>(hist,counts,plan,M,slots);
+    if (strips)
+        w11_pf128_s2_k<false,true,4,false,true><<<slots*16,256,0,stream>>>(
+            iq,is,wq,ws,wt,plan,tok,weights,out,nullptr,slots,8*M,rank);
+    else
+        w11_pf128_s2_k<false,false,4,false,true><<<slots*16,256,0,stream>>>(
+            iq,is,wq,ws,wt,plan,tok,weights,out,nullptr,slots,0,rank);
+}
+
+
+// W7 assignments remain (token, rank), including a partial final shard.
+// Only S2 and its ordered reduction are striped. Every S1 activation is
+// computed once. The same scratch addresses are reused in stream order.
+inline void rc17_s2_striped(const uint32_t* iq, const uint32_t* is, const uint4* wq,
+        const uint16_t* ws, const float* wt, int* hist, const int* counts, const int* tok,
+        const int* rank, const float* weights, __nv_bfloat16* out, int M,
+        const int* ids, __nv_bfloat16* y, int width, cudaStream_t stream, bool expanded=false) {
+    const int rows = expanded ? 2*M : M;
+    const int slots = rows/16+256;
+    int4* plan = reinterpret_cast<int4*>(hist+((rows+127)/128)*256);
+    w10_s2_plan_k<<<1,256,0,stream>>>(hist,counts,plan,rows,slots);
+    const int lg = width==128 ? 0 : width==256 ? 1 : width==512 ? 2 : 3;
+    for (int first=0; first<16; first+=1<<lg) {
+        w11_pf128_s2_k<false,true,4,true,true,true><<<(slots<<lg),256,0,stream>>>(
+            iq,is,wq,ws,wt,plan,tok,weights,out,nullptr,slots,8*rows,rank,first,lg);
+        rc17_add_stripe_k<<<((M<<lg)+15)/16,256,0,stream>>>(ids,out,y,first,M,lg);
+        if (expanded)
+            rc17_add_stripe_k<<<((M<<lg)+15)/16,256,0,stream>>>(
+                ids+M*8,out+size_t(M)*8*width,y,first,M,lg);
+    }
 }
 
 inline void w11_s2_launch(const uint32_t* iq, const uint32_t* is, const uint4* wq,

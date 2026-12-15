@@ -501,7 +501,7 @@ def create_app(
         vision_sidecar._select_device()
     image_pad_raw = tok.convert_tokens_to_ids("<|image_pad|>")
     image_pad_id = int(image_pad_raw) if isinstance(image_pad_raw, int) and image_pad_raw >= 0 else 248056
-    app = FastAPI(title=f"ALDRISE Engine Q4 v3 (Qwen4-35B-A3B + DFlash2, max_batch={max_batch})")
+    app = FastAPI(title=f"ALDRISE Engine V8.1 (Qwen4-35B-A3B, max_batch={max_batch})")
 
     # Stage 3B: Thread-safe LRU Prefix-Tokenization Cache (< 0.5 ms warm repeat & multi-turn 1M prompts!)
     _LRU_CAP = 128
