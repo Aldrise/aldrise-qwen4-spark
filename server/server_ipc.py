@@ -1968,9 +1968,139 @@ def create_app(
         vis_payload = vis_hdr + b"".join(span_blobs) + pos3.tobytes()
         return exp_ids, ends_think, vis_payload
 
+    def _chat_controls(req, messages):
+        raw = req.get("stop")
+        stops = [] if raw is None else [raw] if isinstance(raw, str) else raw
+        if not isinstance(stops, list) or len(stops) > 4 or any(
+                not isinstance(v, str) or not 0 < len(v) <= 512 for v in stops):
+            raise HTTPException(400, "Expected up to four nonempty stop strings (max 512 characters)")
+        fmt = req.get("response_format")
+        if fmt is None or fmt == {"type": "text"}:
+            return stops, None
+        if not isinstance(fmt, dict) or fmt.get("type") not in ("json_object", "json_schema"):
+            raise HTTPException(400, "Unknown response_format")
+        if stops or req.get("tools") or req.get("stream"):
+            raise HTTPException(400, "Validated JSON requires non-streaming chat without tools or stop strings")
+        schema = {"type": "object"}
+        if fmt["type"] == "json_schema":
+            spec = fmt.get("json_schema")
+            schema = spec.get("schema") if isinstance(spec, dict) else None
+            if not isinstance(schema, dict) or schema.get("type") != "object":
+                raise HTTPException(400, "Expected an object schema")
+        # Explicitly bound supported JSON Schema keywords. Never resolve external resources.
+        def check(node, depth=0):
+            if depth > 8 or not isinstance(node, dict) or node.get("type") not in (
+                    "object", "array", "string", "integer", "number", "boolean", "null"):
+                raise HTTPException(400, "Unsupported schema node or depth")
+            allowed = {"type", "description", "title", "enum"}
+            if node["type"] == "object":
+                allowed.update(("properties", "required", "additionalProperties"))
+                props = node.get("properties", {})
+                required = node.get("required", [])
+                if (not isinstance(props, dict) or not isinstance(required, list) or
+                        any(not isinstance(k, str) or k not in props for k in required) or
+                        not isinstance(node.get("additionalProperties", True), bool)):
+                    raise HTTPException(400, "Invalid object schema")
+                for child in props.values():
+                    check(child, depth + 1)
+            elif node["type"] == "array":
+                allowed.add("items")
+                check(node.get("items"), depth + 1)
+            if set(node) - allowed:
+                raise HTTPException(400, "Unsupported schema keyword")
+        encoded = json.dumps(schema, ensure_ascii=False)
+        if len(encoded) > 8192:
+            raise HTTPException(400, "Schema too large")
+        check(schema)
+        try:
+            from jsonschema import Draft202012Validator as Validator
+            from jsonschema.exceptions import SchemaError
+        except ImportError:
+            raise HTTPException(501, "JSON validation dependency unavailable")
+        try:
+            Validator.check_schema(schema)
+        except SchemaError:
+            raise HTTPException(400, "Invalid response schema")
+        if not messages or messages[-1].get("role") != "user" or not isinstance(messages[-1].get("content"), str):
+            raise HTTPException(400, "Validated JSON requires a final text user message")
+        messages[-1] = dict(messages[-1], content=messages[-1]["content"] +
+            "\nReturn only a JSON object that satisfies this JSON Schema, without markdown or commentary:\n" + encoded)
+        return stops, Validator(schema)
+
+    def _validated_json(text, validator):
+        def unique(pairs):
+            obj = dict(pairs)
+            if len(obj) != len(pairs):
+                raise ValueError("duplicate key")
+            return obj
+        try:
+            text = (text or "").strip()
+            if text.startswith(("```json\n", "```\n")) and text.endswith("```"):
+                text = text.split("\n", 1)[1][:-3].strip()
+            obj = json.loads(text, object_pairs_hook=unique)
+            encoded = json.dumps(obj, allow_nan=False, ensure_ascii=True)
+            if validator.is_valid(obj):
+                return encoded
+        except (ValueError, RecursionError):
+            pass
+        raise HTTPException(422, "Generated output failed JSON validation")
+
+    async def _chat_stop_frames(source, stops):
+        # Only visible text participates. Preserve native usage and close on disconnect.
+        pending = ""
+        matched = False
+        last = None
+        def frame(chunk):
+            return f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+        try:
+            async for raw in source:
+                if raw.strip() == "data: [DONE]":
+                    yield raw
+                    continue
+                data = json.loads(raw[5:])
+                if not data.get("choices"):
+                    yield raw
+                    continue
+                choice = data["choices"][0]
+                text = choice.get("delta", {}).get("content")
+                if isinstance(text, str):
+                    if matched:
+                        continue
+                    pending += text
+                    last = data
+                    clean, hit = _apply_stops(pending, stops)
+                    # An earlier partial match can supersede a complete later one.
+                    hold = max((n for s in stops for n in range(1, min(len(s), len(pending)+1))
+                                if pending.endswith(s[:n])), default=0)
+                    cut = len(pending) - hold
+                    if hit is not None and len(clean) <= cut:
+                        matched = True
+                        pending = ""
+                    else:
+                        clean, pending = pending[:cut], pending[cut:]
+                    if clean:
+                        choice["delta"]["content"] = clean
+                        yield frame(data)
+                    continue
+                if pending:
+                    tail, hit = _apply_stops(pending, stops)
+                    matched = hit is not None
+                    pending = ""
+                    if tail:
+                        last["choices"][0]["delta"]["content"] = tail
+                        yield frame(last)
+                if choice.get("finish_reason") is not None and matched:
+                    choice["finish_reason"] = "stop"
+                    yield frame(data)
+                elif not matched:
+                    yield raw
+        finally:
+            await source.aclose()
+
     @app.post("/v1/chat/completions")
     def chat_completions(raw_request: Request, req: dict[str, Any] = Body(...)):
         messages, image_sources = _normalize_messages_for_template(req.get("messages", []))
+        stops, validator = _chat_controls(req, messages)
         tools = req.get("tools", None)
         tpl_kwargs: dict[str, Any] = {"tokenize": False, "add_generation_prompt": True}
         extra_tpl = req.get("chat_template_kwargs")
@@ -2058,10 +2188,19 @@ def create_app(
                 _audit_ids(prompt_ids, gen_ids, stats)
             reasoning, content_raw = _split_qwen3_reasoning(gen_ids, prompt_ends_with_think, preserve_tool_tags=bool(tools))
             content_clean, tool_calls = _parse_tool_calls(content_raw, tools)
+            matched = None
+            if stops and content_clean:
+                content_clean, matched = _apply_stops(content_clean, stops)
+            if validator is not None:
+                if tool_calls or not gen_ids or gen_ids[-1] not in (eos_id, 248044, 248046):
+                    raise HTTPException(422, "Incomplete JSON generation")
+                content_clean = _validated_json(content_clean, validator)
             msg: dict[str, Any] = {"role": "assistant", "content": content_clean}
             if reasoning is not None:
                 msg["reasoning_content"] = reasoning
-            if tool_calls and not ignore_eos:
+            if matched is not None:
+                finish_reason = "stop"
+            elif tool_calls and not ignore_eos:
                 msg["tool_calls"] = tool_calls
                 finish_reason = "tool_calls"
             else:
@@ -2255,7 +2394,8 @@ def create_app(
                 for frm in _flush_tc_utf8_buf():
                     yield frm
 
-        return StreamingResponse(sse_gen(), media_type="text/event-stream")
+        frames = sse_gen()
+        return StreamingResponse(_chat_stop_frames(frames, stops) if stops else frames, media_type="text/event-stream")
 
     # =========================================================================
     # Wave A6: Native Anthropic Messages API (/v1/messages & /v1/messages/count_tokens)
