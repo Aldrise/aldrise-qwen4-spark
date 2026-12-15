@@ -1203,7 +1203,16 @@ def create_app(
                         return
                     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                     s.settimeout(30.0)
-                    s.connect(sock_path)
+                    # AF_UNIX connect() fails at once with EAGAIN when the engine's listen backlog is full
+                    # (more simultaneous requests than the backlog); retry for up to 30 s instead of aborting.
+                    for _try in range(600):
+                        try:
+                            s.connect(sock_path)
+                            break
+                        except BlockingIOError:
+                            if cancelled.is_set() or _try == 599:
+                                raise
+                            time.sleep(0.05)
                     sock_box[0] = s
                     try:
                         hdr = struct.pack(
