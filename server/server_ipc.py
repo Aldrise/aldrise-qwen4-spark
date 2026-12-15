@@ -1692,7 +1692,8 @@ def create_app(
         if len(prompt_ids) >= max_ctx:
             raise HTTPException(
                 status_code=400,
-                detail=f"prompt_tokens ({len(prompt_ids)}) exceeds engine max_ctx ({max_ctx}); at least 1 output token slot is required.",
+                detail=(f"prompt_tokens ({len(prompt_ids)}) is {len(prompt_ids) - max_ctx + 1} over the limit: "
+                        f"engine max_ctx ({max_ctx}) allows at most {max_ctx - 1} prompt tokens so 1 output token fits."),
             )
         max_tokens = max(1, min(max_tokens, max_ctx - len(prompt_ids)))
 
@@ -2020,7 +2021,8 @@ def create_app(
         if len(prompt_ids) >= max_ctx:
             raise HTTPException(
                 status_code=400,
-                detail=f"prompt_tokens ({len(prompt_ids)}) exceeds engine max_ctx ({max_ctx}); at least 1 output token slot is required.",
+                detail=(f"prompt_tokens ({len(prompt_ids)}) is {len(prompt_ids) - max_ctx + 1} over the limit: "
+                        f"engine max_ctx ({max_ctx}) allows at most {max_ctx - 1} prompt tokens so 1 output token fits."),
             )
         max_tokens = _extract_max_tokens(req, 16384)
         if is_title_gen:

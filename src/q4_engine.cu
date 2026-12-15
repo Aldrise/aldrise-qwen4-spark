@@ -2648,7 +2648,8 @@ struct Q4Engine {
                     "it supports --max-batch 8 or less");
             if ((max_batch!=1 && !fixed_tree_ipc()) || tp_size!=1 || dims().vocab_off!=0 ||
                 dims().vocab_local!=Q4Plan::VOCAB_SIZE || !target.lm_head_bf16)
-                throw std::invalid_argument("W16 oracle requires B1 TP1 and a full BF16 head");
+                throw std::invalid_argument("W16 oracle/trials require TP=1, a full BF16 LM head, and --max-batch 1 "
+                                            "(or the fixed-tree IPC profile with --max-batch 8 or less)");
             alloc_dev(&d_w16_best,2*ENG_MAX_SPEC_M);
             alloc_dev(&d_w16_force,1);
             ENG_CUDA_CHECK(cudaMemsetAsync(d_w16_force,0xff,sizeof(int),stream));
@@ -3256,6 +3257,9 @@ struct Q4Engine {
             w11_sam_policy.bypass_min=std::max(9,w11_sam_policy.bypass_min);
         }
         if (getenv("Q4_W17_MIX5")) {
+            if (gdn_state_fp16 || gdn_state_int8)
+                throw std::invalid_argument("Q4_W17_MIX5 (set by unified_decode.env) needs FP32 GDN state; "
+                                            "it cannot be combined with --gdn-state-fp16 or --gdn-state-int8");
             if (!w16_trials || !wide16 || !w16.ready || !w16_overlap || !w11_mask ||
                 w11_check || gdn_state_fp16 || gdn_state_int8 || (!kv_is_bf16 && !w19_mma && !w21_fast_target) ||
                 !enable_gdn_treewy || !target.ple.loaded ||
