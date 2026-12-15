@@ -3808,13 +3808,15 @@ struct Q4Engine {
     }
 
     int compute_pre_tail_snap_pos(int P) const {
-        static const int s_post_snap = []() { const char* e = getenv("Q4_PF_POST_SNAP"); return e ? atoi(e) : 1; }();
-        if (s_post_snap > 0 && prefix_cache.snap_dir.empty()) {
-            return std::max(1, P);
-        }
+        // An explicit Q4_PF_SNAP_TAIL (>= 128) takes precedence over the default post-prompt snapshot,
+        // so a long shared document followed by a different question can reuse the document prefix.
         static const int s_snap_tail = []() { const char* e = getenv("Q4_PF_SNAP_TAIL"); return e ? std::max(1, std::min(1024, atoi(e))) : 1; }();
         if (disagg_nvfp4_prefill && s_snap_tail >= 128 && P >= 2176 && P > s_snap_tail + 128) {
             return (P - s_snap_tail) & ~127;
+        }
+        static const int s_post_snap = []() { const char* e = getenv("Q4_PF_POST_SNAP"); return e ? atoi(e) : 1; }();
+        if (s_post_snap > 0 && prefix_cache.snap_dir.empty()) {
+            return std::max(1, P);
         }
         return std::max(1, P - 1);
     }
