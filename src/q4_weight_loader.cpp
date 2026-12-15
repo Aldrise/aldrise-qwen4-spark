@@ -3,6 +3,7 @@
 // and RadixArk/Qwen4-35B-A3B-Dflash2 (5L GQA-8 SWA-2048, BF16/FP8/NVFP4/3-bit).
 
 #include "q4_weight_loader.h"
+#include "q4_selective_keep_out.h"
 #include "q4_lm_cert_pca32_format.h"
 #include "include/dense_qtip_loader.h"
 #include "qtip_moe_loader.h"
@@ -1660,7 +1661,10 @@ bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, 
                     const char* e = getenv("Q4_QTIP_KEEP_OUT");
                     return e ? atoi(e) : 0;
                 }();
-                const int eff_keep_out_gdn = (opts.dense_qtip_keep_out > 0) ? opts.dense_qtip_keep_out : s_env_keep_out_gdn;
+                const int raw_keep_out_gdn = (opts.dense_qtip_keep_out > 0) ? opts.dense_qtip_keep_out : s_env_keep_out_gdn;
+                const auto& sel_ko_gdn = q4_selective_keep_out_policy();
+                if (layer == 0) sel_ko_gdn.log_summary(Q4Plan::NUM_LAYERS, raw_keep_out_gdn);
+                const int eff_keep_out_gdn = sel_ko_gdn.resolve_layer(layer, Q4Plan::NUM_LAYERS, false, raw_keep_out_gdn);
                 auto upload_w8g32_gdn = [&]() -> bool {
                     if (z_dim != 4096) return gpu_alloc_copy(&ly.gdn_w_out_bf16, h_out_loc.data(), h_out_loc.size(), out.total_gpu_bytes);
                     std::vector<int8_t> q8(2048ull * 4096ull);
@@ -1869,7 +1873,8 @@ bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, 
                     const char* e = getenv("Q4_QTIP_KEEP_OUT");
                     return e ? atoi(e) : 0;
                 }();
-                const int eff_keep_out_attn = (opts.dense_qtip_keep_out > 0) ? opts.dense_qtip_keep_out : s_env_keep_out_attn;
+                const int raw_keep_out_attn = (opts.dense_qtip_keep_out > 0) ? opts.dense_qtip_keep_out : s_env_keep_out_attn;
+                const int eff_keep_out_attn = q4_selective_keep_out_policy().resolve_layer(layer, Q4Plan::NUM_LAYERS, true, raw_keep_out_attn);
                 auto upload_w8g32_attn = [&]() -> bool {
                     if (d.attn_o_in_dim != 4096) return gpu_alloc_copy(&ly.attn_w_o_bf16, h_o_loc.data(), h_o_loc.size(), out.total_gpu_bytes);
                     std::vector<int8_t> q8(2048ull * 4096ull);
