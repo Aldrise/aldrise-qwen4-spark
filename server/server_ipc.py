@@ -1195,14 +1195,68 @@ def create_app(
             return True
         return False
 
+    def _derive_cache_salt(req: dict[str, Any]) -> int:
+        """Server-side cache-salt derivation for clients that never send one.
+
+        OpenClaude sends metadata.user_id = JSON {device_id, account_uuid,
+        session_id} on every main request. Hashing it namespaces the engine
+        prefix cache per conversation and stays stable across turns even if the
+        system prompt is edited mid-session (date rollover, CLAUDE.md reload) —
+        hashing the system text instead would orphan the active cache when the
+        prompt changes. Clients without metadata fall back to hashing the
+        cache_control:{type:"ephemeral"} system blocks.
+
+        Fallback chain: metadata.user_id -> cache_control-marked system blocks
+        -> full system string -> 0 (the historical single-namespace behavior).
+        """
+        meta = req.get("metadata")
+        if isinstance(meta, dict):
+            uid = meta.get("user_id")
+            if uid is not None and str(uid):
+                blob = str(uid)
+                return int.from_bytes(hashlib.blake2b(blob.encode("utf-8"), digest_size=8).digest(), "little") | 1
+
+        sys_raw = req.get("system")
+        parts: list[str] = []
+        if isinstance(sys_raw, str):
+            if sys_raw:
+                parts.append(sys_raw)
+        elif isinstance(sys_raw, list):
+            cc_blocks = [
+                str(b.get("text", ""))
+                for b in sys_raw
+                if isinstance(b, dict)
+                and b.get("type") == "text"
+                and isinstance(b.get("cache_control"), dict)
+                and b.get("cache_control", {}).get("type") == "ephemeral"
+            ]
+            if any(cc_blocks):
+                parts.extend(p for p in cc_blocks if p)
+            else:
+                parts.extend(
+                    str(b.get("text", ""))
+                    for b in sys_raw
+                    if isinstance(b, dict)
+                    and b.get("type") == "text"
+                    and isinstance(b.get("text"), str)
+                )
+        if not parts:
+            return 0
+        blob = "\n\n".join(parts)
+        return int.from_bytes(hashlib.blake2b(blob.encode("utf-8"), digest_size=8).digest(), "little") | 1
+
     def _hash_cache_salt(req: dict[str, Any]) -> int:
         cs = req.get("cache_salt")
-        if cs is None:
-            return 0
-        cs_s = str(cs)
-        if not cs_s:
-            return 0
-        return int.from_bytes(hashlib.blake2b(cs_s.encode("utf-8"), digest_size=8).digest(), "little") | 1
+        if cs is not None:
+            cs_s = str(cs)
+            if cs_s:
+                return int.from_bytes(hashlib.blake2b(cs_s.encode("utf-8"), digest_size=8).digest(), "little") | 1
+        # Explicit client salt wins; otherwise optionally derive one server-side so
+        # distinct documents get separate engine cache namespaces. Disable with
+        # ALDRISE_CACHE_SALT_NS=0 to fall back to the historical salt=0 behavior.
+        if os.environ.get("ALDRISE_CACHE_SALT_NS", "1") == "1":
+            return _derive_cache_salt(req)
+        return 0
 
     def _start_ipc_batch_queue(
         prompt_ids: list[int],
