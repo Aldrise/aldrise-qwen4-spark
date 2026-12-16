@@ -1195,6 +1195,24 @@ def create_app(
             return True
         return False
 
+    def _salt_blocks(blocks: list[Any]) -> list[str]:
+        """Ephemeral cache_control-marked block text, else all text block text."""
+        cc = [
+            str(b.get("text", ""))
+            for b in blocks
+            if isinstance(b, dict)
+            and b.get("type") == "text"
+            and isinstance(b.get("cache_control"), dict)
+            and b.get("cache_control", {}).get("type") == "ephemeral"
+        ]
+        if any(cc):
+            return [p for p in cc if p]
+        return [
+            str(b.get("text", ""))
+            for b in blocks
+            if isinstance(b, dict) and isinstance(b.get("text"), str) and b["text"]
+        ]
+
     def _system_text_from_messages(messages: list[Any]) -> list[str]:
         """System/developer prompt text for salt derivation (chat-completions style)."""
         parts: list[str] = []
@@ -1208,9 +1226,7 @@ def create_app(
                 if content:
                     parts.append(content)
             elif isinstance(content, list):
-                for blk in content:
-                    if isinstance(blk, dict) and isinstance(blk.get("text"), str) and blk["text"]:
-                        parts.append(blk["text"])
+                parts.extend(_salt_blocks(content))
         return parts
 
     def _derive_cache_salt(req: dict[str, Any]) -> int:
@@ -1236,30 +1252,12 @@ def create_app(
                 return int.from_bytes(hashlib.blake2b(blob.encode("utf-8"), digest_size=8).digest(), "little") | 1
 
         parts: list[str] = []
-        cc_blocks: list[str] = []
         sys_raw = req.get("system")
         if isinstance(sys_raw, str):
             if sys_raw:
                 parts.append(sys_raw)
         elif isinstance(sys_raw, list):
-            cc_blocks = [
-                str(b.get("text", ""))
-                for b in sys_raw
-                if isinstance(b, dict)
-                and b.get("type") == "text"
-                and isinstance(b.get("cache_control"), dict)
-                and b.get("cache_control", {}).get("type") == "ephemeral"
-            ]
-            if any(cc_blocks):
-                parts.extend(p for p in cc_blocks if p)
-            else:
-                parts.extend(
-                    str(b.get("text", ""))
-                    for b in sys_raw
-                    if isinstance(b, dict)
-                    and b.get("type") == "text"
-                    and isinstance(b.get("text"), str)
-                )
+            parts.extend(_salt_blocks(sys_raw))
         if not parts:
             # chat-completions requests carry their system prompt in messages
             msgs = req.get("messages")
