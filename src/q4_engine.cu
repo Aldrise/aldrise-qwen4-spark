@@ -604,6 +604,102 @@ __global__ void q4_teacher_logprob_f32_k(
     }
 }
 
+// One (token id, log-probability) pair of the first-token reply (IPC flag 8).
+struct Q4TokLogprob {
+    int32_t id;
+    float   logprob;
+};
+static_assert(sizeof(Q4TokLogprob) == 8, "IPC layout");
+static constexpr int Q4_FIRST_TOKEN_TOPK = 20;
+static constexpr int Q4_FIRST_LP_SLICES = 64;
+
+// Partial result for one vocabulary slice: max, sum of exp(x - max) and the slice's top keys.
+struct Q4FirstLpPart {
+    float max;
+    double sum;
+    unsigned long long key[Q4_FIRST_TOKEN_TOPK];
+};
+
+// Orders by logit, then by lower token id. NaN sorts last.
+__device__ __forceinline__ unsigned long long q4_first_lp_key(float x, int v) {
+    unsigned u = __float_as_uint(x);
+    u = (x != x) ? 0u : ((u & 0x80000000u) ? ~u : (u | 0x80000000u));
+    return (static_cast<unsigned long long>(u) << 32) | (0xFFFFFFFFu - static_cast<unsigned>(v));
+}
+
+// Result of op over all 256 threads, returned to every thread.
+template <typename T, typename Op>
+__device__ __forceinline__ T q4_first_lp_reduce(T v, Op op, T* sh) {
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = op(v, __shfl_xor_sync(0xffffffffu, v, o));
+    if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = v;
+    __syncthreads();
+    v = sh[0];
+    for (int w = 1; w < 8; ++w) v = op(v, sh[w]);
+    __syncthreads();
+    return v;
+}
+
+// Pass 1, one block of 256 threads per vocabulary slice.
+__global__ void q4_first_lp_part_k(const float* __restrict__ row, int V, Q4FirstLpPart* __restrict__ part) {
+    __shared__ float shf[8];
+    __shared__ double shd[8];
+    __shared__ unsigned long long shk[8];
+    const int per = (V + gridDim.x - 1) / gridDim.x;
+    const int lo = blockIdx.x * per, hi = min(V, lo + per);
+    float m = -INFINITY;
+    for (int v = lo + threadIdx.x; v < hi; v += blockDim.x) m = fmaxf(m, row[v]);
+    m = q4_first_lp_reduce(m, [](float a, float b) { return fmaxf(a, b); }, shf);
+    double s = 0.0;
+    for (int v = lo + threadIdx.x; v < hi; v += blockDim.x) s += exp(static_cast<double>(row[v] - m));
+    s = q4_first_lp_reduce(s, [](double a, double b) { return a + b; }, shd);
+    unsigned long long prev = ~0ull;
+    for (int r = 0; r < Q4_FIRST_TOKEN_TOPK; ++r) {
+        unsigned long long best = 0ull;
+        for (int v = lo + threadIdx.x; v < hi; v += blockDim.x) {
+            const unsigned long long k = q4_first_lp_key(row[v], v);
+            if (k < prev && k > best) best = k;
+        }
+        prev = q4_first_lp_reduce(best, [](unsigned long long a, unsigned long long b) { return a > b ? a : b; }, shk);
+        if (threadIdx.x == 0) part[blockIdx.x].key[r] = prev;
+    }
+    if (threadIdx.x == 0) {
+        part[blockIdx.x].max = m;
+        part[blockIdx.x].sum = s;
+    }
+}
+
+// Pass 2, one block of 256 threads: log-softmax over the whole vocabulary from the slices.
+// out[0] is the emitted token, out[1..K] the K most likely tokens in descending order.
+__global__ void q4_first_lp_merge_k(const float* __restrict__ row, const Q4FirstLpPart* __restrict__ part,
+                                    int parts, int32_t chosen, Q4TokLogprob* __restrict__ out) {
+    __shared__ float shf[8];
+    __shared__ double shd[8];
+    __shared__ unsigned long long shk[8];
+    constexpr int K = Q4_FIRST_TOKEN_TOPK;
+    float m = -INFINITY;
+    for (int b = threadIdx.x; b < parts; b += blockDim.x) m = fmaxf(m, part[b].max);
+    m = q4_first_lp_reduce(m, [](float a, float b) { return fmaxf(a, b); }, shf);
+    double z = 0.0;
+    for (int b = threadIdx.x; b < parts; b += blockDim.x) z += part[b].sum * exp(static_cast<double>(part[b].max - m));
+    z = q4_first_lp_reduce(z, [](double a, double b) { return a + b; }, shd);
+    const double log_z = static_cast<double>(m) + log(z);
+    if (threadIdx.x == 0) out[0] = Q4TokLogprob{chosen, static_cast<float>(static_cast<double>(row[chosen]) - log_z)};
+    unsigned long long prev = ~0ull;
+    for (int r = 0; r < K; ++r) {
+        unsigned long long best = 0ull;
+        for (int i = threadIdx.x; i < parts * K; i += blockDim.x) {
+            const unsigned long long k = part[i / K].key[i % K];
+            if (k < prev && k > best) best = k;
+        }
+        prev = q4_first_lp_reduce(best, [](unsigned long long a, unsigned long long b) { return a > b ? a : b; }, shk);
+        if (threadIdx.x == 0) {
+            const int32_t id = static_cast<int32_t>(0xFFFFFFFFu - static_cast<unsigned>(prev & 0xFFFFFFFFull));
+            out[1 + r] = Q4TokLogprob{id, static_cast<float>(static_cast<double>(row[id]) - log_z)};
+        }
+    }
+}
+
 static inline bool q4_is_eos_tok(int32_t tk, int eos_id) {
     if (eos_id == 0x7FFFFFFF) return false; // ignore_eos=True
     return (tk == eos_id || tk == 248046 || tk == 248044);
@@ -1885,6 +1981,8 @@ struct Q4Engine {
     static inline size_t cur_l2_aside_bytes = 0;
     int            cur_pf_l2_mode = -1;
     __nv_bfloat16* d_last_pf_x_bf16 = nullptr; // [2048] 4 KiB post-TTFT pos=P snapshot last-row final_hc activation
+    Q4TokLogprob*  d_first_lps = nullptr;      // [Q4_FIRST_TOKEN_TOPK + 1], allocated on first use
+    Q4FirstLpPart* d_first_lp_part = nullptr;  // [Q4_FIRST_LP_SLICES], allocated on first use
     __half2*       sh_had_h2 = nullptr;        // [24, 256] (Stage 3A Single-Pass Had-64!)
     float*         sh_had_sc = nullptr;        // [24]
     float*         d_tok_reach = nullptr;      // [24]
@@ -16457,6 +16555,7 @@ struct Q4Engine {
         std::vector<int32_t> cache_key_ids;
         std::vector<int32_t> history;
         std::vector<float>   prompt_lps;
+        std::vector<Q4TokLogprob> first_lps;
         bool has_vision = false;
         int32_t mrope_delta = 0;
         std::vector<int32_t>      mrope_pos3;
@@ -16469,6 +16568,7 @@ struct Q4Engine {
         int eos_id = Q4Plan::EOS_TOKEN_ID;
         uint64_t cache_salt = 0;
         bool want_prompt_logprobs = false;
+        bool want_first_logprobs  = false;
         bool want_think_cap_50pct = false;
         bool utility_no_clobber   = false;
 
@@ -16793,6 +16893,27 @@ struct Q4Engine {
         else fprintf(stderr,"[W16_TRIAL] %d-%d-%d-%d-%d-%d-%d\n",m,k,pc,overlap,sort,audit,profile);
     }
 
+    // IPC flag 8: log-probabilities of the first generated token from the exact BF16 lm_head
+    // on the final prompt row, before temperature, top-p and top-k. Entry 0 is the emitted
+    // token, then the Q4_FIRST_TOKEN_TOPK most likely tokens. Left empty, which the server
+    // reports as unsupported, without a full BF16 head or with TP=2 (split vocabulary).
+    void first_token_logprobs(BatchStreamSlot& sl, const __nv_bfloat16* x_row, int32_t first_tok) {
+        sl.first_lps.clear();
+        const int V = dims().vocab_local;
+        if (tp_size != 1 || target.lm_head_bf16 == nullptr || first_tok < 0 || first_tok >= V) return;
+        if (!d_first_lps) {
+            ENG_CUDA_CHECK(cudaMalloc(&d_first_lps, (Q4_FIRST_TOKEN_TOPK + 1) * sizeof(Q4TokLogprob)));
+            ENG_CUDA_CHECK(cudaMalloc(&d_first_lp_part, Q4_FIRST_LP_SLICES * sizeof(Q4FirstLpPart)));
+        }
+        lt.run_bf16_f32(target.lm_head_bf16, x_row, d_lm_full_logits, 1, V, 2048, stream);
+        q4_first_lp_part_k<<<Q4_FIRST_LP_SLICES, 256, 0, stream>>>(d_lm_full_logits, V, d_first_lp_part);
+        q4_first_lp_merge_k<<<1, 256, 0, stream>>>(d_lm_full_logits, d_first_lp_part, Q4_FIRST_LP_SLICES, first_tok, d_first_lps);
+        sl.first_lps.resize(Q4_FIRST_TOKEN_TOPK + 1);
+        ENG_CUDA_CHECK(cudaMemcpyAsync(sl.first_lps.data(), d_first_lps, sl.first_lps.size() * sizeof(Q4TokLogprob),
+                                       cudaMemcpyDeviceToHost, stream));
+        ENG_CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+
     void prefill_into_batch_slot(BatchStreamSlot& sl, std::vector<BatchStreamSlot*>* decode_interleave = nullptr) {
         invalidate_qsa_mirror();
         sl.res = GenResult{};
@@ -16807,6 +16928,7 @@ struct Q4Engine {
         span17.reset();
         w18_projected=w18_reused=0;
         sl.prompt_lps.clear();
+        sl.first_lps.clear();
         sl.finished = false;
         sl.pend_L = 0;
         sl.pend_parity = 0;
@@ -17129,6 +17251,8 @@ struct Q4Engine {
                     ENG_CUDA_CHECK(cudaStreamSynchronize(stream));
                     first_tok = h_pin->vout[0];
                 }
+                if (sl.want_first_logprobs)
+                    first_token_logprobs(sl, x_buf + static_cast<size_t>(chunk - 1) * 2048, first_tok);
             }
 
             if (sl.want_prompt_logprobs && d_lp_tids && d_lp_out) {
@@ -17195,6 +17319,7 @@ struct Q4Engine {
                 ENG_CUDA_CHECK(cudaStreamSynchronize(stream));
                 first_tok = h_pin->vout[0];
             }
+            if (sl.want_first_logprobs) first_token_logprobs(sl, d_last_pf_x_bf16, first_tok);
         }
         if (d_lp_tids) cudaFree(d_lp_tids);
         if (d_lp_out)  cudaFree(d_lp_out);
@@ -19861,6 +19986,8 @@ struct Q4Engine {
         if (nvfp4_sh_q)  { cudaFree(nvfp4_sh_q);  nvfp4_sh_q = nullptr; }
         if (nvfp4_sh_s)  { cudaFree(nvfp4_sh_s);  nvfp4_sh_s = nullptr; }
         if (d_last_pf_x_bf16) { cudaFree(d_last_pf_x_bf16); d_last_pf_x_bf16 = nullptr; }
+        if (d_first_lps) { cudaFree(d_first_lps); d_first_lps = nullptr; }
+        if (d_first_lp_part) { cudaFree(d_first_lp_part); d_first_lp_part = nullptr; }
         lt.destroy_cache();
         if (lt.lt) cublasLtDestroy(lt.lt);
         if (lt.ws) cudaFree(lt.ws);
@@ -20320,6 +20447,14 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path, 
                     write_exact(sctx[s].conn_fd, sl.prompt_lps.data(), n_lps * sizeof(float));
                 }
             }
+            if (sl.want_first_logprobs) {
+                // n pairs; n == 0 when this configuration cannot compute them.
+                uint32_t n_first = static_cast<uint32_t>(sl.first_lps.size());
+                write_exact(sctx[s].conn_fd, &n_first, sizeof(n_first));
+                if (n_first > 0) {
+                    write_exact(sctx[s].conn_fd, sl.first_lps.data(), n_first * sizeof(Q4TokLogprob));
+                }
+            }
         }
         if (is_master && sctx[s].conn_fd >= 0) close(sctx[s].conn_fd);
         sctx[s].conn_fd = -1;
@@ -20341,6 +20476,8 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path, 
         eng.slot_busy[s] = false;
         sl.prompt_lps.clear();
         sl.want_prompt_logprobs = false;
+        sl.first_lps.clear();
+        sl.want_first_logprobs  = false;
         sl.utility_no_clobber   = false;
         sl.cache_salt = 0;
         sl.active = false;
@@ -20539,12 +20676,13 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path, 
             sl.eos_id = static_cast<int>(hdr.eos_id);
             sl.cache_salt = hdr.cache_salt;
             sl.want_prompt_logprobs = ((hdr.flags & 1u) != 0u);
+            sl.want_first_logprobs  = ((hdr.flags & 8u) != 0u);
             sl.want_think_cap_50pct = ((hdr.flags & 2u) != 0u);
             sl.utility_no_clobber   = ((hdr.flags & 4u) != 0u);
 
             const int P_cur = static_cast<int>(sl.prompt_ids.size());
             const bool can_coalesce_short = (eng.tp_size == 1 && !eng.fixed_tree_ipc() && s_ragged_short_pf > 0 && eng.max_batch > 1 &&
-                                             !sl.want_prompt_logprobs && !sl.has_vision && P_cur <= 1024 &&
+                                             !sl.want_prompt_logprobs && !sl.want_first_logprobs && !sl.has_vision && P_cur <= 1024 &&
                                              P_cur <= eng.batch_prefill_limit());
             if (can_coalesce_short) {
                 pending_short_pf.push_back(&sl);

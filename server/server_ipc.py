@@ -1312,6 +1312,25 @@ def create_app(
                                     raise ConnectionError("IPC socket closed before prompt_lps")
                                 rx_buf.extend(chunk)
                             prompt_lps = list(struct.unpack_from(f"<{n_lps}f", rx_buf, 4)) if n_lps > 0 else []
+                            del rx_buf[:need_lp_bytes]
+                        first_lps: list[tuple[int, float]] | None = None
+                        if flags & 8:
+                            # uint32 n, then n (int32 id, float logprob): the first generated token, then the most likely ones.
+                            def _fill(n_bytes: int) -> None:
+                                while len(rx_buf) < n_bytes:
+                                    if cancelled.is_set():
+                                        raise ConnectionAbortedError("Client disconnected")
+                                    try:
+                                        chunk = s.recv(4096)
+                                    except socket.timeout:
+                                        continue
+                                    if not chunk:
+                                        raise ConnectionError("IPC socket closed before first-token logprobs")
+                                    rx_buf.extend(chunk)
+                            _fill(4)
+                            (n_first,) = struct.unpack_from("<I", rx_buf, 0)
+                            _fill(4 + 8 * n_first)
+                            first_lps = [struct.unpack_from("<if", rx_buf, 4 + 8 * i) for i in range(n_first)]
                         stats = {
                             "prefill_ms": prefill_ms,
                             "decode_ms": step_ms,
@@ -1325,6 +1344,7 @@ def create_app(
                             "sam_bypass_steps": vals[5],
                             "accepted_per_pos": list(vals[6:30]),
                             "prompt_lps": prompt_lps,
+                            "first_lps": first_lps,
                         }
                     finally:
                         sock_box[0] = None
@@ -2088,6 +2108,29 @@ def create_app(
             pass
         raise HTTPException(422, "Generated output failed JSON validation")
 
+    def _chat_logprobs(req):
+        # The engine scores the first generated token only (IPC flag 8). Returns how many
+        # alternatives to list, or None when logprobs are off.
+        lp, top = req.get("logprobs"), req.get("top_logprobs")
+        if lp is not None and not isinstance(lp, bool):
+            raise HTTPException(400, "logprobs must be a boolean")
+        if top is not None and (isinstance(top, bool) or not isinstance(top, int) or not 0 <= top <= 20):
+            raise HTTPException(400, "top_logprobs must be an integer from 0 to 20")
+        if not lp:
+            if top:
+                raise HTTPException(400, "top_logprobs requires logprobs=true")
+            return None
+        return top or 0
+
+    def _first_token_logprobs(stats, top_n):
+        lps = stats.get("first_lps")
+        if not lps:
+            raise HTTPException(501, "logprobs are not available in this engine configuration (TP=1 with the BF16 lm_head only)")
+        def item(tid, lp):
+            text = _tok_decode([tid], skip_special_tokens=False)
+            return {"token": text, "logprob": lp, "bytes": list(text.encode("utf-8"))}
+        return [dict(item(*lps[0]), top_logprobs=[item(*e) for e in lps[1:1 + top_n]])]
+
     async def _chat_stop_frames(source, stops):
         # Only visible text participates. Preserve native usage and close on disconnect.
         pending = ""
@@ -2144,6 +2187,7 @@ def create_app(
     def chat_completions(raw_request: Request, req: dict[str, Any] = Body(...)):
         messages, image_sources = _normalize_messages_for_template(req.get("messages", []))
         stops, validator = _chat_controls(req, messages)
+        logprobs_top = _chat_logprobs(req)
         tools = req.get("tools", None)
         tpl_kwargs: dict[str, Any] = {"tokenize": False, "add_generation_prompt": True}
         extra_tpl = req.get("chat_template_kwargs")
@@ -2213,6 +2257,16 @@ def create_app(
         req_yield_ms = 50.0 if title_fast else 0.0
         eff_re = re_raw or str(tpl_kwargs.get("reasoning_effort", "")).strip().lower()
         chat_flags = (2 if (eff_re == "low" or 64 <= max_tokens <= 384) else 0) | (4 if title_fast else 0) | (256 if vis_payload else 0)
+        if logprobs_top is not None:
+            # Only the first generated token is scored. Refuse requests whose answer it would not cover.
+            if stream:
+                raise HTTPException(501, "logprobs are not supported with stream=true")
+            if max_tokens != 1:
+                raise HTTPException(501, "logprobs cover only the first generated token; set max_tokens to 1")
+            if prompt_ends_with_think:
+                raise HTTPException(501, "logprobs need thinking off (enable_thinking=false); "
+                                         "the first generated token would be reasoning")
+            chat_flags |= 8
 
         if not stream:
             gen_ids = []
@@ -2249,10 +2303,13 @@ def create_app(
                 finish_reason = "tool_calls"
             else:
                 finish_reason = "stop" if (not ignore_eos and gen_ids and gen_ids[-1] in (eos_id, 248044, 248046)) else "length"
+            choice: dict[str, Any] = {"index": 0, "message": msg, "finish_reason": finish_reason}
+            if logprobs_top is not None:
+                choice["logprobs"] = {"content": _first_token_logprobs(stats, logprobs_top)}
             return JSONResponse({
                 "id": req_id, "object": "chat.completion", "created": created,
                 "model": req.get("model", served_model_name),
-                "choices": [{"index": 0, "message": msg, "finish_reason": finish_reason}],
+                "choices": [choice],
                 "usage": _build_usage(len(prompt_ids), len(gen_ids), stats),
             })
 

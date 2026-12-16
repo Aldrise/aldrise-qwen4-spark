@@ -95,6 +95,8 @@ curl -fsS http://localhost:8014/v1/chat/completions \
 
 Use `"stream": true` for server-sent events. The service also supports `/v1/completions`, `/v1/messages`, `/v1/messages/count_tokens`, `/tokenize`, `/v1/models` and `/metrics`. For short title requests of up to 2,048 prompt tokens, `"title_fast": 1` requests the utility queue.
 
+Chat requests can set `logprobs` and `top_logprobs` (0 to 20) to get the log-probabilities of the first generated token, from the BF16 `lm_head` over the full vocabulary before temperature, top-p and top-k. They need `"max_tokens": 1`, no streaming and thinking off; other combinations return 501.
+
 Run [QuickGate](eval/aldrise_quickgate.py) only against a dedicated test service. Isolate the client because gate seven executes generated code.
 
 ```bash
