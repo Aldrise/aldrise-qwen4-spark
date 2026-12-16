@@ -1139,6 +1139,24 @@ def create_app(
             return True
         return False
 
+    def _system_text_from_messages(messages: list[Any]) -> list[str]:
+        """System/developer prompt text for salt derivation (chat-completions style)."""
+        parts: list[str] = []
+        for m in messages:
+            if not isinstance(m, dict):
+                continue
+            if str(m.get("role", "")) not in ("system", "developer"):
+                continue
+            content = m.get("content")
+            if isinstance(content, str):
+                if content:
+                    parts.append(content)
+            elif isinstance(content, list):
+                for blk in content:
+                    if isinstance(blk, dict) and isinstance(blk.get("text"), str) and blk["text"]:
+                        parts.append(blk["text"])
+        return parts
+
     def _derive_cache_salt(req: dict[str, Any]) -> int:
         """Server-side cache-salt derivation for clients that never send one.
 
@@ -1151,7 +1169,8 @@ def create_app(
         cache_control:{type:"ephemeral"} system blocks.
 
         Fallback chain: metadata.user_id -> cache_control-marked system blocks
-        -> full system string -> 0 (the historical single-namespace behavior).
+        -> system field (top-level or chat system/developer messages)
+        -> full system text -> 0 (the historical single-namespace behavior).
         """
         meta = req.get("metadata")
         if isinstance(meta, dict):
@@ -1160,8 +1179,9 @@ def create_app(
                 blob = str(uid)
                 return int.from_bytes(hashlib.blake2b(blob.encode("utf-8"), digest_size=8).digest(), "little") | 1
 
-        sys_raw = req.get("system")
         parts: list[str] = []
+        cc_blocks: list[str] = []
+        sys_raw = req.get("system")
         if isinstance(sys_raw, str):
             if sys_raw:
                 parts.append(sys_raw)
@@ -1185,6 +1205,11 @@ def create_app(
                     and isinstance(b.get("text"), str)
                 )
         if not parts:
+            # chat-completions requests carry their system prompt in messages
+            msgs = req.get("messages")
+            if isinstance(msgs, list):
+                parts = _system_text_from_messages(msgs)
+        if not parts:
             return 0
         blob = "\n\n".join(parts)
         return int.from_bytes(hashlib.blake2b(blob.encode("utf-8"), digest_size=8).digest(), "little") | 1
@@ -1193,8 +1218,11 @@ def create_app(
         cs = req.get("cache_salt")
         if cs is not None:
             cs_s = str(cs)
-            if cs_s:
-                return int.from_bytes(hashlib.blake2b(cs_s.encode("utf-8"), digest_size=8).digest(), "little") | 1
+            if not cs_s:
+                # An explicit empty-string salt keeps the historical salt=0
+                # namespace instead of falling through to derivation.
+                return 0
+            return int.from_bytes(hashlib.blake2b(cs_s.encode("utf-8"), digest_size=8).digest(), "little") | 1
         # Explicit client salt wins; otherwise optionally derive one server-side so
         # distinct documents get separate engine cache namespaces. Disable with
         # ALDRISE_CACHE_SALT_NS=0 to fall back to the historical salt=0 behavior.
