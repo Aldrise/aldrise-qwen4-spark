@@ -234,7 +234,7 @@ inline bool gate_enabled() {
 
 inline void launch(const bf* x, const bf* w, const bf* B, const bf* coeff,
                    const float4* wr, Workspace* p, bool force_bf16,
-                   const uint4* q, const uint16_t* s, float ws2, const float2* qr,
+                   const uint4* q, const uint16_t* s, float ws2, const __half2* qr,
                    w9_lm::Workspace* tmp, uint16_t* upper, uint2* pairs, int* count,
                    uint32_t* reach, float* hn, packed* best, const int* ids,
                    const int* parent, bool path_only, int M, int V, int off, cudaStream_t stream,

@@ -53,7 +53,7 @@ keep_out=${DENSE_KEEP_OUT:-0}
 (( !think_only || topk == 12 )) || fail 'Thinking-only routing requires MOE_DECODE_TOPK=12'
 
 overrides=("Q4_RC20_FP8_QSA=$mirror")
-for name in Q4_ARCHIVE_MAX_MB Q4_SKIP_MISS_ARCHIVE Q4_DISAGG_MIN_M Q4_PF_NVFP4_MASK Q4_PF_NVFP4_MIN Q4_PF_NVFP4_SKIP_EARLY Q4_PF_NVFP4_SKIP_LATE Q4_W22_ORDERED_PF Q4_V81_SINGLETON Q4_W18_RTE_LOG Q4_MAX_THINK_TOKS Q4_THINK_BUDGET_CAP Q4_THINK_LOOP_BREAK Q4_W10_GDN_PIPE; do
+for name in Q4_ARCHIVE_MAX_MB Q4_SKIP_MISS_ARCHIVE Q4_DISAGG_MIN_M Q4_PF_NVFP4_MASK Q4_PF_NVFP4_MIN Q4_PF_NVFP4_SKIP_EARLY Q4_PF_NVFP4_SKIP_LATE Q4_W22_ORDERED_PF Q4_V81_SINGLETON Q4_W82_FUSED_SHORTLIST Q4_W18_RTE_LOG Q4_MAX_THINK_TOKS Q4_THINK_BUDGET_CAP Q4_THINK_LOOP_BREAK Q4_W10_GDN_PIPE; do
   if [[ -v $name ]]; then
     [[ ${!name} =~ ^[0-9]+$ ]] || fail "Invalid value for $name"
     overrides+=("$name=${!name}")
@@ -172,6 +172,7 @@ for ((n=0; n<180; n++)); do
     # GB10 uses one physical pool for the page cache and resident weights.
     python3 -IB - "$repo/scripts" "$cal" "$mount" "$snapshot" "$hot32k" "$w13" "$w2" <<'PYTHON'
 """Ask Linux to reclaim clean read-ahead for these loaded weights only."""
+import json
 import os
 from pathlib import Path
 import sys
@@ -181,7 +182,8 @@ from check_v8_assets import check_file, selected_files
 cal, mount, model = [Path(p).resolve(strict=True) for p in sys.argv[2:5]]
 names = selected_files(*sys.argv[5:])
 files = [(cal, cal / f) for f in names]
-files += [(mount, model / f"model-{n:05d}-of-00011.safetensors") for n in range(1, 12)]
+shards = sorted(set(json.loads((model / "model.safetensors.index.json").read_text())["weight_map"].values()))
+files += [(mount, model / s) for s in shards]
 advised = 0
 for root, path in files:
     check_file(root, path)

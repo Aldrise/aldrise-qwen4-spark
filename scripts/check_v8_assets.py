@@ -1,4 +1,4 @@
-"""Offline validation for the files visible inside the two serving containers."""
+"""Offline validation for the model checkpoint and V8 sidecars."""
 from pathlib import Path
 import hashlib
 import json
@@ -80,14 +80,20 @@ def verify(hot32k, w13, w2, quant_cal, mount, model_dir, verify_hashes="0"):
     if verify_hashes not in ("0", "1"):
         raise ValueError("VERIFY_HASHES must be 0 or 1")
     cal, mount, model = [Path(p).resolve(strict=True) for p in (quant_cal, mount, model_dir)]
-    for name in ("config.json", "model.safetensors.index.json", "tokenizer_config.json",
-                 "tiktoken.model", "tokenization_qwen4.py", "processor_config.json",
-                 "preprocessor_config.json", "processing_qwen4.py", "encoding_qwen4.py"):
+    for name in ("config.json", "model.safetensors.index.json", "tokenizer_config.json"):
         check_file(mount, model / name)
+    if not ((model / "tokenizer.json").is_file() or (model / "tiktoken.model").is_file()):
+        raise ValueError("Expected tokenizer.json or tiktoken.model in model directory")
+    if (model / "tokenizer.json").is_file():
+        check_file(mount, model / "tokenizer.json")
+    if (model / "tiktoken.model").is_file():
+        check_file(mount, model / "tiktoken.model")
     shards = set(json.loads((model / "model.safetensors.index.json").read_text())["weight_map"].values())
-    if shards != {f"model-{n:05d}-of-00011.safetensors" for n in range(1, 12)}:
-        raise ValueError("Expected all 11 shards of the pinned NVFP4 checkpoint")
-    for shard in shards:
+    valid_11 = {f"model-{n:05d}-of-00011.safetensors" for n in range(1, 12)}
+    valid_4 = {f"model-{n:05d}-of-00004.safetensors" for n in range(1, 5)}
+    if shards not in (valid_11, valid_4):
+        raise ValueError("Expected all 11 RadixArk or 4 NVIDIA shards of the NVFP4 checkpoint")
+    for shard in sorted(shards):
         check_file(mount, model / shard)
     manifest = Path(__file__).resolve().parents[1] / "SHA256SUMS.sidecars"
     hashes = {name: digest for digest, name in (line.split() for line in manifest.read_text().splitlines())}
@@ -104,13 +110,13 @@ def verify(hot32k, w13, w2, quant_cal, mount, model_dir, verify_hashes="0"):
                     digest.update(block)
             if digest.hexdigest() != hashes[name]:
                 raise ValueError(f"Sidecar SHA-256 mismatch: {name}")
-        print(f"V8.1 verified {len(files)} sidecar SHA-256 hashes and {len(shards)} checkpoint paths.")
+        print(f"V8.2 verified {len(files)} sidecar SHA-256 hashes and {len(shards)} checkpoint shards.")
     else:
-        print(f"V8.1 verified {len(files)} sidecar sizes and {len(shards)} checkpoint paths (pass --verify-hashes for full SHA-256).")
+        print(f"V8.2 verified {len(files)} sidecar sizes and {len(shards)} checkpoint shards (pass --verify-hashes for full SHA-256).")
 
 
 if __name__ == "__main__":
     try:
         verify(*sys.argv[1:])
     except (OSError, ValueError, KeyError) as error:
-        sys.exit(f"V8.1 preflight failed: {error}")
+        sys.exit(f"V8.2 preflight failed: {error}")

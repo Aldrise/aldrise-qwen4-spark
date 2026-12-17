@@ -8,8 +8,68 @@
 #include <fstream>
 #include <string>
 #include <vector>
+#ifdef __linux__
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace q4_dspark16 {
+
+#if defined(__linux__)
+static inline void q4_dspark_fadvise_drop_range(int fd, uint64_t off, uint64_t len) {
+    if (fd < 0) return;
+    const uint64_t kChunk = 32ull << 20;
+    while (len > 0) {
+        const uint64_t n = (len > kChunk) ? kChunk : len;
+        (void)::posix_fadvise(fd, static_cast<off_t>(off), static_cast<off_t>(n), POSIX_FADV_DONTNEED);
+        off += n;
+        len -= n;
+    }
+}
+#endif
+
+struct Q4DsparkFadviseFd {
+    int fd = -1;
+    explicit Q4DsparkFadviseFd(const std::string& path) {
+#if defined(__linux__)
+        fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+#else
+        (void)path;
+#endif
+    }
+    ~Q4DsparkFadviseFd() {
+#if defined(__linux__)
+        if (fd >= 0) {
+            (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+            ::close(fd);
+        }
+#endif
+    }
+    Q4DsparkFadviseFd(const Q4DsparkFadviseFd&) = delete;
+    Q4DsparkFadviseFd& operator=(const Q4DsparkFadviseFd&) = delete;
+    int get() const { return fd; }
+};
+
+static inline bool read_stream_tracked(std::ifstream& f, void* dst, size_t nbytes,
+                                       uint64_t& off, int cache_fd) {
+    const size_t kChunk = 32ull << 20;
+    uint8_t* p = static_cast<uint8_t*>(dst);
+    size_t done = 0;
+    while (done < nbytes) {
+        size_t n = nbytes - done;
+        if (n > kChunk) n = kChunk;
+        f.read(reinterpret_cast<char*>(p + done), static_cast<std::streamsize>(n));
+        if (!f) return false;
+#if defined(__linux__)
+        q4_dspark_fadvise_drop_range(cache_fd, off, static_cast<uint64_t>(n));
+#else
+        (void)cache_fd;
+#endif
+        off += static_cast<uint64_t>(n);
+        done += n;
+    }
+    return true;
+}
 
 static constexpr uint64_t Q3_MAGIC  = 0x5134445350313601ULL;
 static constexpr uint64_t MK8_MAGIC = 0x51344D4B49380100ULL;
@@ -112,14 +172,16 @@ struct Q3LoadedFile {
 static inline bool load_q3_bin(const std::string& path, Q3LoadedFile& out) {
     std::ifstream f(path, std::ios::binary);
     if (!f) return false;
-    f.read(reinterpret_cast<char*>(&out.hdr), sizeof(Q3BinHeader));
-    if (!f || out.hdr.magic != Q3_MAGIC) return false;
+    Q4DsparkFadviseFd cache_fd(path);
+    uint64_t off = 0;
+    if (!read_stream_tracked(f, &out.hdr, sizeof(Q3BinHeader), off, cache_fd.get())) return false;
+    if (out.hdr.magic != Q3_MAGIC) return false;
     out.tensors.clear();
     out.tensors.reserve(out.hdr.num_tensors);
     for (uint32_t i = 0; i < out.hdr.num_tensors; ++i) {
         Q3TensorEntry ent{};
-        f.read(reinterpret_cast<char*>(&ent), sizeof(Q3TensorEntry));
-        if (!f || (ent.q3_bytes % 4) != 0 || (ent.s3_bytes % 4) != 0) return false;
+        if (!read_stream_tracked(f, &ent, sizeof(Q3TensorEntry), off, cache_fd.get())) return false;
+        if ((ent.q3_bytes % 4) != 0 || (ent.s3_bytes % 4) != 0) return false;
         Q3LoadedTensor t{};
         ent.name[63] = '\0';
         t.name = ent.name;
@@ -128,9 +190,8 @@ static inline bool load_q3_bin(const std::string& path, Q3LoadedFile& out) {
         t.ws2  = ent.ws2;
         t.q3.resize(ent.q3_bytes / 4);
         t.s3.resize(ent.s3_bytes / 4);
-        f.read(reinterpret_cast<char*>(t.q3.data()), ent.q3_bytes);
-        f.read(reinterpret_cast<char*>(t.s3.data()), ent.s3_bytes);
-        if (!f) return false;
+        if (!read_stream_tracked(f, t.q3.data(), static_cast<size_t>(ent.q3_bytes), off, cache_fd.get())) return false;
+        if (!read_stream_tracked(f, t.s3.data(), static_cast<size_t>(ent.s3_bytes), off, cache_fd.get())) return false;
         out.tensors.push_back(std::move(t));
     }
     return true;
@@ -145,14 +206,17 @@ struct Mk8LoadedFile {
 static inline bool load_mk8_bin(const std::string& path, Mk8LoadedFile& out) {
     std::ifstream f(path, std::ios::binary);
     if (!f) return false;
-    f.read(reinterpret_cast<char*>(&out.hdr), sizeof(Mk8BinHeader));
-    if (!f || out.hdr.magic != MK8_MAGIC) return false;
+    Q4DsparkFadviseFd cache_fd(path);
+    uint64_t off = 0;
+    if (!read_stream_tracked(f, &out.hdr, sizeof(Mk8BinHeader), off, cache_fd.get())) return false;
+    if (out.hdr.magic != MK8_MAGIC) return false;
     const size_t n_q = static_cast<size_t>(out.hdr.vocab_size) * out.hdr.rank;
     out.q8.resize(n_q);
     out.scales.resize(out.hdr.vocab_size);
-    f.read(reinterpret_cast<char*>(out.q8.data()), n_q);
-    f.read(reinterpret_cast<char*>(out.scales.data()), out.hdr.vocab_size * sizeof(float));
-    return static_cast<bool>(f);
+    if (!read_stream_tracked(f, out.q8.data(), n_q, off, cache_fd.get())) return false;
+    if (!read_stream_tracked(f, out.scales.data(),
+                             static_cast<size_t>(out.hdr.vocab_size) * sizeof(float), off, cache_fd.get())) return false;
+    return true;
 }
 
 static inline bool load_subvocab_bin(const std::string& path, std::vector<int32_t>& sub_ids) {
@@ -161,9 +225,11 @@ static inline bool load_subvocab_bin(const std::string& path, std::vector<int32_
     const auto sz = f.tellg();
     if (sz <= 0 || (sz % 4) != 0) return false;
     f.seekg(0);
+    Q4DsparkFadviseFd cache_fd(path);
+    uint64_t off = 0;
     sub_ids.resize(static_cast<size_t>(sz) / 4);
-    f.read(reinterpret_cast<char*>(sub_ids.data()), sz);
-    return static_cast<bool>(f);
+    if (!read_stream_tracked(f, sub_ids.data(), static_cast<size_t>(sz), off, cache_fd.get())) return false;
+    return true;
 }
 
 } // namespace q4_dspark16

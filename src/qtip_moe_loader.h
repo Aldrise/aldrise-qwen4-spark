@@ -144,8 +144,8 @@ public:
     }
 
     bool is_indexed() const { return hdr_.version == per_expert_qtip::version; }
-    size_t routed_size_u4(int l, size_t v1_size) const {
-        return is_indexed() ? per_expert_qtip::routed_u4(hdr_, l) : v1_size;
+    size_t routed_size_u4(int l, size_t v1_size, int moe_inter = 512) const {
+        return is_indexed() ? per_expert_qtip::routed_slice_u4(hdr_, l, moe_inter) : v1_size;
     }
 
     uint32_t layer_bits_x2(int layer_idx) const {

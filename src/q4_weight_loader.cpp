@@ -32,6 +32,144 @@ namespace q4_eng {
 
 namespace {
 
+static inline size_t wl_page_size() {
+    static const size_t ps = []() -> size_t {
+#if defined(__linux__)
+        const long v = ::sysconf(_SC_PAGESIZE);
+        return (v > 0) ? static_cast<size_t>(v) : 4096u;
+#else
+        return 4096u;
+#endif
+    }();
+    return ps;
+}
+
+static inline void wl_drop_mapped_pages(const void* ptr, size_t len) {
+#if defined(__linux__)
+    if (!ptr || len == 0) return;
+    const size_t page = wl_page_size();
+    const uintptr_t a = reinterpret_cast<uintptr_t>(ptr);
+    const uintptr_t start = a & ~(static_cast<uintptr_t>(page) - 1u);
+    const uintptr_t end = (a + len + page - 1u) & ~(static_cast<uintptr_t>(page) - 1u);
+    (void)::madvise(reinterpret_cast<void*>(start), static_cast<size_t>(end - start), MADV_DONTNEED);
+#else
+    (void)ptr;
+    (void)len;
+#endif
+}
+
+static inline void wl_fadvise_drop_range(int fd, uint64_t off, uint64_t len) {
+#if defined(__linux__)
+    if (fd < 0 || len == 0) return;
+    const uint64_t kChunk = 32ull << 20;
+    while (len > 0) {
+        const uint64_t n = (len > kChunk) ? kChunk : len;
+        (void)::posix_fadvise(fd, static_cast<off_t>(off), static_cast<off_t>(n), POSIX_FADV_DONTNEED);
+        off += n;
+        len -= n;
+    }
+#else
+    (void)fd;
+    (void)off;
+    (void)len;
+#endif
+}
+
+static inline void wl_fadvise_drop_all(int fd) {
+#if defined(__linux__)
+    if (fd >= 0) (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#else
+    (void)fd;
+#endif
+}
+
+class WlFadviseFd {
+public:
+    WlFadviseFd() = default;
+    explicit WlFadviseFd(const std::string& path) { attach(path); }
+    ~WlFadviseFd() { close(); }
+    WlFadviseFd(const WlFadviseFd&) = delete;
+    WlFadviseFd& operator=(const WlFadviseFd&) = delete;
+
+    void attach(const std::string& path) {
+        close();
+#if defined(__linux__)
+        fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+#else
+        (void)path;
+#endif
+    }
+
+    void close() {
+#if defined(__linux__)
+        if (fd_ >= 0) {
+            (void)::posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
+            ::close(fd_);
+        }
+#endif
+        fd_ = -1;
+    }
+
+    int fd() const { return fd_; }
+
+private:
+    int fd_ = -1;
+};
+
+static bool wl_ifstream_read_tracked(std::ifstream& f, void* dst, size_t nbytes,
+                                     uint64_t& off, int fd) {
+    const size_t kChunk = 32ull << 20;
+    uint8_t* p = static_cast<uint8_t*>(dst);
+    size_t done = 0;
+    while (done < nbytes) {
+        size_t n = nbytes - done;
+        if (n > kChunk) n = kChunk;
+        f.read(reinterpret_cast<char*>(p + done), static_cast<std::streamsize>(n));
+        if (!f) return false;
+        wl_fadvise_drop_range(fd, off, static_cast<uint64_t>(n));
+        off += static_cast<uint64_t>(n);
+        done += n;
+    }
+    return true;
+}
+
+static size_t wl_fread_drop_cache(void* ptr, size_t size, size_t nmemb, FILE* stream) {
+    if (size == 0 || nmemb == 0) return 0;
+#if defined(__linux__)
+    const off_t base_off = ::ftello(stream);
+    const int fd = (base_off >= 0 && stream != nullptr) ? ::fileno(stream) : -1;
+    const size_t kChunkBytes = 32ull << 20;
+    size_t max_items = kChunkBytes / size;
+    if (max_items == 0) max_items = 1;
+    uint8_t* dst = static_cast<uint8_t*>(ptr);
+    size_t total = 0;
+    while (total < nmemb) {
+        size_t want = nmemb - total;
+        if (want > max_items) want = max_items;
+        const size_t got = ::fread(dst + total * size, size, want, stream);
+        if (got > 0 && fd >= 0 && base_off >= 0) {
+            const uint64_t chunk_off = static_cast<uint64_t>(base_off) + static_cast<uint64_t>(total * size);
+            const uint64_t chunk_len = static_cast<uint64_t>(got * size);
+            wl_fadvise_drop_range(fd, chunk_off, chunk_len);
+        }
+        total += got;
+        if (got < want) break;
+    }
+    return total;
+#else
+    return ::fread(ptr, size, nmemb, stream);
+#endif
+}
+
+static void wl_fclose_drop_cache(FILE* fp) {
+    if (!fp) return;
+#if defined(__linux__)
+    const int fd = ::fileno(fp);
+    if (fd >= 0) (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+    ::fclose(fp);
+}
+
 // Create the writable loader cache directory (running UID) and report failures
 // instead of silently dropping every cache write.
 static bool wl_ensure_cache_dir(const std::string& dir) {
@@ -164,11 +302,36 @@ public:
 
     void close_all() {
         for (auto& s : shards) {
-            if (s.base && s.base != MAP_FAILED) munmap(s.base, s.file_size);
-            if (s.fd >= 0) close(s.fd);
+            if (s.base && s.base != MAP_FAILED) {
+                wl_drop_mapped_pages(s.base, s.file_size);
+                munmap(s.base, s.file_size);
+            }
+            if (s.fd >= 0) {
+                wl_fadvise_drop_all(s.fd);
+                close(s.fd);
+            }
         }
         shards.clear();
         tensors.clear();
+    }
+
+    void drop_cache_soft() {
+        for (auto& s : shards) {
+            if (s.base && s.base != MAP_FAILED) wl_drop_mapped_pages(s.base, s.file_size);
+            if (s.fd >= 0) wl_fadvise_drop_all(s.fd);
+        }
+    }
+
+    void drop_tensor_cache(const TensorEntry& e) {
+        if (e.shard_idx < 0 || e.shard_idx >= static_cast<int>(shards.size())) return;
+        auto& s = shards[static_cast<size_t>(e.shard_idx)];
+        if (!s.base || s.base == MAP_FAILED) return;
+        if (e.offset_end <= e.offset_start) return;
+        const size_t len = e.offset_end - e.offset_start;
+        const size_t file_off = s.data_base + e.offset_start;
+        if (file_off >= s.file_size || len > s.file_size - file_off) return;
+        wl_drop_mapped_pages(s.base + file_off, len);
+        if (s.fd >= 0) wl_fadvise_drop_range(s.fd, static_cast<uint64_t>(file_off), static_cast<uint64_t>(len));
     }
 
     bool open_dir(const std::string& dir) {
@@ -308,7 +471,9 @@ private:
         uint64_t hdr_len = 0;
         memcpy(&hdr_len, p, sizeof(uint64_t));
         if (8 + hdr_len > static_cast<size_t>(st.st_size)) {
+            wl_drop_mapped_pages(p, static_cast<size_t>(st.st_size));
             munmap(p, static_cast<size_t>(st.st_size));
+            wl_fadvise_drop_all(fd);
             close(fd);
             return false;
         }
@@ -905,8 +1070,8 @@ void DrafterModelWeights::free_all() {
 bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, TargetModelWeights& out) {
     auto t0 = std::chrono::steady_clock::now();
     out.free_all();
-    if (opts.tp_size != 1 && opts.tp_size != 2) {
-        fprintf(stderr, "[q4_weight_loader] FATAL: unsupported tp_size=%d (expected 1 or 2)\n", opts.tp_size);
+    if (opts.tp_size < 1 || opts.tp_size > 4) {
+        fprintf(stderr, "[q4_weight_loader] FATAL: unsupported tp_size=%d (expected 1..4)\n", opts.tp_size);
         return false;
     }
     if (opts.rank < 0 || opts.rank >= opts.tp_size) {
@@ -956,6 +1121,7 @@ bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, 
     }
     if (!gpu_alloc_copy(&out.embed_tokens, store.data_ptr(*te_emb),
                         static_cast<size_t>(Q4Plan::VOCAB_SIZE) * Q4Plan::HIDDEN_SIZE, out.total_gpu_bytes)) return false;
+    store.drop_tensor_cache(*te_emb);
 
     if (!load_hyper_conn(store, lm_pfx + "hyper_connection_mixer.", false, opts.dense_mode, opts.num_threads,
                          out.final_hc, out.total_gpu_bytes,
@@ -1013,7 +1179,9 @@ bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, 
                 hfs.seekg(0, std::ios::beg);
                 if (sz >= 4 && (sz % sizeof(int32_t) == 0)) {
                     freq_hot.resize(sz / sizeof(int32_t));
-                    if (!hfs.read(reinterpret_cast<char*>(freq_hot.data()), sz)) freq_hot.clear();
+                    WlFadviseFd hv_fadv(hv_path);
+                    uint64_t hv_off = 0;
+                    if (!wl_ifstream_read_tracked(hfs, freq_hot.data(), sz, hv_off, hv_fadv.fd())) freq_hot.clear();
                 }
             }
         }
@@ -1089,18 +1257,21 @@ bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, 
         struct stat st{};
         if (stat(lm1_path.c_str(), &st) == 0 && static_cast<size_t>(st.st_size) == expect_sz) {
             std::ifstream ifs(lm1_path, std::ios::binary);
+            WlFadviseFd lm1_fadv(lm1_path);
+            uint64_t lm1_off = 0;
             Lm1CacheHdr hdr{};
-            if (ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr)) &&
+            if (wl_ifstream_read_tracked(ifs, &hdr, sizeof(hdr), lm1_off, lm1_fadv.fd()) &&
                 hdr.magic == LM1_MAGIC && hdr.lm_fp64 == lm_fp64 && hdr.hot_hash == hot_hash &&
                 hdr.V == d.vocab_local && hdr.hot_total == hot_total) {
-                ifs.read(reinterpret_cast<char*>(&out.lm_head_ws2_3b_hot), sizeof(float));
-                ifs.read(reinterpret_cast<char*>(h_hot_ids.data()),  static_cast<size_t>(hot_total) * sizeof(int32_t));
-                ifs.read(reinterpret_cast<char*>(h_cold_ids.data()), static_cast<size_t>(cold_rows) * sizeof(int32_t));
-                ifs.read(reinterpret_cast<char*>(h_lm_q3h.data()),   q3h_cnt * sizeof(uint4));
-                ifs.read(reinterpret_cast<char*>(h_lm_s3h.data()),   s3h_cnt * sizeof(uint32_t));
-                ifs.read(reinterpret_cast<char*>(h_lm_q1.data()),    q1_cnt  * sizeof(uint4));
-                ifs.read(reinterpret_cast<char*>(h_lm_rs1.data()),   rs1_cnt * sizeof(__half));
-                if (ifs.good()) {
+                const bool rd_ok =
+                    wl_ifstream_read_tracked(ifs, &out.lm_head_ws2_3b_hot, sizeof(float), lm1_off, lm1_fadv.fd()) &&
+                    wl_ifstream_read_tracked(ifs, h_hot_ids.data(),  static_cast<size_t>(hot_total) * sizeof(int32_t), lm1_off, lm1_fadv.fd()) &&
+                    wl_ifstream_read_tracked(ifs, h_cold_ids.data(), static_cast<size_t>(cold_rows) * sizeof(int32_t), lm1_off, lm1_fadv.fd()) &&
+                    wl_ifstream_read_tracked(ifs, h_lm_q3h.data(),   q3h_cnt * sizeof(uint4), lm1_off, lm1_fadv.fd()) &&
+                    wl_ifstream_read_tracked(ifs, h_lm_s3h.data(),   s3h_cnt * sizeof(uint32_t), lm1_off, lm1_fadv.fd()) &&
+                    wl_ifstream_read_tracked(ifs, h_lm_q1.data(),    q1_cnt  * sizeof(uint4), lm1_off, lm1_fadv.fd()) &&
+                    wl_ifstream_read_tracked(ifs, h_lm_rs1.data(),   rs1_cnt * sizeof(__half), lm1_off, lm1_fadv.fd());
+                if (rd_ok && ifs.good()) {
                     hit = true;
                     if (opts.verbose) fprintf(stderr, "[q4_weight_loader] HIT 1-bit Hot-Vocab Pass-1 lm_head cache: %s\n", lm1_path.c_str());
                 }
@@ -1231,6 +1402,8 @@ bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, 
         }
     }
 
+    store.drop_tensor_cache(*te_lm);
+
     // 3. Layer-1 PLE N-gram Embedding (128 FP8 shards -> one contiguous 20.48 GB GPU buffer!)
     {
         const std::string ppfx = lm_pfx + "layers.1.ple.";
@@ -1350,6 +1523,7 @@ bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, 
                     const size_t nb = static_cast<size_t>(ts->shape[0]) * Q4Plan::PLE_HEAD_DIM;
                     WL_CUDA_CHECK(cudaMemcpy(ple.ngram_fp8 + static_cast<size_t>(row_off) * Q4Plan::PLE_HEAD_DIM,
                                              store.data_ptr(*ts), nb, cudaMemcpyHostToDevice));
+                    store.drop_tensor_cache(*ts);
                     row_off += ts->shape[0];
                 }
                 if (opts.verbose) {
@@ -1368,6 +1542,7 @@ bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, 
                     const size_t nb = static_cast<size_t>(ts->shape[0]) * Q4Plan::PLE_HEAD_DIM * sizeof(__nv_bfloat16);
                     WL_CUDA_CHECK(cudaMemcpy(ple.ngram_bf16 + static_cast<size_t>(row_off) * Q4Plan::PLE_HEAD_DIM,
                                              store.data_ptr(*ts), nb, cudaMemcpyHostToDevice));
+                    store.drop_tensor_cache(*ts);
                     row_off += ts->shape[0];
                 }
             } else {
@@ -1407,10 +1582,10 @@ bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, 
             fprintf(stderr, "[q4_weight_loader] FATAL: failed to open --lod-patch: %s\n", opts.lod_patch_path.c_str());
             return false;
         }
-        if (std::fread(&lod_hdr, sizeof(lod_hdr), 1, fp_lod_patch) != 1 ||
+        if (wl_fread_drop_cache(&lod_hdr, sizeof(lod_hdr), 1, fp_lod_patch) != 1 ||
             lod_hdr.magic != 0x51344C4F44505443ULL || lod_hdr.num_layers != Q4Plan::NUM_LAYERS) {
             fprintf(stderr, "[q4_weight_loader] FATAL: invalid --lod-patch header in %s\n", opts.lod_patch_path.c_str());
-            std::fclose(fp_lod_patch);
+            wl_fclose_drop_cache(fp_lod_patch);
             return false;
         }
         int n_skip = 0;
@@ -1435,10 +1610,10 @@ bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, 
             float    lut4[4];
             uint32_t reserved[4];
         } hdr{};
-        if (std::fread(&hdr, sizeof(hdr), 1, fp_moe_2bit) != 1 || hdr.magic != 0x51344C4D32424954ULL ||
+        if (wl_fread_drop_cache(&hdr, sizeof(hdr), 1, fp_moe_2bit) != 1 || hdr.magic != 0x51344C4D32424954ULL ||
             hdr.num_layers != Q4Plan::NUM_LAYERS || hdr.num_experts != 256 || hdr.hidden != 2048 || hdr.inter != 512) {
             fprintf(stderr, "[q4_weight_loader] FATAL: invalid --moe-2bit header in %s\n", opts.moe_2bit_path.c_str());
-            std::fclose(fp_moe_2bit);
+            wl_fclose_drop_cache(fp_moe_2bit);
             return false;
         }
         moe_2bit_gran = hdr.granularity;
@@ -1450,7 +1625,7 @@ bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, 
             std::memcpy(&h_lut16[idx], &h2, 4);
         }
         if (!gpu_alloc_copy(&out.moe_2bit_lut16, h_lut16, 16, out.total_gpu_bytes)) {
-            std::fclose(fp_moe_2bit);
+            wl_fclose_drop_cache(fp_moe_2bit);
             return false;
         }
         if (opts.verbose) {
@@ -1940,29 +2115,29 @@ bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, 
         } lod_lm{1.0f, 1.0f, 0, 0, 0, 0};
         std::vector<uint16_t> h_lod_rt, h_lod_sg, h_lod_sh_g, h_lod_sh_u, h_lod_sh_d;
         if (use_lod_patch) {
-            if (std::fread(&lod_lm, sizeof(lod_lm), 1, fp_lod_patch) != 1) {
+            if (wl_fread_drop_cache(&lod_lm, sizeof(lod_lm), 1, fp_lod_patch) != 1) {
                 fprintf(stderr, "[q4_weight_loader] FATAL: short read on --lod-patch layer %d meta!\n", layer);
-                std::fclose(fp_lod_patch);
+                wl_fclose_drop_cache(fp_lod_patch);
                 return false;
             }
             ly.skip_routed_moe = (lod_hdr.skip_routed[layer] != 0);
             ly.moe_out_scale   = lod_lm.moe_scale;
             if (lod_lm.has_router) {
                 h_lod_rt.resize(256ull * 2048);
-                if (std::fread(h_lod_rt.data(), 2, h_lod_rt.size(), fp_lod_patch) != h_lod_rt.size()) { std::fclose(fp_lod_patch); return false; }
+                if (wl_fread_drop_cache(h_lod_rt.data(), 2, h_lod_rt.size(), fp_lod_patch) != h_lod_rt.size()) { wl_fclose_drop_cache(fp_lod_patch); return false; }
             }
             if (lod_lm.has_sh_gate) {
                 h_lod_sg.resize(2048);
-                if (std::fread(h_lod_sg.data(), 2, h_lod_sg.size(), fp_lod_patch) != h_lod_sg.size()) { std::fclose(fp_lod_patch); return false; }
+                if (wl_fread_drop_cache(h_lod_sg.data(), 2, h_lod_sg.size(), fp_lod_patch) != h_lod_sg.size()) { wl_fclose_drop_cache(fp_lod_patch); return false; }
             }
             if (lod_lm.has_sh_mlp) {
                 h_lod_sh_g.resize(512ull * 2048);
                 h_lod_sh_u.resize(512ull * 2048);
                 h_lod_sh_d.resize(2048ull * 512);
-                if (std::fread(h_lod_sh_g.data(), 2, h_lod_sh_g.size(), fp_lod_patch) != h_lod_sh_g.size() ||
-                    std::fread(h_lod_sh_u.data(), 2, h_lod_sh_u.size(), fp_lod_patch) != h_lod_sh_u.size() ||
-                    std::fread(h_lod_sh_d.data(), 2, h_lod_sh_d.size(), fp_lod_patch) != h_lod_sh_d.size()) {
-                    std::fclose(fp_lod_patch);
+                if (wl_fread_drop_cache(h_lod_sh_g.data(), 2, h_lod_sh_g.size(), fp_lod_patch) != h_lod_sh_g.size() ||
+                    wl_fread_drop_cache(h_lod_sh_u.data(), 2, h_lod_sh_u.size(), fp_lod_patch) != h_lod_sh_u.size() ||
+                    wl_fread_drop_cache(h_lod_sh_d.data(), 2, h_lod_sh_d.size(), fp_lod_patch) != h_lod_sh_d.size()) {
+                    wl_fclose_drop_cache(fp_lod_patch);
                     return false;
                 }
             }
@@ -2051,7 +2226,7 @@ bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, 
         if (use_qtip_w13 && !ly.skip_routed_moe) {
             const uint32_t kb = qtip_w13_store.layer_bits_x2(layer);
             ly.indexed_w13 = qtip_w13_store.is_indexed();
-            const size_t rq_cnt = qtip_w13_store.routed_size_u4(layer, 256ull * n_blks * 128ull * static_cast<size_t>(2u * kb));
+            const size_t rq_cnt = qtip_w13_store.routed_size_u4(layer, 256ull * n_blks * 128ull * static_cast<size_t>(2u * kb), d.moe_inter);
             const size_t rrs_cnt = 256ull * n_blks * 32ull;
             const size_t sq_cnt = static_cast<size_t>(n_blks) * 128ull * static_cast<size_t>(2u * kb);
             const size_t srs_cnt = static_cast<size_t>(n_blks) * 32ull;
@@ -2094,7 +2269,7 @@ bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, 
             const uint32_t kb = qtip_w2_store.layer_bits_x2(layer);
             const size_t g_down = d.moe_inter >> 4; // 32 (TP=1) or 16 (TP=2)
             ly.indexed_w2 = qtip_w2_store.is_indexed();
-            const size_t rq_cnt = qtip_w2_store.routed_size_u4(layer, 256ull * 64ull * g_down * static_cast<size_t>(2u * kb));
+            const size_t rq_cnt = qtip_w2_store.routed_size_u4(layer, 256ull * 64ull * g_down * static_cast<size_t>(2u * kb), d.moe_inter);
             const size_t rrs_cnt = 256ull * 2048ull;
             const size_t sq_cnt = 64ull * g_down * static_cast<size_t>(2u * kb);
             const size_t srs_cnt = 2048ull;
@@ -2164,29 +2339,29 @@ bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, 
                                                             w2_q_cnt * sizeof(uint4) + w2_s_cnt * sizeof(__half));
                 if (fseeko(fp_moe_2bit, skip_bytes, SEEK_CUR) != 0) {
                     fprintf(stderr, "[q4_weight_loader] FATAL: fseeko failed on --moe-2bit skipped layer %d!\n", layer);
-                    std::fclose(fp_moe_2bit);
-                    if (fp_lod_patch) std::fclose(fp_lod_patch);
+                    wl_fclose_drop_cache(fp_moe_2bit);
+                    if (fp_lod_patch) wl_fclose_drop_cache(fp_lod_patch);
                     return false;
                 }
             } else {
                 std::vector<uint4>  h_w13q(w13_q_cnt), h_w2q(w2_q_cnt);
                 std::vector<__half> h_w13s(w13_s_cnt), h_w2s(w2_s_cnt);
-                if (std::fread(h_w13q.data(), sizeof(uint4),  w13_q_cnt, fp_moe_2bit) != w13_q_cnt ||
-                    std::fread(h_w13s.data(), sizeof(__half), w13_s_cnt, fp_moe_2bit) != w13_s_cnt ||
-                    std::fread(h_w2q.data(),  sizeof(uint4),  w2_q_cnt,  fp_moe_2bit) != w2_q_cnt  ||
-                    std::fread(h_w2s.data(),  sizeof(__half), w2_s_cnt,  fp_moe_2bit) != w2_s_cnt) {
+                if (wl_fread_drop_cache(h_w13q.data(), sizeof(uint4),  w13_q_cnt, fp_moe_2bit) != w13_q_cnt ||
+                    wl_fread_drop_cache(h_w13s.data(), sizeof(__half), w13_s_cnt, fp_moe_2bit) != w13_s_cnt ||
+                    wl_fread_drop_cache(h_w2q.data(),  sizeof(uint4),  w2_q_cnt,  fp_moe_2bit) != w2_q_cnt  ||
+                    wl_fread_drop_cache(h_w2s.data(),  sizeof(__half), w2_s_cnt,  fp_moe_2bit) != w2_s_cnt) {
                     fprintf(stderr, "[q4_weight_loader] FATAL: short read on --moe-2bit layer %d!\n", layer);
-                    std::fclose(fp_moe_2bit);
-                    if (fp_lod_patch) std::fclose(fp_lod_patch);
+                    wl_fclose_drop_cache(fp_moe_2bit);
+                    if (fp_lod_patch) wl_fclose_drop_cache(fp_lod_patch);
                     return false;
                 }
-                if (d.tp_size == 2) {
-                    const size_t nb_loc = 16ull;
-                    const size_t nb_off = static_cast<size_t>(d.rank) * 16ull;
+                if (d.tp_size > 1) {
+                    const size_t nb_loc = static_cast<size_t>(d.moe_n_blks);
+                    const size_t nb_off = static_cast<size_t>(d.moe_inter_off >> 4);
                     const size_t q13_per_nb = 32ull * 32ull;
                     const size_t s13_per_nb = (moe_2bit_gran == 64) ? (32ull * 32ull) : 32ull;
-                    const size_t kb_loc = 4ull;
-                    const size_t kb_off = static_cast<size_t>(d.rank) * 4ull;
+                    const size_t kb_loc = static_cast<size_t>(d.moe_inter >> 6);
+                    const size_t kb_off = static_cast<size_t>(d.moe_inter_off >> 6);
                     std::vector<uint4>  loc_w13q(256ull * nb_loc * q13_per_nb);
                     std::vector<__half> loc_w13s(256ull * nb_loc * s13_per_nb);
                     std::vector<uint4>  loc_w2q(256ull * 64ull * kb_loc * 32ull);
@@ -2203,9 +2378,9 @@ bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, 
                                         kb_loc * 32ull * sizeof(uint4));
                         }
                     }
-                    if (!gpu_alloc_copy(&ly.moe_w13_2bit_q, loc_w13q.data(), loc_w13q.size(), out.total_gpu_bytes)) { std::fclose(fp_moe_2bit); if (fp_lod_patch) std::fclose(fp_lod_patch); return false; }
-                    if (!gpu_alloc_copy(&ly.moe_w13_2bit_s, loc_w13s.data(), loc_w13s.size(), out.total_gpu_bytes)) { std::fclose(fp_moe_2bit); if (fp_lod_patch) std::fclose(fp_lod_patch); return false; }
-                    if (!gpu_alloc_copy(&ly.moe_w2_2bit_q,  loc_w2q.data(),  loc_w2q.size(),  out.total_gpu_bytes)) { std::fclose(fp_moe_2bit); if (fp_lod_patch) std::fclose(fp_lod_patch); return false; }
+                    if (!gpu_alloc_copy(&ly.moe_w13_2bit_q, loc_w13q.data(), loc_w13q.size(), out.total_gpu_bytes)) { wl_fclose_drop_cache(fp_moe_2bit); if (fp_lod_patch) wl_fclose_drop_cache(fp_lod_patch); return false; }
+                    if (!gpu_alloc_copy(&ly.moe_w13_2bit_s, loc_w13s.data(), loc_w13s.size(), out.total_gpu_bytes)) { wl_fclose_drop_cache(fp_moe_2bit); if (fp_lod_patch) wl_fclose_drop_cache(fp_lod_patch); return false; }
+                    if (!gpu_alloc_copy(&ly.moe_w2_2bit_q,  loc_w2q.data(),  loc_w2q.size(),  out.total_gpu_bytes)) { wl_fclose_drop_cache(fp_moe_2bit); if (fp_lod_patch) wl_fclose_drop_cache(fp_lod_patch); return false; }
                     if (moe_2bit_gran == 64) {
                         std::vector<__half> loc_w2s(256ull * 64ull * kb_loc * 32ull);
                         for (size_t eh = 0; eh < 256ull * 64ull; ++eh) {
@@ -2213,15 +2388,15 @@ bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, 
                                         h_w2s.data() + (eh * 8ull + kb_off) * 32ull,
                                         kb_loc * 32ull * sizeof(__half));
                         }
-                        if (!gpu_alloc_copy(&ly.moe_w2_2bit_s, loc_w2s.data(), loc_w2s.size(), out.total_gpu_bytes)) { std::fclose(fp_moe_2bit); if (fp_lod_patch) std::fclose(fp_lod_patch); return false; }
+                        if (!gpu_alloc_copy(&ly.moe_w2_2bit_s, loc_w2s.data(), loc_w2s.size(), out.total_gpu_bytes)) { wl_fclose_drop_cache(fp_moe_2bit); if (fp_lod_patch) wl_fclose_drop_cache(fp_lod_patch); return false; }
                     } else {
-                        if (!gpu_alloc_copy(&ly.moe_w2_2bit_s, h_w2s.data(), w2_s_cnt, out.total_gpu_bytes)) { std::fclose(fp_moe_2bit); if (fp_lod_patch) std::fclose(fp_lod_patch); return false; }
+                        if (!gpu_alloc_copy(&ly.moe_w2_2bit_s, h_w2s.data(), w2_s_cnt, out.total_gpu_bytes)) { wl_fclose_drop_cache(fp_moe_2bit); if (fp_lod_patch) wl_fclose_drop_cache(fp_lod_patch); return false; }
                     }
                 } else {
-                    if (!gpu_alloc_copy(&ly.moe_w13_2bit_q, h_w13q.data(), w13_q_cnt, out.total_gpu_bytes)) { std::fclose(fp_moe_2bit); if (fp_lod_patch) std::fclose(fp_lod_patch); return false; }
-                    if (!gpu_alloc_copy(&ly.moe_w13_2bit_s, h_w13s.data(), w13_s_cnt, out.total_gpu_bytes)) { std::fclose(fp_moe_2bit); if (fp_lod_patch) std::fclose(fp_lod_patch); return false; }
-                    if (!gpu_alloc_copy(&ly.moe_w2_2bit_q,  h_w2q.data(),  w2_q_cnt,  out.total_gpu_bytes)) { std::fclose(fp_moe_2bit); if (fp_lod_patch) std::fclose(fp_lod_patch); return false; }
-                    if (!gpu_alloc_copy(&ly.moe_w2_2bit_s,  h_w2s.data(),  w2_s_cnt,  out.total_gpu_bytes)) { std::fclose(fp_moe_2bit); if (fp_lod_patch) std::fclose(fp_lod_patch); return false; }
+                    if (!gpu_alloc_copy(&ly.moe_w13_2bit_q, h_w13q.data(), w13_q_cnt, out.total_gpu_bytes)) { wl_fclose_drop_cache(fp_moe_2bit); if (fp_lod_patch) wl_fclose_drop_cache(fp_lod_patch); return false; }
+                    if (!gpu_alloc_copy(&ly.moe_w13_2bit_s, h_w13s.data(), w13_s_cnt, out.total_gpu_bytes)) { wl_fclose_drop_cache(fp_moe_2bit); if (fp_lod_patch) wl_fclose_drop_cache(fp_lod_patch); return false; }
+                    if (!gpu_alloc_copy(&ly.moe_w2_2bit_q,  h_w2q.data(),  w2_q_cnt,  out.total_gpu_bytes)) { wl_fclose_drop_cache(fp_moe_2bit); if (fp_lod_patch) wl_fclose_drop_cache(fp_lod_patch); return false; }
+                    if (!gpu_alloc_copy(&ly.moe_w2_2bit_s,  h_w2s.data(),  w2_s_cnt,  out.total_gpu_bytes)) { wl_fclose_drop_cache(fp_moe_2bit); if (fp_lod_patch) wl_fclose_drop_cache(fp_lod_patch); return false; }
                 }
                 ly.use_moe_2bit = true;
                 ly.moe_2bit_g64 = (moe_2bit_gran == 64);
@@ -2294,8 +2469,8 @@ bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, 
             });
             if (!ok_moe) {
                 fprintf(stderr, "[q4_weight_loader] layer %d missing MoE expert tensors\n", layer);
-                if (fp_moe_2bit) std::fclose(fp_moe_2bit);
-    if (fp_lod_patch) std::fclose(fp_lod_patch);
+                if (fp_moe_2bit) wl_fclose_drop_cache(fp_moe_2bit);
+    if (fp_lod_patch) wl_fclose_drop_cache(fp_lod_patch);
                 return false;
             }
             if (!skip_nvfp4_w13) {
@@ -2309,9 +2484,10 @@ bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, 
                 if (!gpu_alloc_copy(&ly.moe_w2_ws2,  h_w2_ws2.data(),  h_w2_ws2.size(),  out.total_gpu_bytes)) return false;
             }
         }
+        store.drop_cache_soft();
     }
-    if (fp_moe_2bit) std::fclose(fp_moe_2bit);
-    if (fp_lod_patch) std::fclose(fp_lod_patch);
+    if (fp_moe_2bit) wl_fclose_drop_cache(fp_moe_2bit);
+    if (fp_lod_patch) wl_fclose_drop_cache(fp_lod_patch);
 
     auto t1 = std::chrono::steady_clock::now();
     double dt = std::chrono::duration<double>(t1 - t0).count();
@@ -2379,20 +2555,24 @@ bool load_drafter_weights(const std::string& drafter_dir, DrafterModelWeights& o
     static constexpr uint64_t DR3_MAGIC = 0x51344446323301ULL;
     const std::string dr3_path = cache_dir + "/q4_dr3bit_dflash2.bin";
     std::ifstream ifs_dr3;
+    WlFadviseFd dr3_fadv;
+    uint64_t dr3_off = 0;
     std::ofstream ofs_dr3;
     bool dr3_hit = false;
     if (quant_mode == 3) {
         struct stat st{};
         if (stat(dr3_path.c_str(), &st) == 0 && static_cast<size_t>(st.st_size) > sizeof(Dr3CacheHdr)) {
             ifs_dr3.open(dr3_path, std::ios::binary);
+            dr3_fadv.attach(dr3_path);
             Dr3CacheHdr hdr{};
-            if (ifs_dr3.read(reinterpret_cast<char*>(&hdr), sizeof(hdr)) &&
+            if (wl_ifstream_read_tracked(ifs_dr3, &hdr, sizeof(hdr), dr3_off, dr3_fadv.fd()) &&
                 hdr.magic == DR3_MAGIC && hdr.fc_fp64 == fc_fp64 &&
                 hdr.num_layers == Q4Plan::DRAFT_NUM_LAYERS && hdr.fc_in == Q4Plan::DRAFT_FC_IN_DIM) {
                 dr3_hit = true;
                 if (verbose) fprintf(stderr, "[q4_weight_loader] HIT 3-bit DFlash2 cache: %s\n", dr3_path.c_str());
             } else {
                 ifs_dr3.close();
+                dr3_fadv.close();
             }
         }
         if (!dr3_hit) {
@@ -2412,9 +2592,9 @@ bool load_drafter_weights(const std::string& drafter_dir, DrafterModelWeights& o
         const size_t s3_n = 64ull * n_sg * 32;
         std::vector<uint4> q(q3_n); std::vector<uint32_t> s(s3_n);
         if (dr3_hit) {
-            ifs_dr3.read(reinterpret_cast<char*>(&out.fc_w_ws2_3b), sizeof(float));
-            ifs_dr3.read(reinterpret_cast<char*>(q.data()), q3_n * sizeof(uint4));
-            ifs_dr3.read(reinterpret_cast<char*>(s.data()), s3_n * sizeof(uint32_t));
+            (void)wl_ifstream_read_tracked(ifs_dr3, &out.fc_w_ws2_3b, sizeof(float), dr3_off, dr3_fadv.fd());
+            (void)wl_ifstream_read_tracked(ifs_dr3, q.data(), q3_n * sizeof(uint4), dr3_off, dr3_fadv.fd());
+            (void)wl_ifstream_read_tracked(ifs_dr3, s.data(), s3_n * sizeof(uint32_t), dr3_off, dr3_fadv.fd());
         } else {
             out.fc_w_ws2_3b = quantize_bf16_to_warp32_3bit_had32(fc_src, Q4Plan::DRAFT_FC_IN_DIM, 0, 2048, 0, Q4Plan::DRAFT_FC_IN_DIM, 0, false, 0, q.data(), s.data(), num_threads);
             if (ofs_dr3) {
@@ -2495,18 +2675,18 @@ bool load_drafter_weights(const std::string& drafter_dir, DrafterModelWeights& o
             std::vector<uint4> q_qkv(qkv_q3), q_o(o_q3), q_gu(gu_q3), q_dn(dn_q3);
             std::vector<uint32_t> s_qkv(qkv_s3), s_o(o_s3), s_gu(gu_s3), s_dn(dn_s3);
             if (dr3_hit) {
-                ifs_dr3.read(reinterpret_cast<char*>(&ly.w_qkv_ws2_3b), sizeof(float));
-                ifs_dr3.read(reinterpret_cast<char*>(q_qkv.data()), qkv_q3 * sizeof(uint4));
-                ifs_dr3.read(reinterpret_cast<char*>(s_qkv.data()), qkv_s3 * sizeof(uint32_t));
-                ifs_dr3.read(reinterpret_cast<char*>(&ly.w_o_ws2_3b), sizeof(float));
-                ifs_dr3.read(reinterpret_cast<char*>(q_o.data()), o_q3 * sizeof(uint4));
-                ifs_dr3.read(reinterpret_cast<char*>(s_o.data()), o_s3 * sizeof(uint32_t));
-                ifs_dr3.read(reinterpret_cast<char*>(ly.w_gu_ws2_3b), 2 * sizeof(float));
-                ifs_dr3.read(reinterpret_cast<char*>(q_gu.data()), gu_q3 * sizeof(uint4));
-                ifs_dr3.read(reinterpret_cast<char*>(s_gu.data()), gu_s3 * sizeof(uint32_t));
-                ifs_dr3.read(reinterpret_cast<char*>(&ly.w_dn_ws2_3b), sizeof(float));
-                ifs_dr3.read(reinterpret_cast<char*>(q_dn.data()), dn_q3 * sizeof(uint4));
-                ifs_dr3.read(reinterpret_cast<char*>(s_dn.data()), dn_s3 * sizeof(uint32_t));
+                (void)wl_ifstream_read_tracked(ifs_dr3, &ly.w_qkv_ws2_3b, sizeof(float), dr3_off, dr3_fadv.fd());
+                (void)wl_ifstream_read_tracked(ifs_dr3, q_qkv.data(), qkv_q3 * sizeof(uint4), dr3_off, dr3_fadv.fd());
+                (void)wl_ifstream_read_tracked(ifs_dr3, s_qkv.data(), qkv_s3 * sizeof(uint32_t), dr3_off, dr3_fadv.fd());
+                (void)wl_ifstream_read_tracked(ifs_dr3, &ly.w_o_ws2_3b, sizeof(float), dr3_off, dr3_fadv.fd());
+                (void)wl_ifstream_read_tracked(ifs_dr3, q_o.data(), o_q3 * sizeof(uint4), dr3_off, dr3_fadv.fd());
+                (void)wl_ifstream_read_tracked(ifs_dr3, s_o.data(), o_s3 * sizeof(uint32_t), dr3_off, dr3_fadv.fd());
+                (void)wl_ifstream_read_tracked(ifs_dr3, ly.w_gu_ws2_3b, 2 * sizeof(float), dr3_off, dr3_fadv.fd());
+                (void)wl_ifstream_read_tracked(ifs_dr3, q_gu.data(), gu_q3 * sizeof(uint4), dr3_off, dr3_fadv.fd());
+                (void)wl_ifstream_read_tracked(ifs_dr3, s_gu.data(), gu_s3 * sizeof(uint32_t), dr3_off, dr3_fadv.fd());
+                (void)wl_ifstream_read_tracked(ifs_dr3, &ly.w_dn_ws2_3b, sizeof(float), dr3_off, dr3_fadv.fd());
+                (void)wl_ifstream_read_tracked(ifs_dr3, q_dn.data(), dn_q3 * sizeof(uint4), dr3_off, dr3_fadv.fd());
+                (void)wl_ifstream_read_tracked(ifs_dr3, s_dn.data(), dn_s3 * sizeof(uint32_t), dr3_off, dr3_fadv.fd());
             } else {
                 ly.w_qkv_ws2_3b   = quantize_bf16_to_warp32_3bit_had32(h_qkv.data(), 2048, 0, Q4Plan::DRAFT_QKV_DIM, 0, 2048, 0, false, 0, q_qkv.data(), s_qkv.data(), num_threads);
                 ly.w_o_ws2_3b     = quantize_bf16_to_warp32_3bit_had32(h_o, 2048, 0, 2048, 0, 2048, 0, false, 0, q_o.data(), s_o.data(), num_threads);
@@ -2580,8 +2760,13 @@ bool load_drafter_weights(const std::string& drafter_dir, DrafterModelWeights& o
         if (!gpu_alloc_copy(&ly.attn_conv_proj, store.data_ptr(*t_acp), 512ull * 2048,   out.total_gpu_bytes)) return false;
         if (!gpu_alloc_copy(&ly.mlp_conv_base,  store.data_ptr(*t_mcb), 2ull * 2 * 2048, out.total_gpu_bytes)) return false;
         if (!gpu_alloc_copy(&ly.mlp_conv_proj,  store.data_ptr(*t_mcp), 512ull * 2048,   out.total_gpu_bytes)) return false;
+        store.drop_cache_soft();
     }
 
+    if (dr3_hit) {
+        ifs_dr3.close();
+        dr3_fadv.close();
+    }
     if (ofs_dr3) {
         ofs_dr3.flush();
         if (ofs_dr3.good()) { ofs_dr3.close(); rename((dr3_path + ".tmp").c_str(), dr3_path.c_str()); }
@@ -2592,6 +2777,7 @@ bool load_drafter_weights(const std::string& drafter_dir, DrafterModelWeights& o
     if (!gpu_alloc_copy(&out.sel_hidden_proj, store.data_ptr(*t_sel_hp), static_cast<size_t>(sr) * 2048, out.total_gpu_bytes)) return false;
     if (!gpu_alloc_copy(&out.sel_pred_cb,     store.data_ptr(*t_sel_pc), static_cast<size_t>(Q4Plan::VOCAB_SIZE) * sr, out.total_gpu_bytes)) return false;
     if (!gpu_alloc_copy(&out.sel_succ_cb,     store.data_ptr(*t_sel_sc), static_cast<size_t>(Q4Plan::VOCAB_SIZE) * sr, out.total_gpu_bytes)) return false;
+    store.drop_cache_soft();
 
     out.loaded = true;
     out.is_dflash2 = true;
@@ -2950,6 +3136,7 @@ bool load_dspark16_weights(const std::string& dspark_dir, DrafterModelWeights& o
             if (!gpu_alloc_copy(&out.lm32k_fp8, f_lm32.data(), f_lm32.size(), out.total_gpu_bytes)) return false;
         }
     }
+    tgt_store_ext.drop_cache_soft();
 
     // Per-layer norms, convs, BF16 w_qkv (store_ctx_kv) + FP8 5L backbone (fast B=64 cuBLASLt TC!)
     for (int d = 0; d < Q4Plan::DRAFT_NUM_LAYERS; ++d) {
@@ -3022,6 +3209,8 @@ bool load_dspark16_weights(const std::string& dspark_dir, DrafterModelWeights& o
             if (!gpu_alloc_copy(&ly.mlp_conv_base,  store.data_ptr(*t_mcb), 2ull * 2 * 2048, out.total_gpu_bytes)) return false;
         if (!st_same((pfx + "mlp_conv.kernel_projection.weight").c_str()))
             if (!gpu_alloc_copy(&ly.mlp_conv_proj,  store.data_ptr(*t_mcp), 512ull * 2048,   out.total_gpu_bytes)) return false;
+        store.drop_cache_soft();
+        share_store.drop_cache_soft();
     }
 
     // 6. Dual-Gated 8-Table WideEngram-56 (share 2.0 GiB frozen tables when byte-identical!)
@@ -3039,6 +3228,11 @@ bool load_dspark16_weights(const std::string& dspark_dir, DrafterModelWeights& o
             if (i == 4) out.engram_slots_56 = static_cast<int>(n_slots);
             if (!st_same(eng_names[i])) {
                 if (!gpu_alloc_copy(&out.eng_tables[i], store.data_ptr(*te), n_slots * out.selector_rank, out.total_gpu_bytes)) return false;
+            }
+            store.drop_tensor_cache(*te);
+            if (have_share_st) {
+                const auto* te_share = share_store.get(eng_names[i]);
+                if (te_share) share_store.drop_tensor_cache(*te_share);
             }
         }
         const auto* t_qp   = store.get("engram.q_proj.weight");
@@ -3063,6 +3257,8 @@ bool load_dspark16_weights(const std::string& dspark_dir, DrafterModelWeights& o
         out.eng_gate_scale_56 = store.read_scalar_f32("engram.gate_scale_56", 4.0f);
         out.eng_gate_bias_56  = store.read_scalar_f32("engram.gate_bias_56", 0.0f);
     }
+    store.drop_cache_soft();
+    share_store.drop_cache_soft();
     }
     if (!share) {
 
@@ -3070,6 +3266,8 @@ bool load_dspark16_weights(const std::string& dspark_dir, DrafterModelWeights& o
     {
         std::string mpath = dspark_dir + "/q4_macro_forge.bin";
         std::ifstream mf(mpath, std::ios::binary);
+        WlFadviseFd mf_fadv(mpath);
+        uint64_t mf_off = 0;
         if (mf) {
             struct MFHeader {
                 uint64_t magic;
@@ -3080,7 +3278,7 @@ bool load_dspark16_weights(const std::string& dspark_dir, DrafterModelWeights& o
             };
             static_assert(sizeof(MFHeader) == 64, "MFHeader must be 64 bytes");
             MFHeader h{};
-            mf.read(reinterpret_cast<char*>(&h), sizeof(h));
+            (void)wl_ifstream_read_tracked(mf, &h, sizeof(h), mf_off, mf_fadv.fd());
             constexpr uint64_t MF_MAGIC = 0x51344D4143524F47ULL; // "Q4MACROG"
             if (mf && h.magic == MF_MAGIC && h.hidden == 2048 && h.max_len <= 6 &&
                 h.gate_hidden > 0 && h.gate_hidden <= 2048 && h.num_idioms > 0 && h.num_ctx > 0) {
@@ -3088,7 +3286,7 @@ bool load_dspark16_weights(const std::string& dspark_dir, DrafterModelWeights& o
                 const size_t NC = h.num_ctx;
                 const size_t GH = h.gate_hidden;
                 std::vector<uint32_t> raw(N * 10), lengths(N), first(N), prevs(N), toks(N * 6);
-                mf.read(reinterpret_cast<char*>(raw.data()), raw.size() * sizeof(uint32_t));
+                (void)wl_ifstream_read_tracked(mf, raw.data(), raw.size() * sizeof(uint32_t), mf_off, mf_fadv.fd());
                 for (size_t i = 0; i < N; ++i) {
                     lengths[i] = raw[i * 10 + 0];
                     first[i]   = raw[i * 10 + 1];
@@ -3101,18 +3299,18 @@ bool load_dspark16_weights(const std::string& dspark_dir, DrafterModelWeights& o
                 std::vector<float> w1h(GH * 2048), b1h(GH), w1t(GH * 2048), w1p(GH * 2048);
                 std::vector<float> w1d(GH), w1c(GH), w1r(GH), w2(GH);
                 float b2 = 0.0f;
-                mf.read(reinterpret_cast<char*>(keys.data()), keys.size() * sizeof(uint64_t));
-                mf.read(reinterpret_cast<char*>(cids.data()), cids.size() * sizeof(uint32_t));
-                mf.read(reinterpret_cast<char*>(cp.data()), cp.size() * sizeof(float));
-                mf.read(reinterpret_cast<char*>(w1h.data()), w1h.size() * sizeof(float));
-                mf.read(reinterpret_cast<char*>(b1h.data()), b1h.size() * sizeof(float));
-                mf.read(reinterpret_cast<char*>(w1t.data()), w1t.size() * sizeof(float));
-                mf.read(reinterpret_cast<char*>(w1p.data()), w1p.size() * sizeof(float));
-                mf.read(reinterpret_cast<char*>(w1d.data()), w1d.size() * sizeof(float));
-                mf.read(reinterpret_cast<char*>(w1c.data()), w1c.size() * sizeof(float));
-                mf.read(reinterpret_cast<char*>(w1r.data()), w1r.size() * sizeof(float));
-                mf.read(reinterpret_cast<char*>(w2.data()), w2.size() * sizeof(float));
-                mf.read(reinterpret_cast<char*>(&b2), sizeof(float));
+                (void)wl_ifstream_read_tracked(mf, keys.data(), keys.size() * sizeof(uint64_t), mf_off, mf_fadv.fd());
+                (void)wl_ifstream_read_tracked(mf, cids.data(), cids.size() * sizeof(uint32_t), mf_off, mf_fadv.fd());
+                (void)wl_ifstream_read_tracked(mf, cp.data(), cp.size() * sizeof(float), mf_off, mf_fadv.fd());
+                (void)wl_ifstream_read_tracked(mf, w1h.data(), w1h.size() * sizeof(float), mf_off, mf_fadv.fd());
+                (void)wl_ifstream_read_tracked(mf, b1h.data(), b1h.size() * sizeof(float), mf_off, mf_fadv.fd());
+                (void)wl_ifstream_read_tracked(mf, w1t.data(), w1t.size() * sizeof(float), mf_off, mf_fadv.fd());
+                (void)wl_ifstream_read_tracked(mf, w1p.data(), w1p.size() * sizeof(float), mf_off, mf_fadv.fd());
+                (void)wl_ifstream_read_tracked(mf, w1d.data(), w1d.size() * sizeof(float), mf_off, mf_fadv.fd());
+                (void)wl_ifstream_read_tracked(mf, w1c.data(), w1c.size() * sizeof(float), mf_off, mf_fadv.fd());
+                (void)wl_ifstream_read_tracked(mf, w1r.data(), w1r.size() * sizeof(float), mf_off, mf_fadv.fd());
+                (void)wl_ifstream_read_tracked(mf, w2.data(), w2.size() * sizeof(float), mf_off, mf_fadv.fd());
+                (void)wl_ifstream_read_tracked(mf, &b2, sizeof(float), mf_off, mf_fadv.fd());
                 if (mf) {
                     if (!gpu_alloc_copy(&out.macro_lengths, lengths.data(), lengths.size(), out.total_gpu_bytes)) return false;
                     if (!gpu_alloc_copy(&out.macro_first, first.data(), first.size(), out.total_gpu_bytes)) return false;

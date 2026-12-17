@@ -7,11 +7,12 @@
 namespace w9_lm {
 using bf = __nv_bfloat16;
 using packed = unsigned long long;
-constexpr int K = 2048, GROUPS = K / 16, MAX_M = 32, WIDE_M = 160;
+constexpr int K = 2048, GROUPS = K / 16, SEGS = 16, MAX_M = 32, WIDE_M = 160;
 struct Workspace {
     int xq[GROUPS][WIDE_M][4];
     float xs[GROUPS][WIDE_M];
     float2 hx[WIDE_M];
+    float2 hx16[WIDE_M][SEGS];
 };
 
 // Four little-endian E2M1 nibbles -> four signed bytes holding 2*value.
@@ -47,28 +48,37 @@ __device__ __forceinline__ float2 sum_warp(float2 a) {
     return a;
 }
 
-// One-time check against the actual in-memory BF16 weights. No assumption
-// about the quantizer, PCA orthogonality, or a partially hashed sidecar.
-// wr[row] = (||w - proxy||, ||proxy||), rounded outward.
+// One-time check against the actual in-memory BF16 weights.
+// SoA coalesced __half2 layout: wr[s * V + row] = outward-rounded FP16 (||w_s - proxy_s||, ||proxy_s||)
+// (15.89 MiB total on TP=1 -> 100% L2-resident & 100% unit-stride coalesced!).
+__device__ __forceinline__ __half2 pack_ru_h2(float x, float y, bool ok) {
+    const __half hx = ok ? __float2half_ru(x) : __float2half_ru(CUDART_INF_F);
+    const __half hy = ok ? __float2half_ru(y) : __float2half_ru(CUDART_INF_F);
+    return __halves2half2(hx, hy);
+}
+
 __global__ void w9_lm_radius_k(const bf* w, const uint4* q, const uint16_t* s,
-                               float ws2, float2* wr) {
+                               float ws2, __half2* wr, int V) {
     const int lane = threadIdx.x & 31;
     const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
-    float2 sum = make_float2(0.f, 0.f);
+    if (row >= V) return;
+    float2 seg_sum[2] = {make_float2(0.f, 0.f), make_float2(0.f, 0.f)};
     bool valid = ws2 >= 0x1p-40f && ws2 <= 1.f;
-    #pragma unroll 1
-    for (int g = lane; g < 64; g += 32) {
+    #pragma unroll
+    for (int it = 0; it < 2; ++it) {
+        const int g = it * 32 + lane;
         const int off = ((row >> 5) * 64 + g) * 32 + (row & 31);
         const float2 sp = scales(s[off]);
         const uint4 words = q[off];
         valid &= isfinite(sp.x) && isfinite(sp.y);
+        float2 sum = make_float2(0.f, 0.f);
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const unsigned word = reinterpret_cast<const unsigned*>(&words)[j >> 1];
             const unsigned bytes = unpack(word >> (16 * (j & 1)));
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                const float a = __bfloat162float(w[row * K + 32 * g + 4 * j + i]);
+                const float a = __bfloat162float(w[static_cast<size_t>(row) * K + 32 * g + 4 * j + i]);
                 const int qi = int(int8_t(bytes >> (8 * i)));
                 const float b = float(qi) * (j < 4 ? sp.x : sp.y);  // exact
                 valid &= fabsf(a) <= 0x1p10f;
@@ -76,15 +86,23 @@ __global__ void w9_lm_radius_k(const bf* w, const uint4* q, const uint16_t* s,
                 sum.y = sq(__fmul_ru(fabsf(b), ws2), sum.y);
             }
         }
+        #pragma unroll
+        for (int d = 2; d; d >>= 1) {
+            sum.x = __fadd_ru(sum.x, __shfl_xor_sync(~0u, sum.x, d));
+            sum.y = __fadd_ru(sum.y, __shfl_xor_sync(~0u, sum.y, d));
+        }
+        seg_sum[it] = sum;
     }
-    sum = sum_warp(sum);
     const bool ok = __all_sync(~0u, valid);
-    if (!lane) wr[row] = make_float2(ok ? __fsqrt_ru(sum.x) : CUDART_INF_F,
-                                     __fsqrt_ru(sum.y));
+    if ((lane & 3) == 0) {
+        const int s0 = lane >> 2;
+        wr[static_cast<size_t>(s0) * V + row]     = pack_ru_h2(__fsqrt_ru(seg_sum[0].x), __fsqrt_ru(seg_sum[0].y), ok);
+        wr[static_cast<size_t>(8 + s0) * V + row] = pack_ru_h2(__fsqrt_ru(seg_sum[1].x), __fsqrt_ru(seg_sum[1].y), ok);
+    }
 }
 
-// Per-16 symmetric activation bytes. The measured error of the reconstructed
-// vector is part of the proof, so quantizer ties need no special convention.
+// Per-16 symmetric activation bytes + 16-segment (16 x 128-dim) outward-rounded
+// Cauchy-Schwarz coefficients (r_coeff_s, p_coeff_s).
 __global__ void w9_lm_quant_k(const bf* x, Workspace* tmp, packed* best,
                               uint32_t* reach, int* count, float* hn) {
     const int m = blockIdx.x, g = threadIdx.x;
@@ -113,7 +131,21 @@ __global__ void w9_lm_quant_k(const bf* x, Workspace* tmp, packed* best,
         }
         tmp->xq[g][m][j] = int(bytes);
     }
-    if (!valid) sum.x = CUDART_INF_F;
+    const bool all_ok = __syncthreads_and(valid);
+    if (!all_ok) sum.x = CUDART_INF_F;
+    float2 seg = sum;
+    #pragma unroll
+    for (int d = 4; d; d >>= 1) {
+        seg.x = __fadd_ru(seg.x, __shfl_xor_sync(~0u, seg.x, d));
+        seg.y = __fadd_ru(seg.y, __shfl_xor_sync(~0u, seg.y, d));
+    }
+    if ((g & 7) == 0) {
+        const float hs = all_ok ? __fsqrt_ru(seg.x) : CUDART_INF_F;
+        const float es = __fsqrt_ru(seg.y);
+        const float r_coeff = __fmaf_ru(0x1p-16f, hs, hs);
+        const float p_coeff = __fmaf_ru(0x1p-16f, __fadd_ru(2.f * hs, es), es);
+        tmp->hx16[m][g >> 3] = make_float2(r_coeff, p_coeff);
+    }
     __shared__ float2 partial[4];
     sum = sum_warp(sum);
     if (!(g & 31)) partial[g >> 5] = sum;
@@ -131,18 +163,20 @@ __global__ void w9_lm_quant_k(const bf* x, Workspace* tmp, packed* best,
     }
 }
 
-// With H=||h||, E=||h-xq||, P=||proxy||, R=||w-proxy||, Cauchy gives
-// |w.h - proxy.xq| <= RH + PE. The canonical dot has <=69 RN stages,
-// the surrogate <=129 (exact integer MMA, exact FP8 scale product,
-// 128 FP32 FMAs, final scale). gamma_129 < 2^-16. Add that factor
-// times (P+R)H + P(H+E) plus absolute slack for any flushed subnormals.
-// Truncating both upper and lower ordered keys to 16 bits is monotone.
-__device__ __forceinline__ uint16_t upper16(float z, float2 wr, float2 hx) {
-    if (!isfinite(z) || !isfinite(wr.x) || !isfinite(hx.x)) return 0xffffu;
-    const float r_coeff = __fmaf_ru(0x1p-16f, hx.x, hx.x);
-    const float p_coeff = __fmaf_ru(0x1p-16f, __fadd_ru(2.f * hx.x, hx.y), hx.y);
-    const float d = __fmaf_ru(wr.x, r_coeff, __fmaf_ru(wr.y, p_coeff, 0x1p-48f));
-    return uint16_t(q4_lm_cert::f32_to_ord_u32(__fadd_ru(z, d)) >> 16);
+// 16-segment (16 x 128-dim) outward-rounded Cauchy-Schwarz upper bound:
+// |w.h - proxy.xq| <= sum_{s=0..15} (R_s * r_coeff_s + P_s * p_coeff_s) + 2^-48.
+__device__ __forceinline__ uint16_t upper16_seg16(float z, const float2* __restrict__ wr16,
+                                                  const float2* __restrict__ hx16) {
+    if (!isfinite(z)) return 0xffffu;
+    float d = 0x1p-48f;
+    #pragma unroll
+    for (int s = 0; s < SEGS; ++s) {
+        const float2 wv = wr16[s];
+        const float2 hv = hx16[s];
+        d = __fmaf_ru(wv.x, hv.x, __fmaf_ru(wv.y, hv.y, d));
+    }
+    const float ub = __fadd_ru(z, d);
+    return isfinite(ub) ? uint16_t(q4_lm_cert::f32_to_ord_u32(ub) >> 16) : 0xffffu;
 }
 
 // PTX m16n8k16 signed integer layout. Every 16-term sum fits 15 bits
@@ -159,7 +193,7 @@ __device__ __forceinline__ int4 dot16(unsigned a, unsigned b, int x) {
 template<int NT>
 __global__ void __launch_bounds__(128)
 w9_lm_screen_k(const Workspace* __restrict__ tmp, const uint4* __restrict__ q, const uint16_t* __restrict__ s, float ws2,
-               const float2* __restrict__ radius, uint16_t* __restrict__ upper, packed* __restrict__ best, int M, int V, int off,
+               const __half2* __restrict__ radius, uint16_t* __restrict__ upper, packed* __restrict__ best, int M, int V, int off,
                const int* __restrict__ raw = nullptr, int threshold = 0) {
     if (raw && *raw <= threshold) return;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -206,7 +240,13 @@ w9_lm_screen_k(const Workspace* __restrict__ tmp, const uint4* __restrict__ q, c
     }
     __shared__ float logits[4][8][33];
     __shared__ packed local[4][NT*8];
-    const float2 wr = radius[row];
+    __shared__ float2 s_hx16[NT*8][SEGS];
+    for (int idx = tid; idx < M * SEGS; idx += 128)
+        s_hx16[idx >> 4][idx & 15] = tmp->hx16[idx >> 4][idx & 15];
+    __syncthreads();
+    float2 wr16[SEGS];
+    #pragma unroll
+    for (int sg = 0; sg < SEGS; ++sg) wr16[sg] = __half22float2(radius[static_cast<size_t>(sg) * V + row]);
     #pragma unroll
     for (int t = 0; t < NT; ++t) {
         #pragma unroll
@@ -219,7 +259,7 @@ w9_lm_screen_k(const Workspace* __restrict__ tmp, const uint4* __restrict__ q, c
         for (int i = 0; i < 8 && 8*t+i < M; ++i) {
             const int m = 8*t+i;
             const float z = logits[warp][i][lane];
-            const uint16_t key = upper16(z, wr, tmp->hx[m]);
+            const uint16_t key = upper16_seg16(z, wr16, s_hx16[m]);
             if (!raw || key < upper[m*V + row]) upper[m*V + row] = key;
             // Two integer warp reductions select the packed max, matching
             // the 64-bit total order without a five-hop 64-bit butterfly.
@@ -302,7 +342,7 @@ __global__ void w9_lm_refine_k(const bf* __restrict__ x, const bf* __restrict__ 
 // Requires V divisible by 128, 1<=M<=160, TP=1. Caller provides M*V/32
 // uint2 pairs and M*V uint16 keys in existing engine scratch.
 inline void launch(const bf* x, const bf* w, const uint4* q, const uint16_t* s,
-                   float ws2, const float2* wr, Workspace* tmp, uint16_t* upper,
+                   float ws2, const __half2* wr, Workspace* tmp, uint16_t* upper,
                    uint2* pairs, int* count, uint32_t* reach, float* hn, packed* best,
                    const int* ids, const int* parent, int M, int V, int off,
                    cudaStream_t stream, W12Audit* audit = nullptr) {

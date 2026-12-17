@@ -69,7 +69,7 @@ w18_qsa_extra_tc_k(
     const float score = (v + __shfl_xor_sync(0xffffffffu, v, 1)) * 0.08838834764831845f;
     if (d == 0) {
         scores_out[static_cast<int64_t>(row) * scores_stride + g] = score;
-        if (score > 0.f) atomicAdd(hist + row * 256 + q4_qsa_hist_bin(__float_as_uint(score)), 1u);
+        if (hist && score > 0.f) atomicAdd(hist + row * 256 + q4_qsa_hist_bin(__float_as_uint(score)), 1u);
     }
 }
 

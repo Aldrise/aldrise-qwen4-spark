@@ -5294,7 +5294,10 @@ shared_qtip_down_combine_prerot_tc_k(
     constexpr int BURST_K = 4;
     constexpr int BURST_U4 = BURST_K * U4_PAIR;
     constexpr int WORDS_TILE = 4 * BITS_X2;
-    constexpr int N_BURSTS_WARP = G_DOWN / (4 * BURST_K); // 32 / 16 = 2 bursts/warp!
+    constexpr int N_TOT_BURSTS = G_DOWN / BURST_K; // 8 (TP1), 4 (TP2), 3 (TP3 r0/r1), 2 (TP4 / TP3 r2)
+    constexpr int B_PER_WARP = (N_TOT_BURSTS >= 4) ? (N_TOT_BURSTS / 4) : 1;
+    const int b_cnt = (N_TOT_BURSTS >= 4) ? B_PER_WARP : ((kwid < N_TOT_BURSTS) ? 1 : 0);
+    const int b_base = kwid * B_PER_WARP;
 
     W2_q += static_cast<int64_t>(h_blk) * G_DOWN * U4_PAIR;
 
@@ -5307,8 +5310,8 @@ shared_qtip_down_combine_prerot_tc_k(
     sLUT[tid] = d_lut256[tid];
     sLUT[tid + 128] = d_lut256[tid + 128];
     const float row_sc = __half2float(W2_rs[h]);
-    {
-        const int k0_pre = (kwid * N_BURSTS_WARP) * BURST_K;
+    if (b_cnt > 0) {
+        const int k0_pre = b_base * BURST_K;
         const uint4* qptr0 = W2_q + static_cast<int64_t>(k0_pre) * U4_PAIR;
         s_B[kwid][lane] = eng_ld_cs_u4(qptr0 + lane);
         if constexpr (BURST_U4 > 32) {
@@ -5325,8 +5328,8 @@ shared_qtip_down_combine_prerot_tc_k(
     if (M == 1 && !stable_rows) {
         float acc = 0.0f;
         #pragma unroll 1
-        for (int burst = 0; burst < N_BURSTS_WARP; ++burst) {
-            const int k0 = (kwid * N_BURSTS_WARP + burst) * BURST_K;
+        for (int burst = 0; burst < b_cnt; ++burst) {
+            const int k0 = (b_base + burst) * BURST_K;
             if (burst > 0) {
                 const uint4* qptr = W2_q + static_cast<int64_t>(k0) * U4_PAIR;
                 s_B[kwid][lane] = eng_ld_cs_u4(qptr + lane);
@@ -5387,8 +5390,8 @@ shared_qtip_down_combine_prerot_tc_k(
     float f1_0 = 0.0f, f1_1 = 0.0f, f1_2 = 0.0f, f1_3 = 0.0f;
 
     #pragma unroll 1
-    for (int burst = 0; burst < N_BURSTS_WARP; ++burst) {
-        const int k0 = (kwid * N_BURSTS_WARP + burst) * BURST_K;
+    for (int burst = 0; burst < b_cnt; ++burst) {
+        const int k0 = (b_base + burst) * BURST_K;
         if (burst > 0) {
             const uint4* qptr = W2_q + static_cast<int64_t>(k0) * U4_PAIR;
             s_B[kwid][lane] = eng_ld_cs_u4(qptr + lane);

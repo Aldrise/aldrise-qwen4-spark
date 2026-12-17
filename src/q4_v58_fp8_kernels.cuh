@@ -1555,10 +1555,11 @@ shared_fp8_s1_reduce_swiglu_k(
     ENG_PDL_WAIT();
     ENG_PDL_TRIGGER();
 
-    const float a0 = eval_ch(tid);
+    const bool active = (tid < I_SH);
+    const float a0 = active ? eval_ch(tid) : 0.0f;
     const float a1 = (I_SH == 512) ? eval_ch(tid + 256) : 0.0f;
 
-    float am = (I_SH == 512) ? fmaxf(fabsf(a0), fabsf(a1)) : fabsf(a0);
+    float am = (I_SH == 512) ? fmaxf(fabsf(a0), fabsf(a1)) : (active ? fabsf(a0) : 0.0f);
     #pragma unroll
     for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
     __shared__ float sw[8];
@@ -1576,7 +1577,7 @@ shared_fp8_s1_reduce_swiglu_k(
     }
     __syncthreads();
     const float inv = 1.0f / sw[0];
-    act_fp8[static_cast<int64_t>(m) * I_SH + tid] = eng_f32_to_fp8_clamp(a0 * inv);
+    if (active) act_fp8[static_cast<int64_t>(m) * I_SH + tid] = eng_f32_to_fp8_clamp(a0 * inv);
     if constexpr (I_SH == 512) {
         act_fp8[static_cast<int64_t>(m) * 512 + tid + 256] = eng_f32_to_fp8_clamp(a1 * inv);
     }
@@ -1691,8 +1692,10 @@ shared_fp8_stage2_tc_k(
                 if constexpr (N_WARPS == 4) {
                     tot = (s_u.red[0][ml][lane] + s_u.red[1][ml][lane]) +
                           (s_u.red[2][ml][lane] + s_u.red[3][ml][lane]);
-                } else {
+                } else if constexpr (N_WARPS == 2) {
                     tot = s_u.red[0][ml][lane] + s_u.red[1][ml][lane];
+                } else {
+                    tot = s_u.red[0][ml][lane];
                 }
                 const float sh_val = tot * ws_w2 * s_xsc[m];
                 const int64_t y_off = static_cast<int64_t>(m) * 2048 + ch;
@@ -1734,7 +1737,14 @@ static inline void launch_shared_fp8_s1_tc(
     float* sh_s1_part, __nv_fp8_e4m3* sh_act_fp8, float* sh_act_sc,
     int M, cudaStream_t stream, int shared_inter = 512
 ) {
-    if (shared_inter == 256) {
+    if (shared_inter == 128) {
+        const dim3 g1(16, 4);
+        if (M <= 8)       eng_launch_pdl(g1, 128, 0, stream, shared_fp8_stage1_splitk_tc_k<1, 4, 128>, x_fp8, sh_w13_fp8, sh_s1_part, sh_w13_s, M);
+        else if (M <= 16) eng_launch_pdl(g1, 128, 0, stream, shared_fp8_stage1_splitk_tc_k<2, 4, 128>, x_fp8, sh_w13_fp8, sh_s1_part, sh_w13_s, M);
+        else if (M <= 24) eng_launch_pdl(g1, 128, 0, stream, shared_fp8_stage1_splitk_tc_k<3, 4, 128>, x_fp8, sh_w13_fp8, sh_s1_part, sh_w13_s, M);
+        else              eng_launch_pdl(g1, 128, 0, stream, shared_fp8_stage1_splitk_tc_k<4, 4, 128>, x_fp8, sh_w13_fp8, sh_s1_part, sh_w13_s, M);
+        eng_launch_pdl(dim3(M), 256, 0, stream, shared_fp8_s1_reduce_swiglu_k<128>, sh_s1_part, sh_act_fp8, sh_act_sc, M);
+    } else if (shared_inter == 256) {
         const dim3 g1(32, 4);
         if (M <= 8)       eng_launch_pdl(g1, 128, 0, stream, shared_fp8_stage1_splitk_tc_k<1, 4, 256>, x_fp8, sh_w13_fp8, sh_s1_part, sh_w13_s, M);
         else if (M <= 16) eng_launch_pdl(g1, 128, 0, stream, shared_fp8_stage1_splitk_tc_k<2, 4, 256>, x_fp8, sh_w13_fp8, sh_s1_part, sh_w13_s, M);
@@ -1763,7 +1773,12 @@ static inline void launch_shared_fp8_s2_tc(
     int shared_inter = 512
 ) {
     const dim3 g2(128);
-    if (shared_inter == 256) {
+    if (shared_inter == 128) {
+        if (M <= 8)       eng_launch_pdl(g2, 32, 0, stream, shared_fp8_stage2_tc_k<1, 1>, sh_act_fp8, sh_act_sc, sh_w2_fp8, sh_w2_s, sh_down_f32_out, sh_gate_sig, topk_ids, moe_slots, y_out, M);
+        else if (M <= 16) eng_launch_pdl(g2, 32, 0, stream, shared_fp8_stage2_tc_k<2, 1>, sh_act_fp8, sh_act_sc, sh_w2_fp8, sh_w2_s, sh_down_f32_out, sh_gate_sig, topk_ids, moe_slots, y_out, M);
+        else if (M <= 24) eng_launch_pdl(g2, 32, 0, stream, shared_fp8_stage2_tc_k<3, 1>, sh_act_fp8, sh_act_sc, sh_w2_fp8, sh_w2_s, sh_down_f32_out, sh_gate_sig, topk_ids, moe_slots, y_out, M);
+        else              eng_launch_pdl(g2, 32, 0, stream, shared_fp8_stage2_tc_k<4, 1>, sh_act_fp8, sh_act_sc, sh_w2_fp8, sh_w2_s, sh_down_f32_out, sh_gate_sig, topk_ids, moe_slots, y_out, M);
+    } else if (shared_inter == 256) {
         if (M <= 8)       eng_launch_pdl(g2, 64, 0, stream, shared_fp8_stage2_tc_k<1, 2>, sh_act_fp8, sh_act_sc, sh_w2_fp8, sh_w2_s, sh_down_f32_out, sh_gate_sig, topk_ids, moe_slots, y_out, M);
         else if (M <= 16) eng_launch_pdl(g2, 64, 0, stream, shared_fp8_stage2_tc_k<2, 2>, sh_act_fp8, sh_act_sc, sh_w2_fp8, sh_w2_s, sh_down_f32_out, sh_gate_sig, topk_ids, moe_slots, y_out, M);
         else if (M <= 24) eng_launch_pdl(g2, 64, 0, stream, shared_fp8_stage2_tc_k<3, 2>, sh_act_fp8, sh_act_sc, sh_w2_fp8, sh_w2_s, sh_down_f32_out, sh_gate_sig, topk_ids, moe_slots, y_out, M);

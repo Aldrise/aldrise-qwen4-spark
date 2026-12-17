@@ -1,6 +1,13 @@
-// Zero-Copy 3-Node Full-Mesh Dual-Rail 200G ConnectX-7 RoCE v2 RDMA AllReduce for NVIDIA DGX Spark (GB10, sm_121)
+// Zero-Copy 3-Node RoCE v2 RDMA Collectives for NVIDIA DGX Spark (GB10, sm_121)
 //
-// Purpose-built for Track 2 Uneven TP=3 Qwen3.6-35B-A3B inference across 3x DGX Sparks (708 GB/s aggregate LPDDR5X):
+// Auto-configuring multi-topology engine (ported from ALDRISE DSV41):
+//   - Zero-config discovery via sysfs /sys/class/infiniband/*/ports/1/gid_attrs/* + getifaddrs():
+//     selects active RoCE v2 IPv4 GIDs, pairs shared-subnet /24 NICs across peers during TCP catalog exchange.
+//   - Automatic topology solver: TP=2 dual-rail mesh, TOPO_MESH_3 (triangle/switched), arbitrary-hub
+//     TOPO_HUB_3 (3-of-4 chain A<->Hub<->B with hub_rank in {0,1,2}), and TOPO_RING_4 planning.
+//   - Legacy explicit dev_names_csv + peer_masks + gid_index still honored for 100% ABI compatibility.
+//   - Hybrid lock-free atomic spin-then-park worker pool (200k spin/yield iterations, then cv park)
+//     for hub relay/reduction path (<0.3 us hot wakeup, 0% idle CPU burn).
 //   - Switchless full-mesh triangle topology: 4 HCAs/node (2 dedicated 200G rails to Peer A + 2 to Peer B):
 //       HCAs: [rocep1s0f1, roceP2p1s0f1, rocep1s0f0, roceP2p1s0f0], gid_index=3
 //       peer_masks: Rank 0=[0, 12, 3], Rank 1=[3, 0, 12], Rank 2=[12, 3, 0]
@@ -26,6 +33,9 @@
 #include <cuda_fp8.h>
 #include <infiniband/verbs.h>
 #include <arpa/inet.h>
+#include <dirent.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
@@ -34,15 +44,30 @@
 #include <pthread.h>
 #include <sched.h>
 #include <time.h>
+#include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
 
-static constexpr int TP3_WORLD = 3;
-static constexpr int TP3_MAX_DEVS = 4;
+static constexpr int TP3_WORLD = 4;
+static constexpr int TP3_MAX_DEVS = 8;
 static constexpr int TP3_MAX_RAILS_PER_PEER = 2;
+static constexpr int TP3_MAX_NICS = TP3_MAX_DEVS;
+
+enum TopoModeTP3 : int {
+    TOPO_HUB_3_TP3  = 0,
+    TOPO_MESH_3_TP3 = 1,
+    TOPO_RING_4_TP3 = 2,
+    TOPO_MESH_4_TP3 = 3,
+    TOPO_MESH_2_TP3 = 4
+};
 static constexpr int TP3_NUM_SLOTS = 8;
 static constexpr int TP3_MAX_BYTES = 8388608;     // 8 MiB/slot (covers up to M=2048, H=2048 BF16 prefill chunk!)
 static constexpr int TP3_SLOT_STRIDE = 8388608;
@@ -59,12 +84,12 @@ struct alignas(64) SlotCtrlTP3 {
 
 struct alignas(64) SharedRingTP3 {
     uint8_t send_buf[TP3_NUM_SLOTS][TP3_SLOT_STRIDE];
-    uint8_t recv_buf[TP3_NUM_SLOTS][TP3_WORLD][TP3_SLOT_STRIDE]; // indexed by [slot][src_rank]
+    uint8_t recv_buf[TP3_NUM_SLOTS][TP3_WORLD][TP3_SLOT_STRIDE]; // indexed by [slot][src_rank] (up to 4 ranks)
     SlotCtrlTP3 ctrl[TP3_NUM_SLOTS];
     volatile uint64_t gpu_seq;     // Monotonic counter updated ONLY on GPU (CUDA Graph safe!)
     volatile uint32_t error_flag;  // Non-zero on peer timeout / IB error -> breaks GPU spin cleanly
     volatile uint32_t rank_id;     // Local rank (0..world_size-1)
-    volatile uint32_t world_size;  // Active TP world size (2 or 3)
+    volatile uint32_t world_size;  // Active TP world size (2, 3, or 4)
 };
 
 struct RailConnInfoTP3 {
@@ -90,17 +115,39 @@ struct NodeHandshakeTP3 {
     PeerConnBundleTP3 to_peer[TP3_WORLD];
 };
 
+struct DiscoveredNicTP3 {
+    char dev_name[64];
+    char netdev_name[32];
+    uint32_t ipv4;      // host byte order
+    uint32_t netmask;   // host byte order
+    int32_t gid_index;
+    int32_t active_mtu;
+    union ibv_gid gid;
+};
+
+struct NodeNicCatalogTP3 {
+    uint32_t rank;
+    uint32_t world_size;
+    uint32_t num_nics;
+    uint32_t pad;
+    DiscoveredNicTP3 nics[TP3_MAX_NICS];
+};
+
 struct NicStateTP3 {
     struct ibv_context* ib_ctx;
     struct ibv_pd* pd;
     struct ibv_mr* mr;
     union ibv_gid gid;
+    int32_t gid_index;
     int32_t active_mtu;
+    uint32_t ipv4;
+    uint32_t netmask;
     char dev_name[64];
 };
 
 struct PeerRailStateTP3 {
     int nic_idx;
+    int32_t local_gid_index;
     struct ibv_cq* send_cq;
     struct ibv_cq* recv_cq;
     struct ibv_qp* qp;
@@ -108,6 +155,9 @@ struct PeerRailStateTP3 {
     RailConnInfoTP3 remote;
     uint32_t outstanding_sends;
 };
+
+struct ComputePoolTP3;
+struct HubRelayJobTP3;
 
 struct PeerLinkTP3 {
     int peer_rank;
@@ -126,8 +176,15 @@ struct SparkRdmaTP3Ctx {
     uint64_t timeout_ns;
     bool exit_on_fatal;
 
+    int topo_mode;
+    int hub_rank;
+    int auto_mode;
+    int reduce_threads;
+    int cyc[4];
+    int my_cyc_pos;
+
     NicStateTP3 nics[TP3_MAX_DEVS];
-    PeerLinkTP3 peers[2];          // The 2 remote peers in ascending rank order
+    PeerLinkTP3 peers[TP3_WORLD];  // Active remote peer links (ascending rank order, up to 4 ranks)
 
     SharedRingTP3* ring_host;
     SharedRingTP3* ring_dev;
@@ -141,6 +198,8 @@ struct SparkRdmaTP3Ctx {
     bool pdl_enabled{true};
     bool int8_enabled{true};
     int  proxy_cpu{5};             // Cortex-X925 3.900 GHz P-core on DGX Spark GB10 (CPUs 5..9, 15..19)
+
+    ComputePoolTP3* pool;
 
     // Synthetic simulation peer buffers (single-node unit test mode)
     uint8_t* sim_peer_src[TP3_WORLD];
@@ -156,6 +215,111 @@ static inline uint64_t mono_ns_tp3() {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
 }
+
+static inline void cpu_relax_tp3() {
+    #if defined(__aarch64__) && !defined(__CUDA_ARCH__)
+    asm volatile("yield" ::: "memory");
+    #else
+    sched_yield();
+    #endif
+}
+
+static inline int parse_env_int_tp3(const char* name, int def) {
+    const char* e = getenv(name);
+    if (!e || !e[0]) return def;
+    return atoi(e);
+}
+
+// Hybrid Lock-Free Atomic Spin-then-Park Worker Pool:
+// Stays hot in user space (<0.3 us wakeup, zero futex syscalls) across consecutive collectives,
+// spins/yields 200k iterations before parking on condition_variable so idle server CPU burn is 0%.
+struct ComputePoolTP3 {
+    int nworkers = 0;
+    std::vector<std::thread> threads;
+    std::atomic<uint64_t> gen{0};
+    std::atomic<int> done{0};
+    std::atomic<int> sleeping{0};
+    std::atomic<bool> stop{false};
+    void (*fn)(void*, int, int) = nullptr;
+    void* ctx = nullptr;
+    int total_threads = 0;
+    std::mutex park_mu;
+    std::condition_variable park_cv;
+
+    void worker_loop(int tid) {
+        uint64_t last = 0;
+        for (;;) {
+            uint64_t cur = gen.load(std::memory_order_acquire);
+            if (cur == last) {
+                int spins = 0;
+                while ((cur = gen.load(std::memory_order_acquire)) == last) {
+                    if (stop.load(std::memory_order_relaxed)) return;
+                    if (++spins > 200000) {
+                        sleeping.fetch_add(1, std::memory_order_acq_rel);
+                        std::unique_lock<std::mutex> lk(park_mu);
+                        park_cv.wait(lk, [&]() {
+                            return stop.load(std::memory_order_relaxed) ||
+                                   gen.load(std::memory_order_acquire) != last;
+                        });
+                        sleeping.fetch_sub(1, std::memory_order_relaxed);
+                        if (stop.load(std::memory_order_relaxed)) return;
+                        cur = gen.load(std::memory_order_acquire);
+                        break;
+                    }
+                    cpu_relax_tp3();
+                }
+            }
+            if (stop.load(std::memory_order_relaxed)) return;
+            last = cur;
+            fn(ctx, tid, total_threads);
+            done.fetch_add(1, std::memory_order_release);
+        }
+    }
+
+    void start(int nw) {
+        if (nw <= 0) return;
+        nworkers = nw;
+        stop.store(false, std::memory_order_relaxed);
+        threads.reserve(static_cast<size_t>(nw));
+        for (int i = 1; i <= nw; ++i) {
+            threads.emplace_back([this, i]() { worker_loop(i); });
+        }
+    }
+
+    void run(void (*f)(void*, int, int), void* c) {
+        if (nworkers <= 0) {
+            f(c, 0, 1);
+            return;
+        }
+        fn = f;
+        ctx = c;
+        total_threads = nworkers + 1;
+        done.store(0, std::memory_order_relaxed);
+        gen.fetch_add(1, std::memory_order_release);
+        if (sleeping.load(std::memory_order_acquire) > 0) {
+            std::lock_guard<std::mutex> lk(park_mu);
+            park_cv.notify_all();
+        }
+        f(c, 0, nworkers + 1);
+        while (done.load(std::memory_order_acquire) < nworkers) {
+            cpu_relax_tp3();
+        }
+    }
+
+    void stop_pool() {
+        if (nworkers <= 0 && threads.empty()) return;
+        stop.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(park_mu);
+            park_cv.notify_all();
+        }
+        for (auto& t : threads) {
+            if (t.joinable()) t.join();
+        }
+        threads.clear();
+        nworkers = 0;
+    }
+};
 
 static int tcp_send_all(int fd, const void* buf, size_t len) {
     const char* p = reinterpret_cast<const char*>(buf);
@@ -179,6 +343,251 @@ static int tcp_recv_all(int fd, void* buf, size_t len) {
     return 0;
 }
 
+static inline void set_tcp_nodelay_tp3(int fd) {
+    int one = 1;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    (void)setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+}
+
+static bool read_first_line_tp3(const char* path, char* buf, size_t cap) {
+    FILE* f = fopen(path, "r");
+    if (!f) return false;
+    bool ok = (fgets(buf, static_cast<int>(cap), f) != nullptr);
+    fclose(f);
+    if (!ok) return false;
+    size_t n = strlen(buf);
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ')) {
+        buf[--n] = '\0';
+    }
+    return n > 0;
+}
+
+struct NetIfIpv4TP3 {
+    char name[32];
+    uint32_t ipv4;
+    uint32_t netmask;
+};
+
+static void enumerate_ipv4_ifaces_tp3(std::vector<NetIfIpv4TP3>& out) {
+    out.clear();
+    struct ifaddrs* ifap = nullptr;
+    if (getifaddrs(&ifap) != 0 || !ifap) return;
+    for (struct ifaddrs* ifa = ifap; ifa != nullptr; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr || !ifa->ifa_netmask || !ifa->ifa_name) continue;
+        if (ifa->ifa_addr->sa_family != AF_INET) continue;
+        if ((ifa->ifa_flags & IFF_UP) == 0 || (ifa->ifa_flags & IFF_LOOPBACK) != 0) continue;
+        uint32_t ip = ntohl(reinterpret_cast<struct sockaddr_in*>(ifa->ifa_addr)->sin_addr.s_addr);
+        uint32_t nm = ntohl(reinterpret_cast<struct sockaddr_in*>(ifa->ifa_netmask)->sin_addr.s_addr);
+        if (ip == 0 || nm == 0) continue;
+        NetIfIpv4TP3 item{};
+        snprintf(item.name, sizeof(item.name), "%s", ifa->ifa_name);
+        item.ipv4 = ip;
+        item.netmask = nm;
+        out.push_back(item);
+    }
+    freeifaddrs(ifap);
+}
+
+static bool probe_local_roce_nics_tp3(std::vector<DiscoveredNicTP3>& out) {
+    out.clear();
+    std::vector<NetIfIpv4TP3> ifaces;
+    enumerate_ipv4_ifaces_tp3(ifaces);
+
+    int ndev = 0;
+    struct ibv_device** dev_list = ibv_get_device_list(&ndev);
+    if (!dev_list || ndev <= 0) {
+        if (dev_list) ibv_free_device_list(dev_list);
+        return false;
+    }
+
+    for (int i = 0; i < ndev && static_cast<int>(out.size()) < TP3_MAX_NICS; ++i) {
+        const char* dname = ibv_get_device_name(dev_list[i]);
+        if (!dname || !dname[0]) continue;
+        struct ibv_context* ctx = ibv_open_device(dev_list[i]);
+        if (!ctx) continue;
+        struct ibv_port_attr pattr{};
+        if (ibv_query_port(ctx, 1, &pattr) != 0 || pattr.state != IBV_PORT_ACTIVE) {
+            ibv_close_device(ctx);
+            continue;
+        }
+        int32_t mtu = static_cast<int32_t>(pattr.active_mtu);
+        if (mtu < IBV_MTU_256 || mtu > IBV_MTU_4096) mtu = IBV_MTU_4096;
+
+        // Scan sysfs gid_attrs/types directory for valid GID indices (fallback 0..63).
+        int gid_candidates[64];
+        bool gid_is_v2[64];
+        int ngid = 0;
+        char types_dir[256];
+        snprintf(types_dir, sizeof(types_dir),
+                 "/sys/class/infiniband/%s/ports/1/gid_attrs/types", dname);
+        DIR* dir = opendir(types_dir);
+        if (dir) {
+            struct dirent* de;
+            while ((de = readdir(dir)) != nullptr && ngid < 64) {
+                if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
+                int g = atoi(de->d_name);
+                if (g < 0 || g >= 64) continue;
+                gid_candidates[ngid] = g;
+                char tpath[300], tbuf[64] = {0};
+                snprintf(tpath, sizeof(tpath),
+                         "/sys/class/infiniband/%s/ports/1/gid_attrs/types/%d", dname, g);
+                gid_is_v2[ngid] = read_first_line_tp3(tpath, tbuf, sizeof(tbuf)) &&
+                                  (strstr(tbuf, "RoCE v2") != nullptr || strstr(tbuf, "V2") != nullptr);
+                ngid++;
+            }
+            closedir(dir);
+        }
+        if (ngid == 0) {
+            for (int g = 0; g < 64; ++g) {
+                gid_candidates[ngid] = g;
+                char tpath[300], tbuf[64] = {0};
+                snprintf(tpath, sizeof(tpath),
+                         "/sys/class/infiniband/%s/ports/1/gid_attrs/types/%d", dname, g);
+                gid_is_v2[ngid] = read_first_line_tp3(tpath, tbuf, sizeof(tbuf)) &&
+                                  (strstr(tbuf, "RoCE v2") != nullptr || strstr(tbuf, "V2") != nullptr);
+                ngid++;
+            }
+        }
+        // Sort candidate gid indices ascending for deterministic selection.
+        for (int a = 0; a < ngid; ++a) {
+            for (int b = a + 1; b < ngid; ++b) {
+                if (gid_candidates[b] < gid_candidates[a]) {
+                    int ti = gid_candidates[a]; gid_candidates[a] = gid_candidates[b]; gid_candidates[b] = ti;
+                    bool tv = gid_is_v2[a]; gid_is_v2[a] = gid_is_v2[b]; gid_is_v2[b] = tv;
+                }
+            }
+        }
+
+        int best_gid_idx = -1;
+        uint32_t best_ip = 0, best_nm = 0;
+        char best_ndev[32] = {0};
+        union ibv_gid best_gid{};
+
+        for (int ci = 0; ci < ngid; ++ci) {
+            const int g = gid_candidates[ci];
+            union ibv_gid gid{};
+            if (ibv_query_gid(ctx, 1, g, &gid) != 0) continue;
+            // Check IPv4-mapped GID ::ffff:a.b.c.d
+            bool v4_mapped = (gid.raw[0] == 0 && gid.raw[1] == 0 && gid.raw[2] == 0 && gid.raw[3] == 0 &&
+                              gid.raw[4] == 0 && gid.raw[5] == 0 && gid.raw[6] == 0 && gid.raw[7] == 0 &&
+                              gid.raw[8] == 0 && gid.raw[9] == 0 && gid.raw[10] == 0xff && gid.raw[11] == 0xff);
+            if (!v4_mapped) continue;
+
+            uint32_t g_ip = (static_cast<uint32_t>(gid.raw[12]) << 24) |
+                            (static_cast<uint32_t>(gid.raw[13]) << 16) |
+                            (static_cast<uint32_t>(gid.raw[14]) << 8)  |
+                             static_cast<uint32_t>(gid.raw[15]);
+            if (g_ip == 0) continue;
+
+            char ndev_path[300], ndev_buf[64] = {0};
+            snprintf(ndev_path, sizeof(ndev_path),
+                     "/sys/class/infiniband/%s/ports/1/gid_attrs/ndevs/%d", dname, g);
+            (void)read_first_line_tp3(ndev_path, ndev_buf, sizeof(ndev_buf));
+
+            uint32_t nm = 0xffffff00u;
+            for (const auto& nif : ifaces) {
+                if ((ndev_buf[0] && strcmp(nif.name, ndev_buf) == 0) || nif.ipv4 == g_ip) {
+                    nm = nif.netmask;
+                    if (!ndev_buf[0]) snprintf(ndev_buf, sizeof(ndev_buf), "%s", nif.name);
+                    break;
+                }
+            }
+            const bool is_rocev2 = gid_is_v2[ci];
+            if (is_rocev2 || best_gid_idx < 0) {
+                best_gid_idx = g;
+                best_ip = g_ip;
+                best_nm = nm;
+                best_gid = gid;
+                snprintf(best_ndev, sizeof(best_ndev), "%s", ndev_buf);
+                if (is_rocev2) break;
+            }
+        }
+        ibv_close_device(ctx);
+        if (best_gid_idx < 0 || best_ip == 0) continue;
+
+        DiscoveredNicTP3 dn{};
+        snprintf(dn.dev_name, sizeof(dn.dev_name), "%s", dname);
+        snprintf(dn.netdev_name, sizeof(dn.netdev_name), "%s", best_ndev);
+        dn.ipv4 = best_ip;
+        dn.netmask = best_nm;
+        dn.gid_index = best_gid_idx;
+        dn.active_mtu = mtu;
+        dn.gid = best_gid;
+        out.push_back(dn);
+    }
+
+    ibv_free_device_list(dev_list);
+    // Deterministic sort by IPv4 so rail ordering is identical across runs/nodes.
+    std::sort(out.begin(), out.end(), [](const DiscoveredNicTP3& a, const DiscoveredNicTP3& b) {
+        if (a.ipv4 != b.ipv4) return a.ipv4 < b.ipv4;
+        return strcmp(a.dev_name, b.dev_name) < 0;
+    });
+    return !out.empty();
+}
+
+static bool string_ieq_auto(const char* s, size_t len) {
+    while (len > 0 && (*s == ' ' || *s == '\t')) { ++s; --len; }
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t')) { --len; }
+    return len == 4 && (s[0] == 'a' || s[0] == 'A') && (s[1] == 'u' || s[1] == 'U') &&
+           (s[2] == 't' || s[2] == 'T') && (s[3] == 'o' || s[3] == 'O');
+}
+
+static int parse_dev_names_csv_tp3(const char* csv, char out[TP3_MAX_DEVS][64]) {
+    if (!csv || !csv[0]) return 0;
+    int ndevs = 0;
+    const char* p = csv;
+    while (*p && ndevs < TP3_MAX_DEVS) {
+        const char* comma = strchr(p, ',');
+        size_t len = comma ? static_cast<size_t>(comma - p) : strlen(p);
+        if (len > 0 && len < 64 && !string_ieq_auto(p, len)) {
+            memcpy(out[ndevs], p, len);
+            out[ndevs][len] = '\0';
+            ndevs++;
+        }
+        if (!comma) break;
+        p = comma + 1;
+    }
+    return ndevs;
+}
+
+static bool csv_is_auto_token(const char* csv) {
+    if (!csv || !csv[0]) return true;
+    const char* p = csv;
+    while (*p) {
+        const char* comma = strchr(p, ',');
+        size_t len = comma ? static_cast<size_t>(comma - p) : strlen(p);
+        if (string_ieq_auto(p, len)) return true;
+        if (!comma) break;
+        p = comma + 1;
+    }
+    return false;
+}
+
+static bool needs_auto_discovery_tp3(const char* dev_names_csv, int gid_index) {
+    if (csv_is_auto_token(dev_names_csv)) return true;
+    char names[TP3_MAX_DEVS][64];
+    int ndevs = parse_dev_names_csv_tp3(dev_names_csv, names);
+    if (ndevs <= 0) return true;
+    if (gid_index < 0) return true;
+    int nd = 0;
+    struct ibv_device** dev_list = ibv_get_device_list(&nd);
+    if (!dev_list || nd <= 0) {
+        if (dev_list) ibv_free_device_list(dev_list);
+        return true;
+    }
+    bool missing = false;
+    for (int d = 0; d < ndevs; ++d) {
+        bool found = false;
+        for (int i = 0; i < nd; ++i) {
+            const char* dn = ibv_get_device_name(dev_list[i]);
+            if (dn && strcmp(dn, names[d]) == 0) { found = true; break; }
+        }
+        if (!found) { missing = true; break; }
+    }
+    ibv_free_device_list(dev_list);
+    return missing;
+}
+
 // Star TCP exchange hosted by rank 0 (supports world_size 2 or 3); leaves sockets open for post-RTS barrier.
 static int tcp_exchange_3node_open(
     int world_size,
@@ -188,11 +597,10 @@ static int tcp_exchange_3node_open(
     const NodeHandshakeTP3* local_hs,
     NodeHandshakeTP3 all_hs[TP3_WORLD],
     int* out_listen_fd,
-    int out_peer_fds[2]
+    int out_peer_fds[TP3_WORLD]
 ) {
     *out_listen_fd = -1;
-    out_peer_fds[0] = -1;
-    out_peer_fds[1] = -1;
+    for (int i = 0; i < TP3_WORLD; ++i) out_peer_fds[i] = -1;
     const int num_peers = world_size - 1;
 
     if (rank == 0) {
@@ -272,7 +680,7 @@ static int tcp_exchange_3node_open(
     return 0;
 }
 
-static int tcp_barrier_3node_close(int world_size, int rank, int listen_fd, int peer_fds[2]) {
+static int tcp_barrier_3node_close(int world_size, int rank, int listen_fd, int peer_fds[TP3_WORLD]) {
     int rc = 0;
     char tok = 'G';
     const int num_peers = world_size - 1;
@@ -301,6 +709,283 @@ static int tcp_barrier_3node_close(int world_size, int rank, int listen_fd, int 
     return rc;
 }
 
+static void tcp_close_fds_tp3(int listen_fd, int peer_fds[TP3_WORLD]) {
+    if (listen_fd >= 0) close(listen_fd);
+    for (int i = 0; i < TP3_WORLD; ++i) {
+        if (peer_fds[i] >= 0) { close(peer_fds[i]); peer_fds[i] = -1; }
+    }
+}
+
+// Star TCP catalog exchange hosted by rank 0; keeps worker sockets open for the handshake + barrier.
+static int tcp_catalog_exchange_open_tp3(
+    int world_size,
+    int rank,
+    const char* master_ip,
+    int port,
+    const NodeNicCatalogTP3* local_cat,
+    NodeNicCatalogTP3 all_cats[TP3_WORLD],
+    int* out_listen_fd,
+    int out_peer_fds[TP3_WORLD]
+) {
+    *out_listen_fd = -1;
+    for (int i = 0; i < TP3_WORLD; ++i) out_peer_fds[i] = -1;
+    const int num_peers = world_size - 1;
+
+    if (rank == 0) {
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) { perror("socket"); return -1; }
+        int opt = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(static_cast<uint16_t>(port));
+        addr.sin_addr.s_addr = INADDR_ANY;
+        if (bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+            perror("bind"); close(fd); return -1;
+        }
+        if (listen(fd, 8) != 0) {
+            perror("listen"); close(fd); return -1;
+        }
+        all_cats[0] = *local_cat;
+        uint32_t got = 1u;
+        for (int c = 0; c < num_peers; ++c) {
+            int conn = accept(fd, nullptr, nullptr);
+            if (conn < 0) { perror("accept"); close(fd); return -1; }
+            set_tcp_nodelay_tp3(conn);
+            NodeNicCatalogTP3 cat{};
+            if (tcp_recv_all(conn, &cat, sizeof(cat)) != 0 ||
+                cat.rank == 0 || cat.rank >= static_cast<uint32_t>(world_size) ||
+                cat.world_size != static_cast<uint32_t>(world_size) ||
+                (got & (1u << cat.rank)) != 0u) {
+                fprintf(stderr, "[SPARK_RDMA_TP%d] invalid worker catalog (rank=%u world=%u/%d)\n",
+                        world_size, cat.rank, cat.world_size, world_size);
+                close(conn); close(fd); return -1;
+            }
+            got |= (1u << cat.rank);
+            all_cats[cat.rank] = cat;
+            out_peer_fds[cat.rank - 1] = conn;
+        }
+        close(fd);
+        *out_listen_fd = -1;
+        if (got != ((1u << world_size) - 1u)) return -1;
+        for (int c = 0; c < num_peers; ++c) {
+            if (tcp_send_all(out_peer_fds[c], all_cats, sizeof(NodeNicCatalogTP3) * TP3_WORLD) != 0) {
+                perror("send all_cats");
+                return -1;
+            }
+        }
+    } else {
+        int conn = -1;
+        for (int attempt = 0; attempt < 6000; ++attempt) {
+            int fd = socket(AF_INET, SOCK_STREAM, 0);
+            if (fd < 0) return -1;
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_port = htons(static_cast<uint16_t>(port));
+            inet_pton(AF_INET, master_ip, &addr.sin_addr);
+            if (connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+                conn = fd;
+                break;
+            }
+            close(fd);
+            usleep(50000);
+        }
+        if (conn < 0) {
+            fprintf(stderr, "[SPARK_RDMA_TP%d] rank %d connect failed to %s:%d\n",
+                    world_size, rank, master_ip, port);
+            return -1;
+        }
+        set_tcp_nodelay_tp3(conn);
+        out_peer_fds[0] = conn;
+        if (tcp_send_all(conn, local_cat, sizeof(NodeNicCatalogTP3)) != 0 ||
+            tcp_recv_all(conn, all_cats, sizeof(NodeNicCatalogTP3) * TP3_WORLD) != 0) {
+            perror("catalog exchange");
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int tcp_exchange_hs_existing_tp3(
+    int world_size,
+    int rank,
+    const NodeHandshakeTP3* local_hs,
+    NodeHandshakeTP3 all_hs[TP3_WORLD],
+    int peer_fds[TP3_WORLD]
+) {
+    if (rank == 0) {
+        all_hs[0] = *local_hs;
+        for (int r = 1; r < world_size; ++r) {
+            if (peer_fds[r - 1] < 0 ||
+                tcp_recv_all(peer_fds[r - 1], &all_hs[r], sizeof(NodeHandshakeTP3)) != 0) {
+                perror("recv worker hs");
+                return -1;
+            }
+        }
+        for (int r = 1; r < world_size; ++r) {
+            if (peer_fds[r - 1] < 0 ||
+                tcp_send_all(peer_fds[r - 1], all_hs, sizeof(NodeHandshakeTP3) * TP3_WORLD) != 0) {
+                perror("send all_hs");
+                return -1;
+            }
+        }
+    } else {
+        if (peer_fds[0] < 0 ||
+            tcp_send_all(peer_fds[0], local_hs, sizeof(NodeHandshakeTP3)) != 0 ||
+            tcp_recv_all(peer_fds[0], all_hs, sizeof(NodeHandshakeTP3) * TP3_WORLD) != 0) {
+            perror("handshake exchange");
+            return -1;
+        }
+    }
+    return 0;
+}
+
+struct SolvedPairLinkTP3 {
+    int num_rails = 0;
+    int nic_a[TP3_MAX_RAILS_PER_PEER] = {-1, -1};
+    int nic_b[TP3_MAX_RAILS_PER_PEER] = {-1, -1};
+};
+
+static bool solve_cluster_topology_tp3(
+    SparkRdmaTP3Ctx* c,
+    const NodeNicCatalogTP3 all_cats[TP3_WORLD],
+    SolvedPairLinkTP3 pair_links[TP3_WORLD][TP3_WORLD]
+) {
+    const int W = c->world_size;
+    for (int a = 0; a < W; ++a) {
+        for (int b = a + 1; b < W; ++b) {
+            bool used_a[TP3_MAX_NICS] = {};
+            bool used_b[TP3_MAX_NICS] = {};
+            SolvedPairLinkTP3 link{};
+            for (uint32_t ia = 0; ia < all_cats[a].num_nics && link.num_rails < TP3_MAX_RAILS_PER_PEER; ++ia) {
+                if (used_a[ia]) continue;
+                const DiscoveredNicTP3& na = all_cats[a].nics[ia];
+                for (uint32_t ib = 0; ib < all_cats[b].num_nics; ++ib) {
+                    if (used_b[ib]) continue;
+                    const DiscoveredNicTP3& nb = all_cats[b].nics[ib];
+                    if (na.ipv4 != 0 && nb.ipv4 != 0 && na.netmask == nb.netmask &&
+                        (na.ipv4 & na.netmask) == (nb.ipv4 & nb.netmask)) {
+                        link.nic_a[link.num_rails] = static_cast<int>(ia);
+                        link.nic_b[link.num_rails] = static_cast<int>(ib);
+                        link.num_rails++;
+                        used_a[ia] = true;
+                        used_b[ib] = true;
+                        break;
+                    }
+                }
+            }
+            pair_links[a][b] = link;
+            SolvedPairLinkTP3 rev{};
+            rev.num_rails = link.num_rails;
+            for (int r = 0; r < link.num_rails; ++r) {
+                rev.nic_a[r] = link.nic_b[r];
+                rev.nic_b[r] = link.nic_a[r];
+            }
+            pair_links[b][a] = rev;
+        }
+    }
+
+    if (W == 2) {
+        if (pair_links[0][1].num_rails > 0) {
+            c->topo_mode = TOPO_MESH_2_TP3;
+            c->hub_rank = -1;
+            return true;
+        }
+        fprintf(stderr, "[SPARK_RDMA_TP2] no shared RoCE subnet between ranks 0 and 1\n");
+        return false;
+    }
+
+    if (W == 3) {
+        const bool e01 = pair_links[0][1].num_rails > 0;
+        const bool e12 = pair_links[1][2].num_rails > 0;
+        const bool e02 = pair_links[0][2].num_rails > 0;
+        const int force_hub = parse_env_int_tp3("AGY_RDMA_FORCE_HUB",
+                              parse_env_int_tp3("DSV41_RDMA_FORCE_HUB", -1));
+        if (e01 && e12 && e02 && force_hub < 0) {
+            c->topo_mode = TOPO_MESH_3_TP3;
+            c->hub_rank = -1;
+        } else {
+            int hub = -1;
+            if (force_hub >= 0 && force_hub < 3) {
+                int o0 = (force_hub + 1) % 3, o1 = (force_hub + 2) % 3;
+                if (pair_links[force_hub][o0].num_rails > 0 &&
+                    pair_links[force_hub][o1].num_rails > 0) hub = force_hub;
+            }
+            if (hub < 0) {
+                if (e01 && e12) hub = 1;
+                else if (e01 && e02) hub = 0;
+                else if (e02 && e12) hub = 2;
+            }
+            if (hub < 0) {
+                fprintf(stderr, "[SPARK_RDMA_TP3] TP=3 topology disconnected (edges: 0-1=%d, 1-2=%d, 0-2=%d)\n",
+                        pair_links[0][1].num_rails, pair_links[1][2].num_rails, pair_links[0][2].num_rails);
+                return false;
+            }
+            int l0 = (hub + 1) % 3, l1 = (hub + 2) % 3;
+            pair_links[l0][l1].num_rails = 0;
+            pair_links[l1][l0].num_rails = 0;
+            c->topo_mode = TOPO_HUB_3_TP3;
+            c->hub_rank = hub;
+        }
+        return true;
+    }
+
+    // W == 4 planning: full 6-edge mesh or Hamiltonian 4-cycle (TOPO_RING_4_TP3).
+    if (W == 4) {
+        bool all6 = true;
+        for (int a = 0; a < 4; ++a)
+            for (int b = a + 1; b < 4; ++b)
+                if (pair_links[a][b].num_rails <= 0) all6 = false;
+        if (all6 && parse_env_int_tp3("AGY_RDMA_FORCE_RING4",
+                                      parse_env_int_tp3("DSV41_RDMA_FORCE_RING4", 0)) == 0) {
+            c->topo_mode = TOPO_MESH_4_TP3;
+            return true;
+        }
+        const int perms[3][4] = {
+            {0, 1, 2, 3},
+            {0, 1, 3, 2},
+            {0, 2, 1, 3}
+        };
+        int found = -1;
+        for (int p = 0; p < 3; ++p) {
+            const int* cyc = perms[p];
+            if (pair_links[cyc[0]][cyc[1]].num_rails > 0 &&
+                pair_links[cyc[1]][cyc[2]].num_rails > 0 &&
+                pair_links[cyc[2]][cyc[3]].num_rails > 0 &&
+                pair_links[cyc[3]][cyc[0]].num_rails > 0) {
+                found = p;
+                break;
+            }
+        }
+        if (found < 0) {
+            fprintf(stderr, "[SPARK_RDMA_TP4] could not find a connected 4-node RoCE ring\n");
+            return false;
+        }
+        for (int i = 0; i < 4; ++i) {
+            c->cyc[i] = perms[found][i];
+            if (c->cyc[i] == c->rank) c->my_cyc_pos = i;
+        }
+        pair_links[c->cyc[0]][c->cyc[2]].num_rails = 0;
+        pair_links[c->cyc[2]][c->cyc[0]].num_rails = 0;
+        pair_links[c->cyc[1]][c->cyc[3]].num_rails = 0;
+        pair_links[c->cyc[3]][c->cyc[1]].num_rails = 0;
+        c->topo_mode = TOPO_RING_4_TP3;
+        return true;
+    }
+    return false;
+}
+
+static const char* topo_mode_name_tp3(int m) {
+    switch (m) {
+        case TOPO_HUB_3_TP3:  return "TOPO_HUB_3";
+        case TOPO_MESH_3_TP3: return "TOPO_MESH_3";
+        case TOPO_RING_4_TP3: return "TOPO_RING_4";
+        case TOPO_MESH_4_TP3: return "TOPO_MESH_4";
+        case TOPO_MESH_2_TP3: return "TOPO_MESH_2";
+        default:              return "UNKNOWN";
+    }
+}
+
 static inline void post_one_recv_tp3(PeerRailStateTP3* r, uint64_t wr_id) {
     struct ibv_recv_wr wr{}, *bad = nullptr;
     wr.wr_id = wr_id;
@@ -310,14 +995,16 @@ static inline void post_one_recv_tp3(PeerRailStateTP3* r, uint64_t wr_id) {
     }
 }
 
-static inline bool post_rdma_write_imm_tp3(
+static inline bool post_rdma_write_imm_gen_tp3(
     SparkRdmaTP3Ctx* c,
     PeerRailStateTP3* r,
-    void* local_buf,
-    uint32_t offset,
+    const void* local_buf,
+    uint32_t local_off,
     uint32_t len,
     int slot,
-    uint64_t seq
+    uint64_t seq,
+    uint32_t remote_src_rank,
+    uint32_t remote_off
 ) {
     struct ibv_wc wc[16];
     while (r->outstanding_sends >= 8) {
@@ -327,13 +1014,14 @@ static inline bool post_rdma_write_imm_tp3(
     }
 
     struct ibv_sge sge{};
-    sge.addr = reinterpret_cast<uintptr_t>(local_buf) + offset;
+    sge.addr = reinterpret_cast<uintptr_t>(local_buf) + local_off;
     sge.length = len;
     sge.lkey = c->nics[r->nic_idx].mr->lkey;
 
-    // Remote destination: peer's recv_buf[slot][local_rank][offset]
+    // Remote destination: peer's recv_buf[slot][remote_src_rank][remote_off]
     const uint64_t remote_slot_off =
-        (static_cast<uint64_t>(slot) * TP3_WORLD + static_cast<uint64_t>(c->rank)) * TP3_SLOT_STRIDE + offset;
+        (static_cast<uint64_t>(slot) * TP3_WORLD + static_cast<uint64_t>(remote_src_rank)) * TP3_SLOT_STRIDE
+        + remote_off;
 
     struct ibv_send_wr wr{}, *bad = nullptr;
     wr.wr_id = seq;
@@ -352,6 +1040,166 @@ static inline bool post_rdma_write_imm_tp3(
     }
     r->outstanding_sends++;
     return true;
+}
+
+struct HubRelayJobTP3 {
+    SparkRdmaTP3Ctx* c;
+    SharedRingTP3* ring;
+    int slot;
+    uint64_t seq;
+    uint32_t nbytes;
+    int num_jobs;
+    int dest_pi[2];
+    int src_rank[2];
+    bool failed[2];
+};
+
+static inline bool send_payload_to_peer_tp3(
+    SparkRdmaTP3Ctx* c,
+    PeerLinkTP3* pl,
+    const void* local_buf,
+    uint32_t local_off,
+    uint32_t nbytes,
+    int slot,
+    uint64_t seq,
+    uint32_t remote_src_rank,
+    uint32_t remote_off,
+    uint32_t dual_min,
+    int rail_used[TP3_MAX_RAILS_PER_PEER]
+) {
+    if (pl->num_rails <= 0) return false;
+    if (pl->num_rails >= 2 && nbytes >= dual_min) {
+        uint32_t half0 = (nbytes >> 1) & ~63u;
+        if (half0 == 0) half0 = nbytes >> 1;
+        uint32_t half1 = nbytes - half0;
+        if (!post_rdma_write_imm_gen_tp3(c, &pl->rails[0], local_buf, local_off,
+                                         half0, slot, seq, remote_src_rank, remote_off) ||
+            !post_rdma_write_imm_gen_tp3(c, &pl->rails[1], local_buf, local_off + half0,
+                                         half1, slot, seq, remote_src_rank, remote_off + half0)) {
+            return false;
+        }
+        if (rail_used) { rail_used[0]++; rail_used[1]++; }
+        return true;
+    }
+    if (!post_rdma_write_imm_gen_tp3(c, &pl->rails[0], local_buf, local_off,
+                                     nbytes, slot, seq, remote_src_rank, remote_off)) {
+        return false;
+    }
+    if (rail_used) { rail_used[0]++; }
+    return true;
+}
+
+static void hub_relay_fn_tp3(void* vctx, int tid, int nt) {
+    HubRelayJobTP3* j = reinterpret_cast<HubRelayJobTP3*>(vctx);
+    for (int k = tid; k < j->num_jobs; k += nt) {
+        const int dest_pi = j->dest_pi[k];
+        const int src_rank = j->src_rank[k];
+        PeerLinkTP3* pl = &j->c->peers[dest_pi];
+        const void* lbuf = j->ring->recv_buf[j->slot][src_rank];
+        int used[TP3_MAX_RAILS_PER_PEER] = {0, 0};
+        if (!send_payload_to_peer_tp3(j->c, pl, lbuf, 0, j->nbytes, j->slot, j->seq,
+                                      static_cast<uint32_t>(src_rank), 0,
+                                      j->c->dual_min_bytes, used)) {
+            j->failed[k] = true;
+        }
+    }
+}
+
+static inline int find_peer_idx_tp3(const SparkRdmaTP3Ctx* c, int rank) {
+    for (int i = 0; i < c->num_peers; ++i) {
+        if (c->peers[i].peer_rank == rank) return i;
+    }
+    return -1;
+}
+
+static inline void add_expected_payload_tp3(
+    const PeerLinkTP3* pl,
+    uint32_t nbytes,
+    uint32_t dual_min,
+    int exp[TP3_MAX_RAILS_PER_PEER]
+) {
+    if (pl->num_rails >= 2 && nbytes >= dual_min) {
+        exp[0]++;
+        exp[1]++;
+    } else if (pl->num_rails >= 1) {
+        exp[0]++;
+    }
+}
+
+static bool wait_recvs_expected_tp3(
+    SparkRdmaTP3Ctx* c,
+    int expected[TP3_WORLD][TP3_MAX_RAILS_PER_PEER],
+    uint64_t seq,
+    uint64_t timeout_ns
+) {
+    const uint32_t exp_imm = static_cast<uint32_t>(seq & 0xFFFFFFFFu);
+    int pending = 0;
+    for (int pi = 0; pi < c->num_peers; ++pi) {
+        for (int w = 0; w < c->peers[pi].num_rails; ++w) pending += expected[pi][w];
+    }
+    struct ibv_wc wc[8];
+    uint64_t t_start = 0;
+    uint32_t poll_iters = 0;
+    bool failed = false;
+    while (!failed && pending > 0 && !c->stop_flag.load(std::memory_order_relaxed)) {
+        bool progressed = false;
+        for (int pi = 0; pi < c->num_peers && !failed; ++pi) {
+            PeerLinkTP3* pl = &c->peers[pi];
+            for (int w = 0; w < pl->num_rails; ++w) {
+                if (expected[pi][w] <= 0) continue;
+                int nr = ibv_poll_cq(pl->rails[w].recv_cq, 1, wc);
+                if (nr < 0) {
+                    fprintf(stderr, "[SPARK_RDMA_TP3] ibv_poll_cq err rank=%d peer=%d rail=%d\n",
+                            c->rank, pl->peer_rank, w);
+                    failed = true;
+                    break;
+                }
+                if (nr > 0) {
+                    if (wc[0].status != IBV_WC_SUCCESS) {
+                        fprintf(stderr, "[SPARK_RDMA_TP3] recv WC err=%d rank=%d peer=%d rail=%d seq=%llu\n",
+                                wc[0].status, c->rank, pl->peer_rank, w, (unsigned long long)seq);
+                        failed = true;
+                        break;
+                    }
+                    if (ntohl(wc[0].imm_data) != exp_imm) {
+                        fprintf(stderr, "[SPARK_RDMA_TP3] SEQ MISMATCH rank=%d peer=%d rail=%d got=%u exp=%u\n",
+                                c->rank, pl->peer_rank, w, ntohl(wc[0].imm_data), exp_imm);
+                        failed = true;
+                        break;
+                    }
+                    post_one_recv_tp3(&pl->rails[w], wc[0].wr_id);
+                    expected[pi][w]--;
+                    pending--;
+                    progressed = true;
+                }
+            }
+        }
+        if (!progressed && !failed && pending > 0) {
+            for (int pi = 0; pi < c->num_peers; ++pi) {
+                PeerLinkTP3* pl = &c->peers[pi];
+                for (int w = 0; w < pl->num_rails; ++w) {
+                    if (pl->rails[w].outstanding_sends > 0) {
+                        int ns = ibv_poll_cq(pl->rails[w].send_cq, 4, wc);
+                        if (ns > 0) pl->rails[w].outstanding_sends -= static_cast<uint32_t>(ns);
+                    }
+                }
+            }
+            if ((++poll_iters & 4095u) == 0) {
+                uint64_t now = mono_ns_tp3();
+                if (t_start == 0) t_start = now;
+                else if (timeout_ns > 0 && (now - t_start) > timeout_ns) {
+                    fprintf(stderr, "[SPARK_RDMA_TP3] WATCHDOG TIMEOUT (%llu ms) rank=%d seq=%llu pending=%d\n",
+                            (unsigned long long)(timeout_ns / 1000000ull), c->rank,
+                            (unsigned long long)seq, pending);
+                    failed = true;
+                    break;
+                }
+            }
+        } else if (!progressed) {
+            cpu_relax_tp3();
+        }
+    }
+    return !failed && pending == 0;
 }
 
 static inline void pin_proxy_thread_tp3(int target_cpu) {
@@ -385,9 +1233,10 @@ static void* proxy_loop_tp3(void* arg) {
     pin_proxy_thread_tp3(c->proxy_cpu);
 
     uint64_t next_seq = 1;
-    struct ibv_wc wc[8];
     const uint32_t dual_min = c->dual_min_bytes;
     const uint64_t timeout_ns = c->timeout_ns;
+    const bool is_hub_topo = (c->topo_mode == TOPO_HUB_3_TP3);
+    const bool is_hub_rank = is_hub_topo && (c->rank == c->hub_rank);
 
     while (!c->stop_flag.load(std::memory_order_relaxed)) {
         const int slot = static_cast<int>(next_seq & (TP3_NUM_SLOTS - 1));
@@ -395,7 +1244,6 @@ static void* proxy_loop_tp3(void* arg) {
 
         if (__atomic_load_n(&sc->send_seq, __ATOMIC_ACQUIRE) == next_seq) {
             const uint32_t nbytes = __atomic_load_n(&sc->send_bytes, __ATOMIC_RELAXED);
-            const uint32_t exp_imm = static_cast<uint32_t>(next_seq & 0xFFFFFFFFu);
             bool failed = false;
 
             if (nbytes > TP3_MAX_BYTES) {
@@ -403,98 +1251,145 @@ static void* proxy_loop_tp3(void* arg) {
                 failed = true;
             }
 
-            // 1. Fire outbound RDMA_WRITE_WITH_IMM to all remote peers simultaneously
-            bool need_rail[2][TP3_MAX_RAILS_PER_PEER] = {{false, false}, {false, false}};
-            int pending_recvs = 0;
-            const int num_peers = c->num_peers;
+            int expected[TP3_WORLD][TP3_MAX_RAILS_PER_PEER] = {};
 
             if (!failed) {
-                for (int pi = 0; pi < num_peers; ++pi) {
-                    PeerLinkTP3* pl = &c->peers[pi];
-                    const bool use_dual = (pl->num_rails == 2 && nbytes >= dual_min);
-                    if (use_dual) {
-                        uint32_t half0 = (nbytes >> 1) & ~63u;
-                        if (half0 == 0) half0 = nbytes >> 1;
-                        uint32_t half1 = nbytes - half0;
-                        if (!post_rdma_write_imm_tp3(c, &pl->rails[0], ring->send_buf[slot], 0, half0, slot, next_seq) ||
-                            !post_rdma_write_imm_tp3(c, &pl->rails[1], ring->send_buf[slot], half0, half1, slot, next_seq)) {
-                            failed = true;
-                            break;
-                        }
-                        need_rail[pi][0] = true;
-                        need_rail[pi][1] = true;
-                        pending_recvs += 2;
+                if (is_hub_topo && !is_hub_rank) {
+                    // HUB leaf: send own payload only to hub; expect hub's own + other leaf's forwarded payloads.
+                    PeerLinkTP3* pl = &c->peers[0];
+                    int used[TP3_MAX_RAILS_PER_PEER] = {0, 0};
+                    if (!send_payload_to_peer_tp3(c, pl, ring->send_buf[slot], 0, nbytes,
+                                                  slot, next_seq, static_cast<uint32_t>(c->rank), 0,
+                                                  dual_min, used)) {
+                        failed = true;
                     } else {
-                        if (!post_rdma_write_imm_tp3(c, &pl->rails[0], ring->send_buf[slot], 0, nbytes, slot, next_seq)) {
+                        // Two full payloads arrive from hub on this link (hub data + forwarded leaf data).
+                        for (int rep = 0; rep < 2; ++rep) {
+                            if (pl->num_rails >= 2 && nbytes >= dual_min) {
+                                expected[0][0]++;
+                                expected[0][1]++;
+                            } else {
+                                expected[0][0]++;
+                            }
+                        }
+                    }
+                } else if (is_hub_topo && is_hub_rank) {
+                    // HUB: send own payload to both leaves, expect one payload from each leaf.
+                    for (int pi = 0; pi < c->num_peers && !failed; ++pi) {
+                        PeerLinkTP3* pl = &c->peers[pi];
+                        int used[TP3_MAX_RAILS_PER_PEER] = {0, 0};
+                        if (!send_payload_to_peer_tp3(c, pl, ring->send_buf[slot], 0, nbytes,
+                                                      slot, next_seq, static_cast<uint32_t>(c->rank), 0,
+                                                      dual_min, used)) {
                             failed = true;
                             break;
                         }
-                        need_rail[pi][0] = true;
-                        pending_recvs += 1;
+                        if (pl->num_rails >= 2 && nbytes >= dual_min) {
+                            expected[pi][0] = 1;
+                            expected[pi][1] = 1;
+                        } else {
+                            expected[pi][0] = 1;
+                        }
+                    }
+                } else if (c->topo_mode == TOPO_RING_4_TP3) {
+                    // 4-rank square ring c0<->c1<->c2<->c3<->c0:
+                    //   Hop 1: send own payload to left = cyc[(pos+3)&3] and right = cyc[(pos+1)&3].
+                    //   Hop 2: relay left neighbor's payload to right neighbor.
+                    // After both hops every rank holds all 3 peer payloads in recv_buf[slot][peer_rank].
+                    const int pos = c->my_cyc_pos & 3;
+                    const int left_rank  = c->cyc[(pos + 3) & 3];
+                    const int right_rank = c->cyc[(pos + 1) & 3];
+                    const int pi_left  = find_peer_idx_tp3(c, left_rank);
+                    const int pi_right = find_peer_idx_tp3(c, right_rank);
+                    if (pi_left < 0 || pi_right < 0) {
+                        fprintf(stderr, "[SPARK_RDMA_TP4] ring4 missing neighbor links rank=%d left=%d right=%d\n",
+                                c->rank, left_rank, right_rank);
+                        failed = true;
+                    } else {
+                        PeerLinkTP3* pl_left  = &c->peers[pi_left];
+                        PeerLinkTP3* pl_right = &c->peers[pi_right];
+
+                        // Hop 1: direct send to both cycle neighbors.
+                        int used[TP3_MAX_RAILS_PER_PEER] = {0, 0};
+                        if (!send_payload_to_peer_tp3(c, pl_left, ring->send_buf[slot], 0, nbytes,
+                                                      slot, next_seq, static_cast<uint32_t>(c->rank), 0,
+                                                      dual_min, used)) {
+                            failed = true;
+                        }
+                        if (!failed) {
+                            used[0] = 0; used[1] = 0;
+                            if (!send_payload_to_peer_tp3(c, pl_right, ring->send_buf[slot], 0, nbytes,
+                                                          slot, next_seq, static_cast<uint32_t>(c->rank), 0,
+                                                          dual_min, used)) {
+                                failed = true;
+                            }
+                        }
+                        if (!failed) {
+                            add_expected_payload_tp3(pl_left, nbytes, dual_min, expected[pi_left]);
+                            add_expected_payload_tp3(pl_right, nbytes, dual_min, expected[pi_right]);
+                            failed = !wait_recvs_expected_tp3(c, expected, next_seq, timeout_ns);
+                        }
+
+                        // Hop 2: relay payload received from left neighbor -> right neighbor.
+                        // Left neighbor's payload is stored in recv_buf[slot][left_rank]; the right
+                        // neighbor stores it in recv_buf[slot][left_rank] (its opposite rank).
+                        if (!failed) {
+                            for (int pi = 0; pi < TP3_WORLD; ++pi)
+                                for (int w = 0; w < TP3_MAX_RAILS_PER_PEER; ++w)
+                                    expected[pi][w] = 0;
+                            used[0] = 0; used[1] = 0;
+                            const void* relay_buf = ring->recv_buf[slot][left_rank];
+                            if (!send_payload_to_peer_tp3(c, pl_right, relay_buf, 0, nbytes,
+                                                          slot, next_seq, static_cast<uint32_t>(left_rank), 0,
+                                                          dual_min, used)) {
+                                failed = true;
+                            } else {
+                                add_expected_payload_tp3(pl_left, nbytes, dual_min, expected[pi_left]);
+                                failed = !wait_recvs_expected_tp3(c, expected, next_seq, timeout_ns);
+                            }
+                        }
+                    }
+                } else {
+                    // Direct mesh (TP2 / TOPO_MESH_3 / TOPO_MESH_4): simultaneous all-peer 1-hop exchange.
+                    for (int pi = 0; pi < c->num_peers && !failed; ++pi) {
+                        PeerLinkTP3* pl = &c->peers[pi];
+                        int used[TP3_MAX_RAILS_PER_PEER] = {0, 0};
+                        if (!send_payload_to_peer_tp3(c, pl, ring->send_buf[slot], 0, nbytes,
+                                                      slot, next_seq, static_cast<uint32_t>(c->rank), 0,
+                                                      dual_min, used)) {
+                            failed = true;
+                            break;
+                        }
+                        add_expected_payload_tp3(pl, nbytes, dual_min, expected[pi]);
                     }
                 }
             }
 
-            // 2. Poll receive CQs for remote peers until all expected rail chunks land (with bounded watchdog)
-            uint64_t t_start = 0;
-            uint32_t poll_iters = 0;
-            while (!failed && pending_recvs > 0 && !c->stop_flag.load(std::memory_order_relaxed)) {
-                bool progressed = false;
-                for (int pi = 0; pi < num_peers; ++pi) {
-                    PeerLinkTP3* pl = &c->peers[pi];
-                    for (int w = 0; w < pl->num_rails; ++w) {
-                        if (!need_rail[pi][w]) continue;
-                        int nr = ibv_poll_cq(pl->rails[w].recv_cq, 1, wc);
-                        if (nr < 0) {
-                            fprintf(stderr, "[SPARK_RDMA_TP3] ibv_poll_cq err rank=%d peer=%d rail=%d\n",
-                                    c->rank, pl->peer_rank, w);
-                            failed = true;
-                            break;
-                        }
-                        if (nr > 0) {
-                            if (wc[0].status != IBV_WC_SUCCESS) {
-                                fprintf(stderr, "[SPARK_RDMA_TP3] recv WC err=%d rank=%d peer=%d rail=%d seq=%llu\n",
-                                        wc[0].status, c->rank, pl->peer_rank, w, (unsigned long long)next_seq);
-                                failed = true;
-                                break;
-                            }
-                            if (ntohl(wc[0].imm_data) != exp_imm) {
-                                fprintf(stderr, "[SPARK_RDMA_TP3] SEQ MISMATCH rank=%d peer=%d rail=%d got=%u exp=%u\n",
-                                        c->rank, pl->peer_rank, w, ntohl(wc[0].imm_data), exp_imm);
-                                failed = true;
-                                break;
-                            }
-                            post_one_recv_tp3(&pl->rails[w], wc[0].wr_id);
-                            need_rail[pi][w] = false;
-                            pending_recvs--;
-                            progressed = true;
-                        }
-                    }
-                    if (failed) break;
-                }
+            if (!failed) {
+                failed = !wait_recvs_expected_tp3(c, expected, next_seq, timeout_ns);
+            }
 
-                if (!progressed && !failed && pending_recvs > 0) {
-                    // Drain send completions lazily while waiting
-                    for (int pi = 0; pi < num_peers; ++pi) {
-                        PeerLinkTP3* pl = &c->peers[pi];
-                        for (int w = 0; w < pl->num_rails; ++w) {
-                            if (pl->rails[w].outstanding_sends > 0) {
-                                int ns = ibv_poll_cq(pl->rails[w].send_cq, 4, wc);
-                                if (ns > 0) pl->rails[w].outstanding_sends -= static_cast<uint32_t>(ns);
-                            }
-                        }
-                    }
-                    if ((++poll_iters & 4095u) == 0) {
-                        uint64_t now = mono_ns_tp3();
-                        if (t_start == 0) t_start = now;
-                        else if (timeout_ns > 0 && (now - t_start) > timeout_ns) {
-                            fprintf(stderr, "[SPARK_RDMA_TP3] WATCHDOG TIMEOUT (%llu ms) rank=%d seq=%llu pending=%d\n",
-                                    (unsigned long long)(timeout_ns / 1000000ull), c->rank,
-                                    (unsigned long long)next_seq, pending_recvs);
-                            failed = true;
-                            break;
-                        }
-                    }
+            if (!failed && is_hub_rank) {
+                // Forward each leaf's received payload to the other leaf (parallel pool relay).
+                HubRelayJobTP3 job{};
+                job.c = c;
+                job.ring = ring;
+                job.slot = slot;
+                job.seq = next_seq;
+                job.nbytes = nbytes;
+                job.num_jobs = c->num_peers;
+                for (int k = 0; k < c->num_peers && k < 2; ++k) {
+                    job.dest_pi[k] = k;
+                    job.src_rank[k] = c->peers[1 - k].peer_rank;
+                    job.failed[k] = false;
+                }
+                if (c->pool && c->pool->nworkers > 0) {
+                    c->pool->run(hub_relay_fn_tp3, &job);
+                } else {
+                    hub_relay_fn_tp3(&job, 0, 1);
+                }
+                for (int k = 0; k < job.num_jobs; ++k) {
+                    if (job.failed[k]) failed = true;
                 }
             }
 
@@ -509,11 +1404,7 @@ static void* proxy_loop_tp3(void* arg) {
             __atomic_store_n(&sc->recv_seq, next_seq, __ATOMIC_RELEASE);
             next_seq++;
         } else {
-            #if defined(__aarch64__)
-            asm volatile("yield" ::: "memory");
-            #else
-            sched_yield();
-            #endif
+            cpu_relax_tp3();
         }
     }
     return nullptr;
@@ -657,7 +1548,8 @@ __device__ __forceinline__ void tp3_ring_doorbell_and_wait(
     __threadfence_system();
 }
 
-// 1. Out-of-place (or in-place safe) 3-way vectorized uint4 BF16 AllReduce (canonical rank order 0+1+2 in FP32)
+// 1. Out-of-place (or in-place safe) 2/3/4-way vectorized uint4 BF16 AllReduce
+//    Canonical rank order (((r0 + r1) + r2) + r3) in FP32 -> BF16 (bit-identical across all ranks).
 __global__ void spark_rdma_tp3_allreduce_bf16_oop_kernel(
     const __nv_bfloat16* in_data,
     __nv_bfloat16* out_data,
@@ -698,29 +1590,27 @@ __global__ void spark_rdma_tp3_allreduce_bf16_oop_kernel(
 
     tp3_ring_doorbell_and_wait(ring, slot, seq, static_cast<uint32_t>(nbytes));
 
-    const int p0 = (rank == 0) ? 1 : 0;
-    const int p1 = (rank == 2) ? 1 : 2;
-    const uint8_t* peer_a = ring->recv_buf[slot][p0];
-    const uint8_t* peer_b = ring->recv_buf[slot][p1];
+    const uint4* recv4[TP3_WORLD];
+    #pragma unroll
+    for (int r = 0; r < TP3_WORLD; ++r) {
+        recv4[r] = reinterpret_cast<const uint4*>(ring->recv_buf[slot][r]);
+    }
 
     if (aligned16) {
         const uint4* src4 = reinterpret_cast<const uint4*>(in_data);
-        const uint4* pa4 = reinterpret_cast<const uint4*>(peer_a);
-        const uint4* pb4 = reinterpret_cast<const uint4*>(peer_b);
         uint4* out4 = reinterpret_cast<uint4*>(out_data);
 
         for (int i = tid; i < n16; i += blockDim.x) {
             uint4 lv = src4[i];
-            uint4 av = ld_cv_u4_tp3(pa4 + i);
-            uint4 bv = (ws == 3) ? ld_cv_u4_tp3(pb4 + i) : make_uint4(0u, 0u, 0u, 0u);
-            // Order into canonical rank order for bit-exactness across all nodes
-            uint4 v0 = (rank == 0) ? lv : av;
-            uint4 v1 = (rank == 1) ? lv : ((rank == 0) ? av : bv);
-            uint4 v2 = (rank == 2) ? lv : bv;
+            uint4 v0 = (rank == 0) ? lv : ld_cv_u4_tp3(recv4[0] + i);
+            uint4 v1 = (ws > 1) ? ((rank == 1) ? lv : ld_cv_u4_tp3(recv4[1] + i)) : make_uint4(0u, 0u, 0u, 0u);
+            uint4 v2 = (ws > 2) ? ((rank == 2) ? lv : ld_cv_u4_tp3(recv4[2] + i)) : make_uint4(0u, 0u, 0u, 0u);
+            uint4 v3 = (ws > 3) ? ((rank == 3) ? lv : ld_cv_u4_tp3(recv4[3] + i)) : make_uint4(0u, 0u, 0u, 0u);
 
             const __nv_bfloat162* b0 = reinterpret_cast<const __nv_bfloat162*>(&v0);
             const __nv_bfloat162* b1 = reinterpret_cast<const __nv_bfloat162*>(&v1);
             const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&v2);
+            const __nv_bfloat162* b3 = reinterpret_cast<const __nv_bfloat162*>(&v3);
             uint4 ov;
             __nv_bfloat162* ob = reinterpret_cast<__nv_bfloat162*>(&ov);
             #pragma unroll
@@ -729,10 +1619,15 @@ __global__ void spark_rdma_tp3_allreduce_bf16_oop_kernel(
                 float2 f1 = __bfloat1622float2(b1[k]);
                 float sx = f0.x + f1.x;
                 float sy = f0.y + f1.y;
-                if (ws == 3) {
+                if (ws > 2) {
                     float2 f2 = __bfloat1622float2(b2[k]);
                     sx += f2.x;
                     sy += f2.y;
+                }
+                if (ws > 3) {
+                    float2 f3 = __bfloat1622float2(b3[k]);
+                    sx += f3.x;
+                    sy += f3.y;
                 }
                 ob[k] = __floats2bfloat162_rn(sx, sy);
             }
@@ -740,45 +1635,49 @@ __global__ void spark_rdma_tp3_allreduce_bf16_oop_kernel(
         }
         const int tail_start = n16 << 3;
         for (int i = tail_start + tid; i < num_elems; i += blockDim.x) {
-            uint16_t ra = ld_cv_u16_tp3(reinterpret_cast<const uint16_t*>(peer_a) + i);
-            __nv_bfloat16 ba;
-            memcpy(&ba, &ra, 2);
-            float fl = __bfloat162float(in_data[i]);
-            float fa = __bfloat162float(ba);
-            float f0 = (rank == 0) ? fl : fa;
-            if (ws == 2) {
-                float f1 = (rank == 1) ? fl : fa;
-                out_data[i] = __float2bfloat16_rn(f0 + f1);
-            } else {
-                uint16_t rb = ld_cv_u16_tp3(reinterpret_cast<const uint16_t*>(peer_b) + i);
-                __nv_bfloat16 bb;
-                memcpy(&bb, &rb, 2);
-                float fb = __bfloat162float(bb);
-                float f1 = (rank == 1) ? fl : ((rank == 0) ? fa : fb);
-                float f2 = (rank == 2) ? fl : fb;
-                out_data[i] = __float2bfloat16_rn((f0 + f1) + f2);
+            float f[TP3_WORLD];
+            #pragma unroll
+            for (int r = 0; r < TP3_WORLD; ++r) {
+                if (r < ws) {
+                    if (r == rank) {
+                        f[r] = __bfloat162float(in_data[i]);
+                    } else {
+                        uint16_t rv = ld_cv_u16_tp3(reinterpret_cast<const uint16_t*>(ring->recv_buf[slot][r]) + i);
+                        __nv_bfloat16 b;
+                        memcpy(&b, &rv, 2);
+                        f[r] = __bfloat162float(b);
+                    }
+                } else {
+                    f[r] = 0.0f;
+                }
             }
+            float sum = f[0] + f[1];
+            if (ws > 2) sum += f[2];
+            if (ws > 3) sum += f[3];
+            out_data[i] = __float2bfloat16_rn(sum);
         }
     } else {
         for (int i = tid; i < num_elems; i += blockDim.x) {
-            uint16_t ra = ld_cv_u16_tp3(reinterpret_cast<const uint16_t*>(peer_a) + i);
-            __nv_bfloat16 ba;
-            memcpy(&ba, &ra, 2);
-            float fl = __bfloat162float(in_data[i]);
-            float fa = __bfloat162float(ba);
-            float f0 = (rank == 0) ? fl : fa;
-            if (ws == 2) {
-                float f1 = (rank == 1) ? fl : fa;
-                out_data[i] = __float2bfloat16_rn(f0 + f1);
-            } else {
-                uint16_t rb = ld_cv_u16_tp3(reinterpret_cast<const uint16_t*>(peer_b) + i);
-                __nv_bfloat16 bb;
-                memcpy(&bb, &rb, 2);
-                float fb = __bfloat162float(bb);
-                float f1 = (rank == 1) ? fl : ((rank == 0) ? fa : fb);
-                float f2 = (rank == 2) ? fl : fb;
-                out_data[i] = __float2bfloat16_rn((f0 + f1) + f2);
+            float f[TP3_WORLD];
+            #pragma unroll
+            for (int r = 0; r < TP3_WORLD; ++r) {
+                if (r < ws) {
+                    if (r == rank) {
+                        f[r] = __bfloat162float(in_data[i]);
+                    } else {
+                        uint16_t rv = ld_cv_u16_tp3(reinterpret_cast<const uint16_t*>(ring->recv_buf[slot][r]) + i);
+                        __nv_bfloat16 b;
+                        memcpy(&b, &rv, 2);
+                        f[r] = __bfloat162float(b);
+                    }
+                } else {
+                    f[r] = 0.0f;
+                }
             }
+            float sum = f[0] + f[1];
+            if (ws > 2) sum += f[2];
+            if (ws > 3) sum += f[3];
+            out_data[i] = __float2bfloat16_rn(sum);
         }
     }
 }
@@ -1409,7 +2308,7 @@ __global__ void spark_rdma_tp3_allsum_f64_kernel(
     }
 }
 
-// 5. 2-way or 3-way Raw Bytes AllGather (writes [ws, n_u64] to GPU out in canonical rank order!)
+// 5. 2/3/4-way Raw Bytes AllGather (writes [ws, n_u64] to GPU out in canonical rank order!)
 //    Powers on-GPU distributed Top-32 candidate gather + 1-CTA verification with ZERO host sync!
 __global__ void spark_rdma_tp3_allgather_u64_kernel(
     const uint64_t* __restrict__ local_in, // [n_u64]
@@ -1437,29 +2336,17 @@ __global__ void spark_rdma_tp3_allgather_u64_kernel(
 
     tp3_ring_doorbell_and_wait(ring, slot, seq, static_cast<uint32_t>(nbytes));
 
-    const int p0 = (rank == 0) ? 1 : 0;
-    const int p1 = (rank == 2) ? 1 : 2;
-    const uint64_t* pa = reinterpret_cast<const uint64_t*>(ring->recv_buf[slot][p0]);
-    const uint64_t* pb = reinterpret_cast<const uint64_t*>(ring->recv_buf[slot][p1]);
-
-    uint64_t* dst0 = gathered_out + 0 * n_u64;
-    uint64_t* dst1 = gathered_out + 1 * n_u64;
-    if (ws == 2) {
-        for (int i = tid; i < n_u64; i += blockDim.x) {
-            uint64_t vl = local_in[i];
-            uint64_t va; asm volatile("ld.global.cv.u64 %0, [%1];" : "=l"(va) : "l"(pa + i));
-            dst0[i] = (rank == 0) ? vl : va;
-            dst1[i] = (rank == 1) ? vl : va;
-        }
-    } else {
-        uint64_t* dst2 = gathered_out + 2 * n_u64;
-        for (int i = tid; i < n_u64; i += blockDim.x) {
-            uint64_t vl = local_in[i];
-            uint64_t va; asm volatile("ld.global.cv.u64 %0, [%1];" : "=l"(va) : "l"(pa + i));
-            uint64_t vb; asm volatile("ld.global.cv.u64 %0, [%1];" : "=l"(vb) : "l"(pb + i));
-            dst0[i] = (rank == 0) ? vl : va;
-            dst1[i] = (rank == 1) ? vl : ((rank == 0) ? va : vb);
-            dst2[i] = (rank == 2) ? vl : vb;
+    for (int i = tid; i < n_u64; i += blockDim.x) {
+        const uint64_t vl = local_in[i];
+        for (int r = 0; r < ws; ++r) {
+            uint64_t v;
+            if (r == rank) {
+                v = vl;
+            } else {
+                const uint64_t* peer = reinterpret_cast<const uint64_t*>(ring->recv_buf[slot][r]);
+                asm volatile("ld.global.cv.u64 %0, [%1];" : "=l"(v) : "l"(peer + i));
+            }
+            gathered_out[r * n_u64 + i] = v;
         }
     }
 }
@@ -1557,6 +2444,9 @@ static int open_nic_tp3(
         perror("ibv_query_gid");
         return -8;
     }
+    nic->gid_index = gid_index;
+    nic->ipv4 = 0;
+    nic->netmask = 0;
     return 0;
 }
 
@@ -1568,6 +2458,7 @@ static int create_rail_qp_tp3(
 ) {
     NicStateTP3* nic = &c->nics[nic_idx];
     rail->nic_idx = nic_idx;
+    rail->local_gid_index = nic->gid_index;
     rail->send_cq = ibv_create_cq(nic->ib_ctx, 256, nullptr, nullptr, 0);
     rail->recv_cq = ibv_create_cq(nic->ib_ctx, 256, nullptr, nullptr, 0);
     if (!rail->send_cq || !rail->recv_cq) { perror("ibv_create_cq"); return -6; }
@@ -1607,6 +2498,7 @@ static int create_rail_qp_tp3(
 
 static int connect_rail_qp_tp3(PeerRailStateTP3* rail, int gid_index, const RailConnInfoTP3* remote) {
     rail->remote = *remote;
+    if (rail->local_gid_index >= 0) gid_index = rail->local_gid_index;
     int32_t mtu = (rail->local.active_mtu < remote->active_mtu) ? rail->local.active_mtu : remote->active_mtu;
 
     struct ibv_qp_attr attr{};
@@ -1646,7 +2538,7 @@ static int connect_rail_qp_tp3(PeerRailStateTP3* rail, int gid_index, const Rail
 }
 
 static void destroy_ib_resources_tp3(SparkRdmaTP3Ctx* c) {
-    for (int pi = 0; pi < 2; ++pi) {
+    for (int pi = 0; pi < TP3_WORLD; ++pi) {
         for (int w = 0; w < c->peers[pi].num_rails; ++w) {
             PeerRailStateTP3* r = &c->peers[pi].rails[w];
             if (r->qp) { ibv_destroy_qp(r->qp); r->qp = nullptr; }
@@ -1686,16 +2578,18 @@ int spark_rdma_tp_init(
     int dual_min_bytes
 ) {
     if (g_tp3.initialized) return 0;
-    if (world_size < 2 || world_size > TP3_WORLD || rank < 0 || rank >= world_size || !dev_names_csv || !master_ip) return -1;
+    if (world_size < 2 || world_size > TP3_WORLD || rank < 0 || rank >= world_size || !master_ip) return -1;
 
     memset(&g_tp3, 0, sizeof(g_tp3));
     g_tp3.world_size = world_size;
-    g_tp3.num_peers = world_size - 1;
     g_tp3.rank = rank;
     g_tp3.gid_index = gid_index;
     g_tp3.peer_masks[0] = peer_mask_0;
     g_tp3.peer_masks[1] = peer_mask_1;
     g_tp3.peer_masks[2] = peer_mask_2;
+    g_tp3.topo_mode = (world_size == 2) ? TOPO_MESH_2_TP3
+                    : ((world_size == 3) ? TOPO_MESH_3_TP3 : TOPO_MESH_4_TP3);
+    g_tp3.hub_rank = -1;
     uint32_t dmin = (dual_min_bytes > 0) ? static_cast<uint32_t>(dual_min_bytes) : 8192u;
     const char* dmin_env = getenv("AGY_RDMA_DUAL_MIN");
     if (dmin_env && dmin_env[0]) {
@@ -1705,6 +2599,7 @@ int spark_rdma_tp_init(
     g_tp3.dual_min_bytes = dmin;
     g_tp3.int8_enabled = parse_int8_env_tp3();
     g_tp3.proxy_cpu = parse_proxy_cpu_env_tp3();
+    g_tp3.reduce_threads = parse_env_int_tp3("AGY_RDMA_REDUCE_THREADS", 2);
 
     const char* tmo_env = getenv("AGY_RDMA_TIMEOUT_MS");
     uint64_t tmo_ms = (tmo_env && tmo_env[0]) ? static_cast<uint64_t>(strtoull(tmo_env, nullptr, 10)) : 5000ull;
@@ -1712,92 +2607,330 @@ int spark_rdma_tp_init(
     const char* no_exit = getenv("AGY_RDMA_TEST_NO_EXIT");
     g_tp3.exit_on_fatal = !(no_exit && strcmp(no_exit, "1") == 0);
 
-    // Parse comma-separated HCA names
-    char dev_names[TP3_MAX_DEVS][64];
-    int ndevs = 0;
-    const char* p = dev_names_csv;
-    while (*p && ndevs < TP3_MAX_DEVS) {
-        const char* comma = strchr(p, ',');
-        size_t len = comma ? static_cast<size_t>(comma - p) : strlen(p);
-        if (len > 0 && len < 64) {
-            memcpy(dev_names[ndevs], p, len);
-            dev_names[ndevs][len] = '\0';
-            ndevs++;
+    const bool auto_mode = needs_auto_discovery_tp3(dev_names_csv, gid_index);
+    g_tp3.auto_mode = auto_mode ? 1 : 0;
+
+    NodeHandshakeTP3 local_hs{};
+    local_hs.rank = static_cast<uint32_t>(rank);
+    NodeHandshakeTP3 all_hs[TP3_WORLD]{};
+    int listen_fd = -1, peer_fds[TP3_WORLD] = {-1, -1, -1, -1};
+    int rc = 0;
+
+    if (auto_mode) {
+        std::vector<DiscoveredNicTP3> local_nics;
+        if (!probe_local_roce_nics_tp3(local_nics)) {
+            fprintf(stderr, "[SPARK_RDMA_TP%d] rank=%d found no active RoCE v2 IPv4 NICs\n", world_size, rank);
+            return -1;
         }
-        if (!comma) break;
-        p = comma + 1;
-    }
-    if (ndevs == 0) return -1;
-    g_tp3.num_devs = ndevs;
+        NodeNicCatalogTP3 local_cat{};
+        local_cat.rank = static_cast<uint32_t>(rank);
+        local_cat.world_size = static_cast<uint32_t>(world_size);
+        local_cat.num_nics = static_cast<uint32_t>(std::min<size_t>(local_nics.size(), TP3_MAX_NICS));
+        for (uint32_t i = 0; i < local_cat.num_nics; ++i) local_cat.nics[i] = local_nics[i];
+        NodeNicCatalogTP3 all_cats[TP3_WORLD]{};
+        if (tcp_catalog_exchange_open_tp3(world_size, rank, master_ip, port, &local_cat,
+                                          all_cats, &listen_fd, peer_fds) != 0) {
+            fprintf(stderr, "[SPARK_RDMA_TP%d] rank=%d catalog exchange failed\n", world_size, rank);
+            tcp_close_fds_tp3(listen_fd, peer_fds);
+            return -9;
+        }
+        SolvedPairLinkTP3 pair_links[TP3_WORLD][TP3_WORLD]{};
+        if (!solve_cluster_topology_tp3(&g_tp3, all_cats, pair_links)) {
+            tcp_close_fds_tp3(listen_fd, peer_fds);
+            return -9;
+        }
+        int cat_to_local[TP3_MAX_NICS];
+        for (int i = 0; i < TP3_MAX_NICS; ++i) cat_to_local[i] = -1;
+        int lid = 0;
+        int pi = 0;
+        for (int pr = 0; pr < world_size; ++pr) {
+            if (pr == rank) continue;
+            const SolvedPairLinkTP3& sl = pair_links[rank][pr];
+            if (sl.num_rails <= 0) continue;
+            PeerLinkTP3* pl = &g_tp3.peers[pi++];
+            pl->peer_rank = pr;
+            pl->num_rails = sl.num_rails;
+            for (int w = 0; w < sl.num_rails; ++w) {
+                const int cat_idx = sl.nic_a[w];
+                if (cat_idx < 0 || cat_idx >= static_cast<int>(all_cats[rank].num_nics)) {
+                    tcp_close_fds_tp3(listen_fd, peer_fds);
+                    return -9;
+                }
+                if (cat_to_local[cat_idx] < 0) {
+                    if (lid >= TP3_MAX_DEVS) { tcp_close_fds_tp3(listen_fd, peer_fds); return -9; }
+                    cat_to_local[cat_idx] = lid;
+                    const DiscoveredNicTP3& dn = all_cats[rank].nics[cat_idx];
+                    NicStateTP3& ns = g_tp3.nics[lid];
+                    snprintf(ns.dev_name, sizeof(ns.dev_name), "%s", dn.dev_name);
+                    ns.gid = dn.gid;
+                    ns.gid_index = dn.gid_index;
+                    ns.active_mtu = dn.active_mtu;
+                    ns.ipv4 = dn.ipv4;
+                    ns.netmask = dn.netmask;
+                    lid++;
+                }
+                pl->rails[w].nic_idx = cat_to_local[cat_idx];
+                pl->rails[w].local_gid_index = g_tp3.nics[cat_to_local[cat_idx]].gid_index;
+            }
+        }
+        g_tp3.num_devs = lid;
+        g_tp3.num_peers = pi;
+        if (g_tp3.num_devs <= 0 || g_tp3.num_peers <= 0) {
+            fprintf(stderr, "[SPARK_RDMA_TP%d] rank=%d topology solver selected no active links\n",
+                    world_size, rank);
+            tcp_close_fds_tp3(listen_fd, peer_fds);
+            return -9;
+        }
+        rc = alloc_ring_tp3(&g_tp3);
+        if (rc != 0) { tcp_close_fds_tp3(listen_fd, peer_fds); return rc; }
+        g_tp3.ring_host->rank_id = static_cast<uint32_t>(rank);
+        g_tp3.ring_host->world_size = static_cast<uint32_t>(world_size);
 
-    // Validate peer masks for active ranks 0..world_size-1
-    const uint32_t valid_bits = (1u << ndevs) - 1u;
-    for (int r = 0; r < world_size; ++r) {
-        if (r == rank && g_tp3.peer_masks[r] != 0) return -1;
-        if (r != rank && (g_tp3.peer_masks[r] == 0 || (g_tp3.peer_masks[r] & ~valid_bits) != 0)) return -1;
-        if (r != rank && __builtin_popcount(g_tp3.peer_masks[r]) > TP3_MAX_RAILS_PER_PEER) return -1;
-    }
-
-    int rc = alloc_ring_tp3(&g_tp3);
-    if (rc != 0) return rc;
-    g_tp3.ring_host->rank_id = static_cast<uint32_t>(rank);
-    g_tp3.ring_host->world_size = static_cast<uint32_t>(world_size);
-
-    int num_ib_devs = 0;
-    struct ibv_device** dev_list = ibv_get_device_list(&num_ib_devs);
-    if (!dev_list || num_ib_devs == 0) {
-        free_ring_tp3(&g_tp3);
-        return -1;
-    }
-
-    for (int d = 0; d < ndevs; ++d) {
-        rc = open_nic_tp3(&g_tp3.nics[d], dev_list, num_ib_devs, dev_names[d], gid_index, g_tp3.ring_host);
+        int num_ib_devs = 0;
+        struct ibv_device** dev_list = ibv_get_device_list(&num_ib_devs);
+        if (!dev_list || num_ib_devs == 0) {
+            tcp_close_fds_tp3(listen_fd, peer_fds);
+            free_ring_tp3(&g_tp3);
+            return -1;
+        }
+        for (int d = 0; d < lid; ++d) {
+            char dname[64];
+            snprintf(dname, sizeof(dname), "%s", g_tp3.nics[d].dev_name);
+            int dgid = g_tp3.nics[d].gid_index;
+            uint32_t dip = g_tp3.nics[d].ipv4, dnm = g_tp3.nics[d].netmask;
+            rc = open_nic_tp3(&g_tp3.nics[d], dev_list, num_ib_devs, dname, dgid, g_tp3.ring_host);
+            if (rc != 0) break;
+            g_tp3.nics[d].gid_index = dgid;
+            g_tp3.nics[d].ipv4 = dip;
+            g_tp3.nics[d].netmask = dnm;
+        }
+        ibv_free_device_list(dev_list);
         if (rc != 0) {
-            ibv_free_device_list(dev_list);
+            tcp_close_fds_tp3(listen_fd, peer_fds);
             destroy_ib_resources_tp3(&g_tp3);
             free_ring_tp3(&g_tp3);
             return rc;
         }
-    }
-    ibv_free_device_list(dev_list);
+        for (int i = 0; i < g_tp3.num_peers; ++i) {
+            PeerLinkTP3* pl = &g_tp3.peers[i];
+            PeerConnBundleTP3* b = &local_hs.to_peer[pl->peer_rank];
+            b->src_rank = static_cast<uint32_t>(rank);
+            b->dst_rank = static_cast<uint32_t>(pl->peer_rank);
+            for (int w = 0; w < pl->num_rails; ++w) {
+                rc = create_rail_qp_tp3(&g_tp3, &pl->rails[w], pl->rails[w].nic_idx,
+                                        0x100000u + static_cast<uint32_t>(rank * 17 + pl->peer_rank * 7 + w));
+                if (rc != 0) break;
+                b->rail[w] = pl->rails[w].local;
+            }
+            b->num_rails = static_cast<uint32_t>(pl->num_rails);
+            if (rc != 0) break;
+        }
+        if (rc != 0) {
+            tcp_close_fds_tp3(listen_fd, peer_fds);
+            destroy_ib_resources_tp3(&g_tp3);
+            free_ring_tp3(&g_tp3);
+            return rc;
+        }
+        if (tcp_exchange_hs_existing_tp3(world_size, rank, &local_hs, all_hs, peer_fds) != 0) {
+            tcp_close_fds_tp3(listen_fd, peer_fds);
+            destroy_ib_resources_tp3(&g_tp3);
+            free_ring_tp3(&g_tp3);
+            return -9;
+        }
+    } else {
+        // Legacy explicit HCA names + peer masks + gid_index path (100% backwards compatible).
+        char dev_names[TP3_MAX_DEVS][64];
+        int ndevs = parse_dev_names_csv_tp3(dev_names_csv, dev_names);
+        if (ndevs == 0) return -1;
+        g_tp3.num_devs = ndevs;
 
-    NodeHandshakeTP3 local_hs{};
-    local_hs.rank = static_cast<uint32_t>(rank);
+        const uint32_t valid_bits = (1u << std::min(ndevs, 31)) - 1u;
+        for (int r = 0; r < world_size; ++r) {
+            if (r == rank && g_tp3.peer_masks[r] != 0) return -1;
+            if (r != rank && (g_tp3.peer_masks[r] & ~valid_bits) != 0) return -1;
+            if (r != rank && __builtin_popcount(g_tp3.peer_masks[r]) > TP3_MAX_RAILS_PER_PEER) return -1;
+        }
+        bool any_mask = false;
+        for (int r = 0; r < world_size; ++r) if (r != rank && g_tp3.peer_masks[r]) any_mask = true;
+        if (!any_mask) return -1;
 
-    int pi = 0;
-    for (int pr = 0; pr < world_size; ++pr) {
-        if (pr == rank) continue;
-        PeerLinkTP3* pl = &g_tp3.peers[pi++];
-        pl->peer_rank = pr;
-        pl->num_rails = 0;
-        uint32_t mask = g_tp3.peer_masks[pr];
-        PeerConnBundleTP3* b = &local_hs.to_peer[pr];
-        b->src_rank = static_cast<uint32_t>(rank);
-        b->dst_rank = static_cast<uint32_t>(pr);
+        rc = alloc_ring_tp3(&g_tp3);
+        if (rc != 0) return rc;
+        g_tp3.ring_host->rank_id = static_cast<uint32_t>(rank);
+        g_tp3.ring_host->world_size = static_cast<uint32_t>(world_size);
+
+        int num_ib_devs = 0;
+        struct ibv_device** dev_list = ibv_get_device_list(&num_ib_devs);
+        if (!dev_list || num_ib_devs == 0) {
+            free_ring_tp3(&g_tp3);
+            return -1;
+        }
         for (int d = 0; d < ndevs; ++d) {
-            if (((mask >> d) & 1u) == 0) continue;
-            int w = pl->num_rails++;
-            rc = create_rail_qp_tp3(&g_tp3, &pl->rails[w], d, 0x100000u + static_cast<uint32_t>(rank * 17 + pr * 7 + w));
+            rc = open_nic_tp3(&g_tp3.nics[d], dev_list, num_ib_devs, dev_names[d], gid_index, g_tp3.ring_host);
             if (rc != 0) {
+                ibv_free_device_list(dev_list);
                 destroy_ib_resources_tp3(&g_tp3);
                 free_ring_tp3(&g_tp3);
                 return rc;
             }
-            b->rail[w] = pl->rails[w].local;
         }
-        b->num_rails = static_cast<uint32_t>(pl->num_rails);
+        ibv_free_device_list(dev_list);
+
+        int pi = 0;
+        for (int pr = 0; pr < world_size; ++pr) {
+            if (pr == rank) continue;
+            uint32_t mask = g_tp3.peer_masks[pr];
+            if (mask == 0) continue;
+            PeerLinkTP3* pl = &g_tp3.peers[pi++];
+            pl->peer_rank = pr;
+            pl->num_rails = 0;
+            PeerConnBundleTP3* b = &local_hs.to_peer[pr];
+            b->src_rank = static_cast<uint32_t>(rank);
+            b->dst_rank = static_cast<uint32_t>(pr);
+            for (int d = 0; d < ndevs; ++d) {
+                if (((mask >> d) & 1u) == 0) continue;
+                int w = pl->num_rails++;
+                rc = create_rail_qp_tp3(&g_tp3, &pl->rails[w], d,
+                                        0x100000u + static_cast<uint32_t>(rank * 17 + pr * 7 + w));
+                if (rc != 0) {
+                    destroy_ib_resources_tp3(&g_tp3);
+                    free_ring_tp3(&g_tp3);
+                    return rc;
+                }
+                b->rail[w] = pl->rails[w].local;
+            }
+            b->num_rails = static_cast<uint32_t>(pl->num_rails);
+        }
+        g_tp3.num_peers = pi;
+        if (g_tp3.num_peers <= 0) {
+            destroy_ib_resources_tp3(&g_tp3);
+            free_ring_tp3(&g_tp3);
+            return -1;
+        }
+
+        if (tcp_exchange_3node_open(world_size, rank, master_ip, port, &local_hs, all_hs,
+                                    &listen_fd, peer_fds) != 0) {
+            tcp_barrier_3node_close(world_size, rank, listen_fd, peer_fds);
+            destroy_ib_resources_tp3(&g_tp3);
+            free_ring_tp3(&g_tp3);
+            return -9;
+        }
+
+        // Detect topology from exchanged rail bundles (mesh vs arbitrary-hub 3-of-4 chain).
+        if (world_size == 2) {
+            bool e01 = (all_hs[0].to_peer[1].num_rails > 0) && (all_hs[1].to_peer[0].num_rails > 0);
+            if (!e01) {
+                tcp_barrier_3node_close(world_size, rank, listen_fd, peer_fds);
+                destroy_ib_resources_tp3(&g_tp3);
+                free_ring_tp3(&g_tp3);
+                return -9;
+            }
+            g_tp3.topo_mode = TOPO_MESH_2_TP3;
+            g_tp3.hub_rank = -1;
+        } else if (world_size == 3) {
+            bool dir[3][3] = {};
+            for (int a = 0; a < 3; ++a)
+                for (int b = 0; b < 3; ++b)
+                    if (a != b) dir[a][b] = all_hs[a].to_peer[b].num_rails > 0;
+            for (int a = 0; a < 3; ++a) {
+                for (int b = a + 1; b < 3; ++b) {
+                    if (dir[a][b] != dir[b][a]) {
+                        fprintf(stderr, "[SPARK_RDMA_TP3] asymmetric rail bundle between ranks %d and %d\n", a, b);
+                        tcp_barrier_3node_close(world_size, rank, listen_fd, peer_fds);
+                        destroy_ib_resources_tp3(&g_tp3);
+                        free_ring_tp3(&g_tp3);
+                        return -9;
+                    }
+                }
+            }
+            const bool e01 = dir[0][1];
+            const bool e12 = dir[1][2];
+            const bool e02 = dir[0][2];
+            const int force_hub = parse_env_int_tp3("AGY_RDMA_FORCE_HUB",
+                                  parse_env_int_tp3("DSV41_RDMA_FORCE_HUB", -1));
+            if (e01 && e12 && e02) {
+                g_tp3.topo_mode = TOPO_MESH_3_TP3;
+                g_tp3.hub_rank = -1;
+            } else {
+                int hub = -1;
+                if (force_hub >= 0 && force_hub < 3) {
+                    int o0 = (force_hub + 1) % 3, o1 = (force_hub + 2) % 3;
+                    if (dir[force_hub][o0] && dir[force_hub][o1]) hub = force_hub;
+                }
+                if (hub < 0) {
+                    if (e01 && e12) hub = 1;
+                    else if (e01 && e02) hub = 0;
+                    else if (e02 && e12) hub = 2;
+                }
+                if (hub < 0) {
+                    fprintf(stderr, "[SPARK_RDMA_TP3] disconnected topology (edges: 0-1=%d, 1-2=%d, 0-2=%d)\n",
+                            (int)e01, (int)e12, (int)e02);
+                    tcp_barrier_3node_close(world_size, rank, listen_fd, peer_fds);
+                    destroy_ib_resources_tp3(&g_tp3);
+                    free_ring_tp3(&g_tp3);
+                    return -9;
+                }
+                g_tp3.topo_mode = TOPO_HUB_3_TP3;
+                g_tp3.hub_rank = hub;
+            }
+        } else { // world_size == 4: full 6-edge mesh or Hamiltonian 4-cycle ring
+            bool dir[4][4] = {};
+            for (int a = 0; a < 4; ++a)
+                for (int b = 0; b < 4; ++b)
+                    if (a != b) dir[a][b] = all_hs[a].to_peer[b].num_rails > 0;
+            for (int a = 0; a < 4; ++a) {
+                for (int b = a + 1; b < 4; ++b) {
+                    if (dir[a][b] != dir[b][a]) {
+                        fprintf(stderr, "[SPARK_RDMA_TP4] asymmetric rail bundle between ranks %d and %d\n", a, b);
+                        tcp_barrier_3node_close(world_size, rank, listen_fd, peer_fds);
+                        destroy_ib_resources_tp3(&g_tp3);
+                        free_ring_tp3(&g_tp3);
+                        return -9;
+                    }
+                }
+            }
+            bool all6 = true;
+            for (int a = 0; a < 4; ++a)
+                for (int b = a + 1; b < 4; ++b)
+                    if (!dir[a][b]) all6 = false;
+            const int force_ring4 = parse_env_int_tp3("AGY_RDMA_FORCE_RING4",
+                                      parse_env_int_tp3("DSV41_RDMA_FORCE_RING4", 0));
+            if (all6 && force_ring4 == 0) {
+                g_tp3.topo_mode = TOPO_MESH_4_TP3;
+                g_tp3.hub_rank = -1;
+            } else {
+                const int perms[3][4] = {
+                    {0, 1, 2, 3},
+                    {0, 1, 3, 2},
+                    {0, 2, 1, 3}
+                };
+                int found = -1;
+                for (int p = 0; p < 3; ++p) {
+                    const int* cyc = perms[p];
+                    if (dir[cyc[0]][cyc[1]] && dir[cyc[1]][cyc[2]] &&
+                        dir[cyc[2]][cyc[3]] && dir[cyc[3]][cyc[0]]) {
+                        found = p;
+                        break;
+                    }
+                }
+                if (found < 0) {
+                    fprintf(stderr, "[SPARK_RDMA_TP4] could not find a connected 4-node RoCE ring\n");
+                    tcp_barrier_3node_close(world_size, rank, listen_fd, peer_fds);
+                    destroy_ib_resources_tp3(&g_tp3);
+                    free_ring_tp3(&g_tp3);
+                    return -9;
+                }
+                for (int i = 0; i < 4; ++i) {
+                    g_tp3.cyc[i] = perms[found][i];
+                    if (g_tp3.cyc[i] == g_tp3.rank) g_tp3.my_cyc_pos = i;
+                }
+                g_tp3.topo_mode = TOPO_RING_4_TP3;
+                g_tp3.hub_rank = -1;
+            }
+        }
     }
 
-    NodeHandshakeTP3 all_hs[TP3_WORLD]{};
-    int listen_fd = -1, peer_fds[2] = {-1, -1};
-    if (tcp_exchange_3node_open(world_size, rank, master_ip, port, &local_hs, all_hs, &listen_fd, peer_fds) != 0) {
-        tcp_barrier_3node_close(world_size, rank, listen_fd, peer_fds);
-        destroy_ib_resources_tp3(&g_tp3);
-        free_ring_tp3(&g_tp3);
-        return -9;
-    }
-
-    // Connect QPs to remote peers (wire rail w <-> remote wire rail w)
+    // Connect QPs to active remote peers (wire rail w <-> remote wire rail w)
     for (int i = 0; i < g_tp3.num_peers; ++i) {
         PeerLinkTP3* pl = &g_tp3.peers[i];
         const PeerConnBundleTP3* remote_bundle = &all_hs[pl->peer_rank].to_peer[rank];
@@ -1810,7 +2943,8 @@ int spark_rdma_tp_init(
             return -9;
         }
         for (int w = 0; w < pl->num_rails; ++w) {
-            rc = connect_rail_qp_tp3(&pl->rails[w], gid_index, &remote_bundle->rail[w]);
+            rc = connect_rail_qp_tp3(&pl->rails[w], pl->rails[w].local_gid_index,
+                                     &remote_bundle->rail[w]);
             if (rc != 0) {
                 tcp_barrier_3node_close(world_size, rank, listen_fd, peer_fds);
                 destroy_ib_resources_tp3(&g_tp3);
@@ -1826,13 +2960,22 @@ int spark_rdma_tp_init(
         return -12;
     }
 
+    if (g_tp3.topo_mode == TOPO_HUB_3_TP3 && rank == g_tp3.hub_rank) {
+        int nw = g_tp3.reduce_threads;
+        if (nw < 1) nw = 1;
+        if (nw > 4) nw = 4;
+        g_tp3.pool = new ComputePoolTP3();
+        g_tp3.pool->start(nw);
+    }
+
     g_tp3.stop_flag.store(false);
     g_tp3.sim_mode = false;
     pthread_create(&g_tp3.proxy_thread, nullptr, proxy_loop_tp3, &g_tp3);
     g_tp3.initialized = true;
-    fprintf(stderr, "[SPARK_RDMA_TP%d_V2] Rank %d connected %d-node full-mesh (%d HCAs, peer_masks=[%u,%u,%u], gid=%d, dual_min=%u, int8=%d, proxy_cpu=%d, max_bytes=%d)\n",
-            world_size, rank, world_size, ndevs, peer_mask_0, peer_mask_1, peer_mask_2, gid_index, g_tp3.dual_min_bytes,
-            g_tp3.int8_enabled ? 1 : 0, g_tp3.proxy_cpu, TP3_MAX_BYTES);
+    fprintf(stderr, "[SPARK_RDMA_TP%d_V2] Rank %d connected mode=%s hub=%d peers=%d HCAs=%d gid=%d auto=%d dual_min=%u int8=%d proxy_cpu=%d reduce_threads=%d\n",
+            world_size, rank, topo_mode_name_tp3(g_tp3.topo_mode), g_tp3.hub_rank, g_tp3.num_peers,
+            g_tp3.num_devs, g_tp3.nics[0].gid_index, g_tp3.auto_mode, g_tp3.dual_min_bytes,
+            g_tp3.int8_enabled ? 1 : 0, g_tp3.proxy_cpu, g_tp3.reduce_threads);
     return 0;
 }
 
@@ -1849,7 +2992,7 @@ int spark_rdma_tp3_init(
     int dual_min_bytes
 ) {
     return spark_rdma_tp_init(
-        TP3_WORLD, rank, dev_names_csv,
+        3, rank, dev_names_csv,
         peer_mask_0, peer_mask_1, peer_mask_2,
         gid_index, master_ip, port, dual_min_bytes
     );
@@ -1874,18 +3017,31 @@ int spark_rdma_tp3_probe_local_hcas(
 
     char dev_names[TP3_MAX_DEVS][64];
     int ndevs = 0;
-    const char* p = dev_names_csv;
-    while (*p && ndevs < TP3_MAX_DEVS) {
-        const char* comma = strchr(p, ',');
-        size_t len = comma ? static_cast<size_t>(comma - p) : strlen(p);
-        if (len > 0 && len < 64) {
-            memcpy(dev_names[ndevs], p, len);
-            dev_names[ndevs][len] = '\0';
-            ndevs++;
+    int gid_per_dev[TP3_MAX_DEVS];
+    for (int i = 0; i < TP3_MAX_DEVS; ++i) gid_per_dev[i] = gid_index;
+    const bool auto_mode = needs_auto_discovery_tp3(dev_names_csv, gid_index);
+    if (auto_mode) {
+        std::vector<DiscoveredNicTP3> local_nics;
+        if (!probe_local_roce_nics_tp3(local_nics)) {
+            fprintf(stderr, "[SPARK_RDMA_TP3] Local HCA auto-discovery found no active RoCE v2 IPv4 NICs\n");
+            return -1;
         }
-        if (!comma) break;
-        p = comma + 1;
+        ndevs = static_cast<int>(std::min<size_t>(local_nics.size(), TP3_MAX_DEVS));
+        for (int d = 0; d < ndevs; ++d) {
+            snprintf(dev_names[d], sizeof(dev_names[d]), "%s", local_nics[d].dev_name);
+            gid_per_dev[d] = local_nics[d].gid_index;
+            fprintf(stderr, "[SPARK_RDMA_TP3] Auto-discovered HCA[%d]=%s netdev=%s ipv4=%u.%u.%u.%u/%u.%u.%u.%u gid=%d mtu=%d\n",
+                    d, local_nics[d].dev_name, local_nics[d].netdev_name,
+                    (local_nics[d].ipv4 >> 24) & 255, (local_nics[d].ipv4 >> 16) & 255,
+                    (local_nics[d].ipv4 >> 8) & 255, local_nics[d].ipv4 & 255,
+                    (local_nics[d].netmask >> 24) & 255, (local_nics[d].netmask >> 16) & 255,
+                    (local_nics[d].netmask >> 8) & 255, local_nics[d].netmask & 255,
+                    local_nics[d].gid_index, local_nics[d].active_mtu);
+        }
+    } else {
+        ndevs = parse_dev_names_csv_tp3(dev_names_csv, dev_names);
     }
+    if (ndevs <= 0) return -1;
     tmp.num_devs = ndevs;
     int rc = alloc_ring_tp3(&tmp);
     if (rc != 0) return rc;
@@ -1895,7 +3051,8 @@ int spark_rdma_tp3_probe_local_hcas(
     if (!dev_list || num_ib_devs == 0) { free_ring_tp3(&tmp); return -1; }
 
     for (int d = 0; d < ndevs; ++d) {
-        rc = open_nic_tp3(&tmp.nics[d], dev_list, num_ib_devs, dev_names[d], gid_index, tmp.ring_host);
+        rc = open_nic_tp3(&tmp.nics[d], dev_list, num_ib_devs, dev_names[d],
+                          gid_per_dev[d], tmp.ring_host);
         if (rc != 0) break;
     }
     ibv_free_device_list(dev_list);
@@ -1920,8 +3077,10 @@ int spark_rdma_tp3_probe_local_hcas(
         }
     }
     if (rc == 0) {
-        fprintf(stderr, "[SPARK_RDMA_TP3] Local HCA probe OK: %d HCAs opened, MR registered (%zu bytes), %d RC QPs in INIT (gid=%d, mtu=%d)\n",
-                ndevs, sizeof(SharedRingTP3), qps_created, gid_index, tmp.nics[0].active_mtu);
+        fprintf(stderr, "[SPARK_RDMA_TP3] Local HCA probe OK: %d HCAs opened, MR registered (%zu bytes), %d RC QPs in INIT (auto=%d, gid0=%d, mtu=%d)\n",
+                ndevs, sizeof(SharedRingTP3), qps_created, auto_mode ? 1 : 0,
+                tmp.num_devs > 0 ? tmp.nics[0].gid_index : gid_index,
+                tmp.num_devs > 0 ? tmp.nics[0].active_mtu : 0);
     }
     destroy_ib_resources_tp3(&tmp);
     free_ring_tp3(&tmp);
@@ -1936,6 +3095,10 @@ int spark_rdma_tp_init_sim(int world_size, int rank, uint64_t timeout_ms, int si
     g_tp3.world_size = world_size;
     g_tp3.num_peers = world_size - 1;
     g_tp3.rank = rank;
+    g_tp3.topo_mode = (world_size == 2) ? TOPO_MESH_2_TP3
+                    : ((world_size == 3) ? TOPO_MESH_3_TP3 : TOPO_MESH_4_TP3);
+    g_tp3.hub_rank = -1;
+    g_tp3.pool = nullptr;
     g_tp3.timeout_ns = timeout_ms * 1000000ull;
     g_tp3.exit_on_fatal = false;
     g_tp3.sim_delay_us = sim_delay_us;
@@ -1957,7 +3120,7 @@ int spark_rdma_tp_init_sim(int world_size, int rank, uint64_t timeout_ms, int si
 }
 
 int spark_rdma_tp3_init_sim(int rank, uint64_t timeout_ms, int sim_delay_us) {
-    return spark_rdma_tp_init_sim(TP3_WORLD, rank, timeout_ms, sim_delay_us);
+    return spark_rdma_tp_init_sim(3, rank, timeout_ms, sim_delay_us);
 }
 
 void spark_rdma_tp3_sim_set_peers(const void* peer0_host, const void* peer1_host, const void* peer2_host, uint32_t nbytes) {
@@ -1965,7 +3128,7 @@ void spark_rdma_tp3_sim_set_peers(const void* peer0_host, const void* peer1_host
     for (int r = 0; r < TP3_WORLD; ++r) {
         if (g_tp3.sim_peer_src[r]) { free(g_tp3.sim_peer_src[r]); g_tp3.sim_peer_src[r] = nullptr; }
     }
-    const void* src[3] = {peer0_host, peer1_host, peer2_host};
+    const void* src[TP3_WORLD] = {peer0_host, peer1_host, peer2_host, nullptr};
     g_tp3.sim_peer_bytes = nbytes;
     for (int r = 0; r < TP3_WORLD; ++r) {
         if (src[r] && nbytes > 0) {
@@ -1992,13 +3155,23 @@ uint64_t spark_rdma_tp3_get_gpu_seq() {
 
 void spark_rdma_tp3_allreduce_bf16_oop(const void* in_data, void* out_data, int num_elems, cudaStream_t stream) {
     if (num_elems <= 0) return;
-    const int threads = (num_elems > 32768) ? 1024 : 512;
-    spark_rdma_tp3_allreduce_bf16_oop_kernel<<<1, threads, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(in_data),
-        reinterpret_cast<__nv_bfloat16*>(out_data),
-        g_tp3.ring_dev,
-        num_elems
-    );
+    constexpr int MAX_CHUNK_ELEMS = TP3_MAX_BYTES / 2; // 4,194,304 BF16 elems = 8 MiB, 16-byte aligned
+    const __nv_bfloat16* in_ptr = reinterpret_cast<const __nv_bfloat16*>(in_data);
+    __nv_bfloat16* out_ptr = reinterpret_cast<__nv_bfloat16*>(out_data);
+    int remaining = num_elems;
+    while (remaining > 0) {
+        const int chunk = (remaining < MAX_CHUNK_ELEMS) ? remaining : MAX_CHUNK_ELEMS;
+        const int threads = (chunk > 32768) ? 1024 : 512;
+        spark_rdma_tp3_allreduce_bf16_oop_kernel<<<1, threads, 0, stream>>>(
+            in_ptr,
+            out_ptr,
+            g_tp3.ring_dev,
+            chunk
+        );
+        in_ptr += chunk;
+        out_ptr += chunk;
+        remaining -= chunk;
+    }
 }
 
 // 6. Blackwell sm_121 RoCE-Shadow L2 Weight Prefetch Kernel (launched with PDL right after AR+Norm!)
@@ -2184,6 +3357,11 @@ void spark_rdma_tp3_shutdown() {
     if (!g_tp3.initialized) return;
     g_tp3.stop_flag.store(true);
     pthread_join(g_tp3.proxy_thread, nullptr);
+    if (g_tp3.pool) {
+        g_tp3.pool->stop_pool();
+        delete g_tp3.pool;
+        g_tp3.pool = nullptr;
+    }
     if (g_tp3.sim_mode) {
         for (int r = 0; r < TP3_WORLD; ++r) {
             if (g_tp3.sim_peer_src[r]) { free(g_tp3.sim_peer_src[r]); g_tp3.sim_peer_src[r] = nullptr; }

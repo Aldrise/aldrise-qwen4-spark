@@ -1,43 +1,71 @@
-# ALDRISE Engine V8.1
+# ALDRISE Engine V8.2
 
-[![ALDRISE Engine V8.1](assets/aldrise-v81-release.gif)](https://aldrise.com/assets/aldrise-v81-release.mp4)
+[![ALDRISE Engine V8.2](assets/aldrise-v82-release.gif)](https://aldrise.com/assets/aldrise-v82-release.mp4)
 
-[Watch full 1080p60 silent video](https://aldrise.com/assets/aldrise-v81-release.mp4) · [Technical Release Notes](https://aldrise.com/releases/v8-1/)
+[Watch full 1080p60 release video](https://aldrise.com/assets/aldrise-v82-release.mp4) · [Technical Release Notes](https://aldrise.com/releases/v8-2/)
 
-Run Qwen4-35B-A3B on one NVIDIA DGX Spark with up to 1,048,576 tokens of context and eight concurrent requests. One CUDA executable supports both Top-8 and Top-12 decode. A Python HTTP frontend connects over a Unix socket and serves OpenAI chat and completions, Anthropic Messages, streaming, tools and images.
+Run `Qwen4-35B-A3B` on **1 to 4 NVIDIA DGX Sparks** (`GB10 sm_121a`) with up to **1,048,576 tokens** of context, eight concurrent requests (`TP = 1`), and **zero Docker or Python runtime dependencies** in native C++17 mode.
+
+ALDRISE V8.2 ships two frontends over the same Unix-socket IPC protocol (`build/q4_engine`):
+- **Native Bare-Metal C++17 Frontend (`build/q4_http` + `scripts/start_aldrise_v82_native.sh`):** Pure C++17 (`-std=c++17`) HTTP/SSE server with a **`357.1M tok/s` ARMv9 NEON + 9-thread lock-free memoized BPE tokenizer** (`2.80 ms` per `1M` chat tokens, `100%` bit-exact), zero-AST pre-tokenized integer array ingestion (`-296 MiB` heap churn, `6 ms` warm `256K` prefix replay), flat `~57 ms` multi-turn coding-agent TTFT out to `434K` tokens, and first-token `/v1/chat/completions` `logprobs` (`top_logprobs 0..20`).
+- **Containerized Multimodal Frontend (`server/server_ipc.py` + `scripts/start_aldrise_v8.sh`):** Full V8.1 Docker + FastAPI stack with GPU-preloaded `Qwen4ExpVisionModel` image understanding alongside every V8.2 engine improvement.
+
+Both frontends use the exact same [pinned NVFP4 checkpoint](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4/tree/7d83fac3c8f038eebf69d6373e332853fb5001a7) (or 4-shard `nvidia/Qwen4-35B-A3B-NVFP4`) and [V8 sidecars](https://huggingface.co/ALDRISE/Qwen4-35B-A3B-ALDRISE-SM121) — **zero new weight downloads** are required when upgrading from V8.0 or V8.1.
+
+## What's New in V8.2
+
+- **Native C++17 HTTP/SSE Server & `357.1M tok/s` ARMv9 NEON Tokenizer (`src/aldrise_q4_http.cpp`):** Combines a 64-byte single-cacheline lock-free seqlock word memo table (`131,072` slots = `8 MiB`), persistent 9-core Grace ARMv9 parallel chunk dispatch across invariant newline + printable-ASCII boundaries, flat integer-ID BPE merge tables, NEON 16-byte scanners, and zero-`JVal` `INT_ARR` parsing.
+- **Unified `TP = 1, 2, 3, 4` Slice-on-Load RoCE v2 Scaling (`src/q4_plan.h`, `src/spark_rdma_tp3.cu`):** One engine binary scales across 1, 2, 3, or 4 DGX Sparks over `200 Gb/s` ConnectX-7 RoCE v2 (`ibverbs`), slicing standard `TP = 1` weights on load (`414.9 tok/s` `TP = 1` → `434.2 tok/s` `TP = 2` → `395.7 tok/s` `TP = 3` auto-hub/ring → **`551.9 tok/s` pure code decode / `502.5 tok/s` E2E on `TP = 4`**). See [Multi-Spark TP Guide](docs/MULTI_TP_TOOLS.md).
+- **`0-ULP` 16-Segment SoA `lm_head` Bounds & Single-Kernel QSA `Top-512` (`src/q4_engine.cu`):** Cuts `lm_head` weight footprint to `15.9 MiB` inside GB10's `24 MiB` L2 cache with a `256 B` multi-rank bound exchange (`+24.6%` decode on `TP = 4`, bit-exact greedy/top-k winners) and replaces `40` per-step CUB radix launches on long-context QSA decode with one warp-cooperative top-512 kernel (`242–254 tok/s` across `12K–47K` context).
+- **First-Token Chat `logprobs` (`top_logprobs 0..20`):** Exact BF16 `lm_head` + FP64 log-softmax over the full `248,320` vocabulary on `/v1/chat/completions` (`max_tokens: 1`, `stream: false`, `enable_thinking: false`), including on prefix-cache hits, across both `q4_http` and `server_ipc.py`.
+- **Runtime Reasoning & Precision Controls:** Caller `Q4_*` overrides (`Q4_MAX_THINK_TOKS`, `Q4_THINK_LOOP_BREAK`, `Q4_QTIP_KEEP_OUT_*`, `Q4_W10_GDN_PIPE`, `Q4_PF_SNAP_TAIL`), automatic post-load `POSIX_FADV_DONTNEED` page-cache eviction in both native and Docker launchers, and seamless loading of 11-shard `RadixArk` or 4-shard `nvidia` NVFP4 checkpoints.
 
 ## Build and start
 
-Use a GB10 Spark with 128 GiB of unified memory, CUDA 13, GNU Make and a C++17 compiler. The launcher uses Bash, Python 3.9+, Docker, NVIDIA Container Toolkit, `ss` and `curl`. Its local runtime image needs Python 3.10+, CUDA libraries, PyTorch, Transformers with `qwen4_exp` support, Pillow, FastAPI and Uvicorn.
-
-Build from the repository root. The two outputs are `build/q4_engine` and its `build/libdual_sam_v2.so` plugin. Neither build step requires weights.
+Use a GB10 Spark with 128 GiB of unified memory, CUDA 13, GNU Make, and a C++17 compiler (`libibverbs-dev` enables `build/libspark_rdma_tp3.so` for `TP = 2..4`). Build from the repository root; no weights are required at compile time:
 
 ```bash
 make -j4
 ```
 
-For a fresh installation, install the Hugging Face CLI and run `./scripts/setup_and_download.sh`. If you have the [pinned checkpoint](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4/tree/7d83fac3c8f038eebf69d6373e332853fb5001a7) and [V8 sidecars](https://huggingface.co/ALDRISE/Qwen4-35B-A3B-ALDRISE-SM121), reuse them. See the [sidecar guide](scripts/download_v8_sidecars.md) for the required files and the [checksum list](SHA256SUMS.sidecars) for all 40 digests.
+For a fresh installation, install the Hugging Face CLI and run `./scripts/setup_and_download.sh`. If you already have the [pinned checkpoint](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4/tree/7d83fac3c8f038eebf69d6373e332853fb5001a7) and [V8 sidecars](https://huggingface.co/ALDRISE/Qwen4-35B-A3B-ALDRISE-SM121), reuse them directly. See the [sidecar guide](scripts/download_v8_sidecars.md) for the required files and the [checksum list](SHA256SUMS.sidecars) for all 40 digests.
 
-On a dedicated Spark, run the offline check and then start the service. By default the preflight check verifies exact sidecar byte sizes and the presence of checkpoint metadata and 11 model shards in milliseconds; pass `--verify-hashes` (or `VERIFY_HASHES=1`) to run a full SHA-256 verification across all selected sidecars.
+### Option A: Native Bare-Metal C++17 Stack (0 Docker, 0 Python Runtime)
+
+```bash
+./scripts/start_aldrise_v82_native.sh --check --verify-hashes
+./scripts/start_aldrise_v82_native.sh
+```
+
+Stop the native instance cleanly with `./scripts/start_aldrise_v82_native.sh stop` (or `PORT=8024 ./scripts/start_aldrise_v82_native.sh stop` if started on a custom port).
+
+### Option B: Containerized Stack with Multimodal Vision (`Qwen4ExpVisionModel`)
 
 ```bash
 ./scripts/start_aldrise_v8.sh --check --verify-hashes
 ./scripts/start_aldrise_v8.sh
 ```
 
+### Option C: Multi-Spark RoCE v2 Cluster (`TP = 2, 3, 4`)
+
+Verify single-GPU `TP = 1..4` slice math in `~175 ms` and launch across 2, 3, or 4 Sparks (full details in [docs/MULTI_TP_TOOLS.md](docs/MULTI_TP_TOOLS.md)):
+
+```bash
+make build/tp_slice_parity && ./build/tp_slice_parity
+python3 scripts/aldrise_q4_cluster.py tp4 --nodes 127.0.0.1,spark-b,spark-c,spark-d --serve
+```
+
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `QUANT_CAL` | `$HOME/.cache/aldrise/v8/quant_cal` | Sidecar root |
 | `HF_HUB_CACHE` | `$HOME/.cache/huggingface/hub` | Hub cache including snapshot and blobs |
-| `MODEL_DIR` | Pinned snapshot under `HF_HUB_CACHE` | Override for a self-contained model directory |
-| `IMAGE` | `vllm/vllm-openai:qwen4` | Locally installed runtime image |
-| `HOST`, `PORT` | Loopback, `8014` | HTTP listener |
-
-The launcher refuses to replace existing containers or bind an occupied port. It prints the runtime directory under `/dev/shm` and starts `aldrise_v81_engine` followed by `aldrise_v81_http`. The frontend preloads `Qwen4ExpVisionModel` on `cuda:0` before reporting readiness. Stop both containers before removing their runtime directory.
+| `MODEL_DIR` | Pinned snapshot under `HF_HUB_CACHE` | Override for a self-contained RadixArk or NVIDIA NVFP4 directory |
+| `IMAGE` | `vllm/vllm-openai:qwen4` | Locally installed runtime image (`start_aldrise_v8.sh` only) |
+| `HOST`, `PORT` | `127.0.0.1`, `8014` | HTTP listener (both launchers refuse to clobber an occupied port) |
 
 ## Decode settings
 
-Set these variables on the launcher command. No rebuild is required.
+Set these variables on either launcher command. No rebuild is required.
 
 | Variable | Default | Choices |
 | --- | --- | --- |
@@ -47,36 +75,24 @@ Set these variables on the launcher command. No rebuild is required.
 | `MOE_DECODE_TOPK` | `12` | `12` enables Top-12 Eq. 4 for decode and speculative verification. Use `8` for Top-8 throughout. |
 | `MOE_DECODE_THINKING_ONLY` | `1` | Top-12 for reasoning and Top-8 for answers. Set `0` for the same width throughout. Top-8 automatically defaults to `0`. |
 | `DENSE_KEEP_OUT` | `0` | Decode output precision. Choose 0 for K7, 1 for FP8 attention, 2 for FP8, 3 for BF16, 4 for W8G32 GDN with BF16 attention or 5 for W8G32. |
-| `HOT32K` | `0` | `1` adds the approximate 1-bit first pass and hot vocabulary. This can omit the greedy winner. `0` uses PCA-32 without Hot32K. Both require the PCA-32 sidecar. |
+| `HOT32K` | `0` | `1` adds the approximate 1-bit first pass and hot vocabulary. `0` uses exact PCA-32 + 16-segment SoA bounds without Hot32K. |
 
-For example, check the sidecars for a thinking-only configuration with OSAQ-295 and PCA-32.
+For example, check the sidecars for a thinking-only configuration with OSAQ-295 and PCA-32:
 
 ```bash
 MOE_VARIANT=osaq295 MOE_DECODE_THINKING_ONLY=1 HOT32K=0 \
-  ./scripts/start_aldrise_v8.sh --check
+  ./scripts/start_aldrise_v82_native.sh --check
 ```
 
-The engine flags are `--moe-decode-topk 12` or `--moe-decode-topk 8`, plus `--moe-decode-thinking-only` for phase switching. Prompt processing and teacher-forced log probabilities use Top-8 in either policy. The launcher selects FP8 dense prefill, K7 decode inputs and the selected KV cache. Output projections follow `DENSE_KEEP_OUT`. It enables ordered NVFP4 expert reduction for eligible prefill chunks from 128 rows, with an 8,192-row macro chunk. [Engine settings](unified_decode.env) also configure depth 10 and the 20-to-10 proposal tree. Specialist selection considers recent conversation turns and leaves the model input intact.
+The engine flags are `--moe-decode-topk 12` or `--moe-decode-topk 8`, plus `--moe-decode-thinking-only` for phase switching. Prompt processing and teacher-forced log probabilities use Top-8 in either policy. The launchers select FP8 dense prefill, K7 decode inputs, and the selected KV cache. Output projections follow `DENSE_KEEP_OUT` (with optional per-family bitmasks `Q4_QTIP_KEEP_OUT_ATTN_O`, `Q4_QTIP_KEEP_OUT_GDN_OUT`, `Q4_QTIP_KEEP_OUT_GDN_IN`, `Q4_QTIP_KEEP_OUT_ATTN_QKV`). It enables ordered NVFP4 expert reduction for eligible prefill chunks from 128 rows, with an 8,192-row macro chunk. [Engine settings](unified_decode.env) also configure depth 10 and the 20-to-10 proposal tree.
 
-With `Q4_PF_NVFP4_MASK=1`, full 8,192-row chunks also use NVFP4 for the GDN QKVZ projection on interior layers. The first 8 and last 8 layers are excluded. All smaller chunks use FP8 dense projections. Set `Q4_PF_NVFP4_MASK=0` to keep those interior projections in FP8 at all sizes. The same rules apply to prompt log probabilities.
-
-The BF16 path maintains a private E4M3 copy for sparse attention on direct prefill blocks of at least 8,192 rows ending within the first 327,680 tokens. VMM maps pages on demand, with a 3.125 GiB maximum for this single shared copy. Later blocks use BF16 directly. Prefix restores and slot changes rebuild the copy from BF16. Decode and snapshots retain the selected cache precision.
-
-After the engine and vision model load, the launcher requests eviction of clean file cache pages for the selected read-only weight files using POSIX_FADV_DONTNEED. This advisory operation leaves mapped and resident model data intact.
-
-The archive budget is 2,048 MiB. The engine skips archiving on complete prefix misses and still serves immediate prefix hits. Both containers use equal memory and combined memory-plus-swap limits of 120 GiB to disable container swap. The GB10 shares physical memory across both processes. The context limit applies to one long sequence. Eight simultaneous million-token sequences would exceed available memory.
-
-The launcher disables verification bridges. Ordered reductions alone do not establish identical output distributions across verification widths or batch sizes. Check the exact build and settings before making parity or performance claims.
+With `Q4_PF_NVFP4_MASK=1`, full 8,192-row chunks also use NVFP4 for the GDN QKVZ projection on interior layers (excluding the first 8 and last 8 layers). Smaller chunks use FP8 dense projections. After `/health` responds, both launchers request eviction of clean file-cache pages for the read-only weight and sidecar files via `POSIX_FADV_DONTNEED`, preserving over `42 GiB` of unified memory headroom on a 128 GiB GB10 Spark.
 
 ## Arithmetic and sampling
 
-`Q4_W22_ORDERED_PF=2` accumulates four fixed pairs of expert ranks on the striped layout. Set it to `1` for sequential rank reduction. Eligible 8,192-row blocks fold the shared gate into the fixed-pair reduction, preserving its BF16 rounding step. Both settings keep the shared expert separate from routed expert selection. `Q4_V81_SINGLETON=1` enables native dot products for singleton experts in Top-12 verification groups with 2 through 32 rows. Grouped kernels handle larger groups. The default is `Q4_V81_SINGLETON=1`. Floating-point rounding can differ between these choices.
+`Q4_W22_ORDERED_PF=2` accumulates four fixed pairs of expert ranks on the striped layout. Set it to `1` for sequential rank reduction. Eligible 8,192-row blocks fold the shared gate into the fixed-pair reduction, preserving its BF16 rounding step. `Q4_V81_SINGLETON=1` enables native dot products for singleton experts in Top-12 verification groups with 2 through 32 rows. `Q4_W82_FUSED_SHORTLIST=1` fuses 4-specialist DSpark shortlist conversion on the GPU.
 
-Top-12 keeps the original eight routing weights and normalizes the additional four by the same denominator. The last prefill row predicts token one. The decode policy controls the subsequent forward passes. Thinking-only routing tracks the phase of each sequence and stops speculative acceptance at phase transitions.
-
-Packed TP1 commits stop at the first EOS, budget limit or applicable phase transition. When a score bin overflows, a radix selection step recovers the top 32 finite scores with ties resolved by lower token ID.
-
-With the supplied TP1 settings, requests outside the supported speculative top-k range use a full projection and sample one token per step. The dense sampler uses a stable descending sort and an FP64 cumulative distribution over the requested support. It applies presence penalties to previously generated tokens before ranking. The launcher disables synthetic reasoning limits and leaves user token limits in force. The approximate Hot32K first pass is optional. Kernel order, cache reuse and mixed batches can affect target logits.
+Top-12 keeps the original eight routing weights and normalizes the additional four by the same denominator. Thinking-only routing tracks the phase of each sequence and stops speculative acceptance at phase transitions. Packed `TP = 1` commits stop at the first EOS, budget limit, or applicable phase transition. Requests outside the supported speculative top-k range use a full projection and sample one token per step using a stable descending sort and FP64 cumulative distribution.
 
 ## Try a request
 
@@ -93,11 +109,11 @@ curl -fsS http://localhost:8014/v1/chat/completions \
   }'
 ```
 
-Use `"stream": true` for server-sent events. The service also supports `/v1/completions`, `/v1/messages`, `/v1/messages/count_tokens`, `/tokenize`, `/v1/models` and `/metrics`. For short title requests of up to 2,048 prompt tokens, `"title_fast": 1` requests the utility queue.
+Use `"stream": true` for server-sent events. Both frontends support `/v1/chat/completions`, `/v1/completions`, `/v1/messages`, `/v1/messages/count_tokens`, `/tokenize`, `/v1/models`, `/metrics`, and per-request `"cache_salt"` for deterministic cold benchmarking or multi-tenant prefix isolation.
 
-Chat requests can set `logprobs` and `top_logprobs` (0 to 20) to get the log-probabilities of the first generated token, from the BF16 `lm_head` over the full vocabulary before temperature, top-p and top-k. They need `"max_tokens": 1`, no streaming and thinking off; other combinations return 501.
+Chat requests can set `logprobs: true` and `top_logprobs` (`0` to `20`) with `"max_tokens": 1`, `"stream": false`, and `"enable_thinking": false` to retrieve exact first-token log-probabilities from the BF16 `lm_head` over the full vocabulary (including on prefix-cache hits).
 
-Run [QuickGate](eval/aldrise_quickgate.py) only against a dedicated test service. Isolate the client because gate seven executes generated code.
+Run [QuickGate](eval/aldrise_quickgate.py) only against a dedicated test service. Isolate the client because gate seven executes generated code:
 
 ```bash
 python3 eval/aldrise_quickgate.py --url http://localhost:8014 --ctx-max 1000000
@@ -105,6 +121,6 @@ python3 eval/aldrise_quickgate.py --url http://localhost:8014 --ctx-max 1000000
 
 ## Contributors and license
 
-Thanks to the contributors behind [#10](https://github.com/Aldrise/aldrise-qwen4-spark/pull/10), [#12](https://github.com/Aldrise/aldrise-qwen4-spark/pull/12), [#13](https://github.com/Aldrise/aldrise-qwen4-spark/pull/13) and [#14](https://github.com/Aldrise/aldrise-qwen4-spark/pull/14). [Issue #7](https://github.com/Aldrise/aldrise-qwen4-spark/issues/7) and [issue #6](https://github.com/Aldrise/aldrise-qwen4-spark/issues/6) informed the handling of reasoning limits and incomplete turns.
+Thanks to the contributors behind [#10](https://github.com/Aldrise/aldrise-qwen4-spark/pull/10), [#12](https://github.com/Aldrise/aldrise-qwen4-spark/pull/12), [#13](https://github.com/Aldrise/aldrise-qwen4-spark/pull/13), [#14](https://github.com/Aldrise/aldrise-qwen4-spark/pull/14), [#15](https://github.com/Aldrise/aldrise-qwen4-spark/pull/15), [#16](https://github.com/Aldrise/aldrise-qwen4-spark/pull/16), [#17](https://github.com/Aldrise/aldrise-qwen4-spark/pull/17), [#18](https://github.com/Aldrise/aldrise-qwen4-spark/pull/18), [#19](https://github.com/Aldrise/aldrise-qwen4-spark/pull/19), [#20](https://github.com/Aldrise/aldrise-qwen4-spark/pull/20), [#21](https://github.com/Aldrise/aldrise-qwen4-spark/pull/21) and [#26](https://github.com/Aldrise/aldrise-qwen4-spark/pull/26), as well as issues [#6](https://github.com/Aldrise/aldrise-qwen4-spark/issues/6), [#7](https://github.com/Aldrise/aldrise-qwen4-spark/issues/7) and [#25](https://github.com/Aldrise/aldrise-qwen4-spark/issues/25).
 
 Copyright 2026 Aldridge Research in Intelligent Systems Engineering (ALDRISE). The engine is released under [Apache-2.0](LICENSE). Checkpoint and sidecar licenses apply separately.

@@ -138,35 +138,60 @@ struct Q4RankDims {
 
     static constexpr Q4RankDims make(int tp, int r) {
         Q4RankDims d{};
-        d.tp_size = (tp >= 2) ? 2 : 1;
-        d.rank = (d.tp_size == 2 && r == 1) ? 1 : 0;
+        const int t = (tp < 1) ? 1 : (tp > 4 ? 4 : tp);
+        d.tp_size = t;
+        d.rank = (r < 0) ? 0 : (r >= t ? t - 1 : r);
+        const int rk = d.rank;
 
-        d.gdn_hk = Q4Plan::GDN_HK / d.tp_size;
-        d.gdn_hk_off = d.rank * d.gdn_hk;
-        d.gdn_hv = Q4Plan::GDN_HV / d.tp_size;
-        d.gdn_hv_off = d.rank * d.gdn_hv;
+        if (t == 1) {
+            d.gdn_hk = 16; d.gdn_hk_off = 0;
+            d.gdn_hv = 32; d.gdn_hv_off = 0;
+            d.attn_hq = 16; d.attn_hq_off = 0;
+            d.attn_hkv = 2; d.attn_hkv_off = 0;
+            d.moe_inter = 512; d.moe_inter_off = 0;
+            d.vocab_local = Q4Plan::VOCAB_SIZE; d.vocab_off = 0;
+        } else if (t == 2) {
+            d.gdn_hk = 8; d.gdn_hk_off = rk * 8;
+            d.gdn_hv = 16; d.gdn_hv_off = rk * 16;
+            d.attn_hq = 8; d.attn_hq_off = rk * 8;
+            d.attn_hkv = 1; d.attn_hkv_off = rk;
+            d.moe_inter = 256; d.moe_inter_off = rk * 256;
+            d.vocab_local = 124160; d.vocab_off = rk * 124160;
+        } else if (t == 3) {
+            d.gdn_hk = (rk == 2) ? 4 : 6;
+            d.gdn_hk_off = (rk == 0) ? 0 : ((rk == 1) ? 6 : 12);
+            d.gdn_hv = 2 * d.gdn_hk;
+            d.gdn_hv_off = 2 * d.gdn_hk_off;
+            d.attn_hq = (rk == 1) ? 4 : 6;
+            d.attn_hq_off = (rk == 0) ? 0 : ((rk == 1) ? 6 : 10);
+            d.attn_hkv = (rk == 1) ? 2 : 1;
+            d.attn_hkv_off = (rk == 2) ? 1 : 0;
+            d.moe_inter = (rk == 2) ? 128 : 192;
+            d.moe_inter_off = (rk == 0) ? 0 : ((rk == 1) ? 192 : 384);
+            d.vocab_local = (rk == 2) ? 82432 : 82944;
+            d.vocab_off = (rk == 0) ? 0 : ((rk == 1) ? 82944 : 165888);
+        } else {
+            d.gdn_hk = 4; d.gdn_hk_off = rk * 4;
+            d.gdn_hv = 8; d.gdn_hv_off = rk * 8;
+            d.attn_hq = 4; d.attn_hq_off = rk * 4;
+            d.attn_hkv = 1; d.attn_hkv_off = rk / 2;
+            d.moe_inter = 128; d.moe_inter_off = rk * 128;
+            d.vocab_local = (rk == 3) ? 61696 : 62208;
+            d.vocab_off = (rk == 0) ? 0 : ((rk == 1) ? 62208 : ((rk == 2) ? 124416 : 186624));
+        }
         d.gdn_qkv_dim = (2 * d.gdn_hk + d.gdn_hv) * Q4Plan::GDN_HEAD_DIM;
         d.gdn_z_dim = d.gdn_hv * Q4Plan::GDN_HEAD_DIM;
         d.gdn_qkvz_dim = d.gdn_qkv_dim + d.gdn_z_dim;
         d.gdn_ba_stride = 2 * d.gdn_hv;
 
-        d.attn_hq = Q4Plan::ATTN_HQ / d.tp_size;
-        d.attn_hq_off = d.rank * d.attn_hq;
-        d.attn_hkv = Q4Plan::ATTN_HKV / d.tp_size;
-        d.attn_hkv_off = d.rank * d.attn_hkv;
         d.attn_qgate_dim = d.attn_hq * Q4Plan::ATTN_HEAD_DIM * 2;
         d.attn_o_in_dim = d.attn_hq * Q4Plan::ATTN_HEAD_DIM;
         d.attn_kv_dim = d.attn_hkv * Q4Plan::ATTN_HEAD_DIM;
         d.attn_qkv_dim = d.attn_qgate_dim + 2 * d.attn_kv_dim;
 
-        d.moe_inter = Q4Plan::MOE_INTERMEDIATE / d.tp_size;
-        d.moe_inter_off = d.rank * d.moe_inter;
-        d.shared_inter = Q4Plan::SHARED_INTERMEDIATE / d.tp_size;
-        d.shared_inter_off = d.rank * d.shared_inter;
+        d.shared_inter = d.moe_inter;
+        d.shared_inter_off = d.moe_inter_off;
         d.moe_n_blks = d.moe_inter / 16;
-
-        d.vocab_local = Q4Plan::VOCAB_SIZE / d.tp_size;
-        d.vocab_off = d.rank * d.vocab_local;
         return d;
     }
 };

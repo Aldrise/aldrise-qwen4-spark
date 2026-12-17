@@ -1,15 +1,17 @@
-# ALDRISE Qwen4-35B-A3B Standalone C++17 / CUDA 13 Build
+# ALDRISE Engine V8.2 Standalone C++17 / CUDA 13 Build
 # Target sm_121a only. CUDA 13.0 -arch=sm_121a also emits incompatible sm_121 PTX.
+CUDA_HOME ?= /usr/local/cuda
 SM_ARCH ?= sm_121a
 COMPUTE_ARCH := $(patsubst sm_%,compute_%,$(SM_ARCH))
-NVCC ?= nvcc
+NVCC ?= $(CUDA_HOME)/bin/nvcc
 CXX  ?= g++
 BUILD_DIR ?= build
 
 PREFIX_MAP := -ffile-prefix-map=$(CURDIR)=.
 DEPFLAGS := -MMD -MP
+RDMA_TARGET := $(if $(wildcard /usr/include/infiniband/verbs.h),$(BUILD_DIR)/libspark_rdma_tp3.so,)
 
-all: $(BUILD_DIR)/q4_engine $(BUILD_DIR)/libdual_sam_v2.so
+all: $(BUILD_DIR)/q4_engine $(BUILD_DIR)/libdual_sam_v2.so $(BUILD_DIR)/q4_http $(RDMA_TARGET)
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -17,13 +19,16 @@ $(BUILD_DIR):
 $(BUILD_DIR)/libdual_sam_v2.so: src/dual_sam_v2.cpp | $(BUILD_DIR)
 	$(CXX) -O3 -std=c++17 -shared -fPIC $(DEPFLAGS) -MF $(BUILD_DIR)/libdual_sam_v2.d $(PREFIX_MAP) $< -o $@
 
+$(BUILD_DIR)/q4_http: src/aldrise_q4_http.cpp | $(BUILD_DIR)
+	$(CXX) -O3 -std=c++17 -Wall -Wextra -pthread $(DEPFLAGS) -MF $(BUILD_DIR)/q4_http.d $(PREFIX_MAP) $< -o $@
+
 $(BUILD_DIR)/q4_weight_loader.o: src/q4_weight_loader.cpp src/q4_weight_loader.h src/q4_plan.h | $(BUILD_DIR)
-	$(CXX) -O3 -std=c++17 $(DEPFLAGS) -MF $(BUILD_DIR)/q4_weight_loader.d -I/usr/local/cuda/include -Isrc $(PREFIX_MAP) -c $< -o $@
+	$(CXX) -O3 -std=c++17 $(DEPFLAGS) -MF $(BUILD_DIR)/q4_weight_loader.d -I$(CUDA_HOME)/include -Isrc $(PREFIX_MAP) -c $< -o $@
 
 $(BUILD_DIR)/w17_span.o: NVCC += --use_fast_math
 W17_OBJECTS = $(BUILD_DIR)/w19_stoch.o $(BUILD_DIR)/w17_cs.o $(BUILD_DIR)/w17_span.o
 $(BUILD_DIR)/w%.o: src/w%.cu | $(BUILD_DIR)
-	$(NVCC) -std=c++17 -Isrc -O3 -Xptxas=-v -gencode arch=$(COMPUTE_ARCH),code=$(SM_ARCH) $(DEPFLAGS) -MF $(@:.o=.d) -c $< -o $@
+	$(NVCC) -std=c++17 -Isrc -O3 -Xptxas=-v -gencode arch=$(COMPUTE_ARCH),code=$(SM_ARCH) $(DEPFLAGS) -MF $(@:.o=.d) -Xcompiler "$(PREFIX_MAP)" -c $< -o $@
 
 $(BUILD_DIR)/q4_engine.o: src/q4_engine.cu | $(BUILD_DIR)
 	$(NVCC) --Ofast-compile=0 --split-compile 1 --threads 1 -O3 -Xptxas=-v,--register-usage-level=3 -gencode arch=$(COMPUTE_ARCH),code=$(SM_ARCH) -std=c++17 --use_fast_math \
@@ -33,15 +38,20 @@ $(BUILD_DIR)/q4_engine.o: src/q4_engine.cu | $(BUILD_DIR)
 
 $(BUILD_DIR)/q4_engine: $(BUILD_DIR)/q4_engine.o $(BUILD_DIR)/q4_weight_loader.o $(W17_OBJECTS)
 	$(NVCC) -gencode arch=$(COMPUTE_ARCH),code=$(SM_ARCH) $^ \
-		-o $@ -lcublasLt -lcublas -lcuda -ldl -lpthread
+		-o $@ -L$(CUDA_HOME)/lib64 -lcublasLt -lcublas -lcuda -ldl -lpthread
 
-# Optional TP=2 Dual-Rail 200G ConnectX-7 RoCE v2 IBVerbs plugin (loaded on-demand when --tp 2)
+# TP=2..4 Dual-Rail 200G ConnectX-7 RoCE v2 IBVerbs plugin (loaded on demand when --tp 2..4)
 rdma: $(BUILD_DIR)/libspark_rdma_tp3.so
 
 $(BUILD_DIR)/libspark_rdma_tp3.so: src/spark_rdma_tp3.cu | $(BUILD_DIR)
 	$(NVCC) -O3 -gencode arch=$(COMPUTE_ARCH),code=$(SM_ARCH) -std=c++17 -shared \
 		$(DEPFLAGS) -MF $(BUILD_DIR)/libspark_rdma_tp3.d \
-		-Xcompiler "-fPIC $(PREFIX_MAP)" $< -o $@ -libverbs -lpthread
+		-Xcompiler "-fPIC $(PREFIX_MAP)" $< -o $@ -L$(CUDA_HOME)/lib64 -libverbs -lpthread
+
+# Single-GPU TP=1..4 kernel-slice parity test (~175 ms, zero checkpoint load)
+$(BUILD_DIR)/tp_slice_parity: src/tp_slice_parity.cu src/q4_plan.h | $(BUILD_DIR)
+	$(NVCC) --split-compile 8 --threads 8 -O3 -gencode arch=$(COMPUTE_ARCH),code=$(SM_ARCH) -std=c++17 --use_fast_math \
+		-Isrc -Xcompiler "$(PREFIX_MAP)" $< -o $@ -L$(CUDA_HOME)/lib64 -lcublasLt -lcublas -lcuda -ldl -lpthread
 
 clean:
 	rm -rf $(BUILD_DIR)

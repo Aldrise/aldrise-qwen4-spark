@@ -10,6 +10,22 @@
 
 namespace q4_eng {
 
+template <int S4_STRIDE>
+__device__ __forceinline__ uint4 mxf4_load_s4_u4(const uint32_t* row_ptr, int c) {
+    if constexpr ((S4_STRIDE & 3) == 0) {
+        return reinterpret_cast<const uint4*>(row_ptr)[c];
+    } else if constexpr (S4_STRIDE == 2) {
+        const uint2 u = *reinterpret_cast<const uint2*>(row_ptr);
+        return make_uint4(u.x, u.y, 0u, 0u);
+    } else {
+        uint4 v = make_uint4(0u, 0u, 0u, 0u);
+        if constexpr (S4_STRIDE >= 1) v.x = row_ptr[0];
+        if constexpr (S4_STRIDE >= 2) v.y = row_ptr[1];
+        if constexpr (S4_STRIDE >= 3) v.z = row_ptr[2];
+        return v;
+    }
+}
+
 __device__ __forceinline__ uint8_t sm120_cvt_f32x2_e2m1x2(float a, float b) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     uint32_t out;
@@ -972,7 +988,7 @@ moe_nvfp4_stage2_pf128_mxf4_k(
     for (int idx = tid; idx < 128 * S4_U4; idx += 256) {
         const int t = idx / S4_U4, c = idx % S4_U4;
         uint4 v = make_uint4(0, 0, 0, 0);
-        if (t < nc) v = reinterpret_cast<const uint4*>(inter_s4 + static_cast<int64_t>(off_base + c_base + t) * S4_STRIDE)[c];
+        if (t < nc) v = mxf4_load_s4_u4<S4_STRIDE>(inter_s4 + static_cast<int64_t>(off_base + c_base + t) * S4_STRIDE, c);
         s_is[t][c] = v;
     }
     __syncthreads();
@@ -2193,7 +2209,7 @@ moe_nvfp4_stage2_pf192_mxf4_k(
     for (int idx = tid; idx < M_TILE * S4_U4; idx += 256) {
         const int t = idx / S4_U4, c = idx % S4_U4;
         uint4 v = make_uint4(0, 0, 0, 0);
-        if (t < nc) v = reinterpret_cast<const uint4*>(inter_s4 + static_cast<int64_t>(off_base + c_base + t) * S4_STRIDE)[c];
+        if (t < nc) v = mxf4_load_s4_u4<S4_STRIDE>(inter_s4 + static_cast<int64_t>(off_base + c_base + t) * S4_STRIDE, c);
         uint32_t* p_is = s_is[t] + 4 * c;
         p_is[0] = v.x; p_is[1] = v.y; p_is[2] = v.z; p_is[3] = v.w;
     }
@@ -2386,7 +2402,7 @@ moe_nvfp4_stage2_pf160_mxf4_k(
     for (int idx = tid; idx < M_TILE * S4_U4; idx += 256) {
         const int t = idx / S4_U4, c = idx % S4_U4;
         uint4 v = make_uint4(0, 0, 0, 0);
-        if (t < nc) v = reinterpret_cast<const uint4*>(inter_s4 + static_cast<int64_t>(off_base + c_base + t) * S4_STRIDE)[c];
+        if (t < nc) v = mxf4_load_s4_u4<S4_STRIDE>(inter_s4 + static_cast<int64_t>(off_base + c_base + t) * S4_STRIDE, c);
         uint32_t* p_is = s_is[t] + 4 * c;
         p_is[0] = v.x; p_is[1] = v.y; p_is[2] = v.z; p_is[3] = v.w;
     }
@@ -2579,7 +2595,7 @@ w6_pf128_s2_k(
     for (int idx = tid; idx < M_TILE * S4_U4; idx += 256) {
         const int t = idx / S4_U4, c = idx % S4_U4;
         uint4 v = make_uint4(0, 0, 0, 0);
-        if (t < nc) v = reinterpret_cast<const uint4*>(inter_s4 + static_cast<int64_t>(off_base + c_base + t) * S4_STRIDE)[c];
+        if (t < nc) v = mxf4_load_s4_u4<S4_STRIDE>(inter_s4 + static_cast<int64_t>(off_base + c_base + t) * S4_STRIDE, c);
         uint32_t* p_is = s_is[t] + 4 * c;
         p_is[0] = v.x; p_is[1] = v.y; p_is[2] = v.z; p_is[3] = v.w;
     }
@@ -2771,7 +2787,7 @@ w7cp2_s2_k(
     for (int idx = tid; idx < M_TILE * S4_U4; idx += 256) {
         const int t = idx / S4_U4, c = idx % S4_U4;
         uint4 v = make_uint4(0, 0, 0, 0);
-        if (t < nc) v = reinterpret_cast<const uint4*>(inter_s4 + static_cast<int64_t>(off_base + c_base + t) * S4_STRIDE)[c];
+        if (t < nc) v = mxf4_load_s4_u4<S4_STRIDE>(inter_s4 + static_cast<int64_t>(off_base + c_base + t) * S4_STRIDE, c);
         uint32_t* p_is = s_is[t] + 4 * c;
         p_is[0] = v.x; p_is[1] = v.y; p_is[2] = v.z; p_is[3] = v.w;
     }
@@ -2949,7 +2965,7 @@ w7cp3_s2_k(
     for (int idx = tid; idx < M_TILE * S4_U4; idx += 256) {
         const int t = idx / S4_U4, c = idx % S4_U4;
         uint4 v = make_uint4(0, 0, 0, 0);
-        if (t < nc) v = reinterpret_cast<const uint4*>(inter_s4 + static_cast<int64_t>(off_base + c_base + t) * S4_STRIDE)[c];
+        if (t < nc) v = mxf4_load_s4_u4<S4_STRIDE>(inter_s4 + static_cast<int64_t>(off_base + c_base + t) * S4_STRIDE, c);
         uint32_t* p_is = s_is[t] + 4 * c;
         p_is[0] = v.x; p_is[1] = v.y; p_is[2] = v.z; p_is[3] = v.w;
     }
@@ -3127,7 +3143,7 @@ w7cp4_s2_k(
     for (int idx = tid; idx < M_TILE * S4_U4; idx += 256) {
         const int t = idx / S4_U4, c = idx % S4_U4;
         uint4 v = make_uint4(0, 0, 0, 0);
-        if (t < nc) v = reinterpret_cast<const uint4*>(inter_s4 + static_cast<int64_t>(off_base + c_base + t) * S4_STRIDE)[c];
+        if (t < nc) v = mxf4_load_s4_u4<S4_STRIDE>(inter_s4 + static_cast<int64_t>(off_base + c_base + t) * S4_STRIDE, c);
         uint32_t* p_is = s_is[t] + 4 * c;
         p_is[0] = v.x; p_is[1] = v.y; p_is[2] = v.z; p_is[3] = v.w;
     }
@@ -3311,7 +3327,7 @@ w8_pf128_s2_k(
     for (int idx = tid; idx < M_TILE * S4_U4; idx += 256) {
         const int t = idx / S4_U4, c = idx % S4_U4;
         uint4 v = make_uint4(0, 0, 0, 0);
-        if (t < nc) v = reinterpret_cast<const uint4*>(inter_s4 + static_cast<int64_t>(off_base + c_base + t) * S4_STRIDE)[c];
+        if (t < nc) v = mxf4_load_s4_u4<S4_STRIDE>(inter_s4 + static_cast<int64_t>(off_base + c_base + t) * S4_STRIDE, c);
         uint32_t* p_is = s_is[t] + 4 * c;
         p_is[0] = v.x; p_is[1] = v.y; p_is[2] = v.z; p_is[3] = v.w;
     }
@@ -3925,7 +3941,7 @@ w9_pf128_s2_k(
     for (int idx = tid; idx < M_TILE * S4_U4; idx += 256) {
         const int t = idx / S4_U4, c = idx % S4_U4;
         uint4 v = make_uint4(0, 0, 0, 0);
-        if (t < nc) v = reinterpret_cast<const uint4*>(inter_s4 + static_cast<int64_t>(off_base + c_base + t) * S4_STRIDE)[c];
+        if (t < nc) v = mxf4_load_s4_u4<S4_STRIDE>(inter_s4 + static_cast<int64_t>(off_base + c_base + t) * S4_STRIDE, c);
         uint32_t* p_is = s_is[t] + 4 * c;
         p_is[0] = v.x; p_is[1] = v.y; p_is[2] = v.z; p_is[3] = v.w;
     }
@@ -4136,7 +4152,7 @@ w10_pf128_s2_k(
     for (int idx = tid; idx < M_TILE * S4_U4; idx += 256) {
         const int t = idx / S4_U4, c = idx % S4_U4;
         uint4 v = make_uint4(0, 0, 0, 0);
-        if (t < nc) v = reinterpret_cast<const uint4*>(inter_s4 + static_cast<int64_t>(off_base + t) * S4_STRIDE)[c];
+        if (t < nc) v = mxf4_load_s4_u4<S4_STRIDE>(inter_s4 + static_cast<int64_t>(off_base + t) * S4_STRIDE, c);
         uint32_t* p_is = s_is[t] + 4 * c;
         p_is[0] = v.x; p_is[1] = v.y; p_is[2] = v.z; p_is[3] = v.w;
     }
@@ -4579,7 +4595,7 @@ w11_pf128_s2_k(
     for (int idx = tid; idx < M_TILE * S4_U4; idx += 256) {
         const int t = idx / S4_U4, c = idx % S4_U4;
         uint4 v = make_uint4(0, 0, 0, 0);
-        if (t < nc) v = reinterpret_cast<const uint4*>(inter_s4 + static_cast<int64_t>(off_base + t) * S4_STRIDE)[c];
+        if (t < nc) v = mxf4_load_s4_u4<S4_STRIDE>(inter_s4 + static_cast<int64_t>(off_base + t) * S4_STRIDE, c);
         uint32_t* p_is = s_is[t] + 4 * c;
         p_is[0] = v.x; p_is[1] = v.y; p_is[2] = v.z; p_is[3] = v.w;
     }
@@ -4956,7 +4972,7 @@ w7_pf128_s2_k(
     for (int idx = tid; idx < M_TILE * S4_U4; idx += 256) {
         const int t = idx / S4_U4, c = idx % S4_U4;
         uint4 v = make_uint4(0, 0, 0, 0);
-        if (t < nc) v = reinterpret_cast<const uint4*>(inter_s4 + static_cast<int64_t>(off_base + c_base + t) * S4_STRIDE)[c];
+        if (t < nc) v = mxf4_load_s4_u4<S4_STRIDE>(inter_s4 + static_cast<int64_t>(off_base + c_base + t) * S4_STRIDE, c);
         uint32_t* p_is = s_is[t] + 4 * c;
         p_is[0] = v.x; p_is[1] = v.y; p_is[2] = v.z; p_is[3] = v.w;
     }
@@ -5839,7 +5855,7 @@ moe_nvfp4_stage2_pf256_4n_mxf4_k(
     for (int idx = tid; idx < M_TILE * S4_U4; idx += 256) {
         const int t = idx / S4_U4, c = idx % S4_U4;
         uint4 v = make_uint4(0, 0, 0, 0);
-        if (t < nc) v = reinterpret_cast<const uint4*>(inter_s4 + static_cast<int64_t>(off_base + c_base + t) * S4_STRIDE)[c];
+        if (t < nc) v = mxf4_load_s4_u4<S4_STRIDE>(inter_s4 + static_cast<int64_t>(off_base + c_base + t) * S4_STRIDE, c);
         s_is[t][c] = v;
     }
     __syncthreads();

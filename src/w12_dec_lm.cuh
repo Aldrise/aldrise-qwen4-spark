@@ -26,7 +26,7 @@ __device__ __forceinline__ void w12_load_group(W12Stage& dst, const uint4* q, co
 template<int WARPS>
 __global__ void __launch_bounds__(WARPS * 32)
 w12_lm_screen_k(const Workspace* __restrict__ tmp, const uint4* __restrict__ q,
-                const uint16_t* __restrict__ s, float ws2, const float2* __restrict__ radius,
+                const uint16_t* __restrict__ s, float ws2, const __half2* __restrict__ radius,
                 uint16_t* __restrict__ upper, packed* best, int M, int V, int off) {
     __shared__ W12Stage tile[2];
     __shared__ float logits[WARPS][8][33];
@@ -85,7 +85,14 @@ w12_lm_screen_k(const Workspace* __restrict__ tmp, const uint4* __restrict__ q,
         }
         __syncthreads(); // consumers done before reusing this stage
     }
-    const float2 wr = radius[row];
+    float2 wr16[SEGS];
+    #pragma unroll
+    for (int sg = 0; sg < SEGS; ++sg) wr16[sg] = __half22float2(radius[static_cast<size_t>(sg) * V + row]);
+    // Reuse tile[0] SMEM (after cp.async consumers finished) for s_hx16!
+    float2 (*s_hx16)[SEGS] = reinterpret_cast<float2 (*)[SEGS]>(&tile[0]);
+    for (int idx = threadIdx.x; idx < M * SEGS; idx += WARPS * 32)
+        s_hx16[idx >> 4][idx & 15] = tmp->hx16[idx >> 4][idx & 15];
+    __syncthreads();
     #pragma unroll
     for (int t = 0; t < 4; ++t) {
         #pragma unroll
@@ -98,7 +105,7 @@ w12_lm_screen_k(const Workspace* __restrict__ tmp, const uint4* __restrict__ q,
         for (int i = 0; i < 8 && first+8*t+i < M; ++i) {
             const int m = first+8*t+i;
             const float z = logits[warp][i][lane];
-            upper[m*V+row] = upper16(z, wr, tmp->hx[m]);
+            upper[m*V+row] = upper16_seg16(z, wr16, s_hx16[m]);
             const unsigned score = q4_lm_cert::f32_to_ord_u32(isfinite(z) ? z : 0.f);
             const unsigned vmax = __reduce_max_sync(~0u, score);
             const unsigned id = __reduce_max_sync(~0u, score == vmax ? unsigned(off + row) : 0u);

@@ -47,6 +47,29 @@
 
 namespace q36_qtip {
 
+static inline void qtip_drop_mapped_pages(const void* ptr, size_t len) {
+#if defined(__linux__)
+    if (!ptr || len == 0) return;
+    const long ps = ::sysconf(_SC_PAGESIZE);
+    const size_t page = (ps > 0) ? static_cast<size_t>(ps) : 4096u;
+    const uintptr_t a = reinterpret_cast<uintptr_t>(ptr);
+    const uintptr_t start = a & ~(static_cast<uintptr_t>(page) - 1u);
+    const uintptr_t end = (a + len + page - 1u) & ~(static_cast<uintptr_t>(page) - 1u);
+    (void)::madvise(reinterpret_cast<void*>(start), static_cast<size_t>(end - start), MADV_DONTNEED);
+#else
+    (void)ptr;
+    (void)len;
+#endif
+}
+
+static inline void qtip_fadvise_drop_all(int fd) {
+#if defined(__linux__)
+    if (fd >= 0) (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#else
+    (void)fd;
+#endif
+}
+
 static constexpr uint64_t QTIP_DENSE_MAGIC   = 0x5133364451544901ULL; // "Q36DQTI\x01"
 static constexpr uint32_t QTIP_DENSE_VERSION = 1u;
 
@@ -159,7 +182,9 @@ public:
             close_file();
             return false;
         }
-        ::madvise(const_cast<uint8_t*>(base_), size_, MADV_SEQUENTIAL);
+#if defined(__linux__)
+        (void)::madvise(const_cast<uint8_t*>(base_), size_, MADV_SEQUENTIAL);
+#endif
         std::memcpy(&hdr_, base_, sizeof(hdr_));
 
         if (hdr_.magic != QTIP_DENSE_MAGIC ||
@@ -226,8 +251,16 @@ public:
     }
 
     void close_file() {
-        if (base_) { ::munmap(const_cast<uint8_t*>(base_), size_); base_ = nullptr; }
-        if (fd_ >= 0) { ::close(fd_); fd_ = -1; }
+        if (base_) {
+            qtip_drop_mapped_pages(base_, size_);
+            ::munmap(const_cast<uint8_t*>(base_), size_);
+            base_ = nullptr;
+        }
+        if (fd_ >= 0) {
+            qtip_fadvise_drop_all(fd_);
+            ::close(fd_);
+            fd_ = -1;
+        }
         size_ = 0;
     }
 
@@ -315,6 +348,14 @@ public:
         }
         if (dst_rs) {
             std::memcpy(dst_rs, src_rs + row_off, row_cnt * sizeof(__half));
+        }
+        if (dst_q) {
+            const size_t q_begin_u4 = (nb_o * k16_full + k16_o) * u4_pair;
+            const size_t q_end_u4 = ((nb_o + nb_c - 1) * k16_full + k16_o + k16_c) * u4_pair;
+            qtip_drop_mapped_pages(src_q + q_begin_u4, (q_end_u4 - q_begin_u4) * sizeof(uint4));
+        }
+        if (dst_rs) {
+            qtip_drop_mapped_pages(src_rs + row_off, row_cnt * sizeof(__half));
         }
         return true;
     }
