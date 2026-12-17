@@ -53,6 +53,14 @@ $(BUILD_DIR)/tp_slice_parity: src/tp_slice_parity.cu src/q4_plan.h | $(BUILD_DIR
 	$(NVCC) --split-compile 8 --threads 8 -O3 -gencode arch=$(COMPUTE_ARCH),code=$(SM_ARCH) -std=c++17 --use_fast_math \
 		-Isrc -Xcompiler "$(PREFIX_MAP)" $< -o $@ -L$(CUDA_HOME)/lib64 -lcublasLt -lcublas -lcuda -ldl -lpthread
 
+# Elastic VMM KV allocator unit test (needs a GPU, no checkpoint)
+$(BUILD_DIR)/test_vmm_kv_release: tests/test_vmm_kv_release.cu src/q4_elastic_vmm_kv.h | $(BUILD_DIR)
+	$(NVCC) -O2 -gencode arch=$(COMPUTE_ARCH),code=$(SM_ARCH) -std=c++17 -Isrc -Xcompiler "$(PREFIX_MAP)" \
+		$< -o $@ -L$(CUDA_HOME)/lib64 -lcuda
+
+test: $(BUILD_DIR)/test_vmm_kv_release
+	$(BUILD_DIR)/test_vmm_kv_release
+
 clean:
 	rm -rf $(BUILD_DIR)
 
@@ -60,4 +68,4 @@ clean:
 # touched .cuh/.h schedules the corresponding rebuild (never test a stale binary).
 -include $(wildcard $(BUILD_DIR)/*.d)
 
-.PHONY: all rdma clean
+.PHONY: all rdma clean test

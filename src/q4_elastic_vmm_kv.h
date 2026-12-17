@@ -199,6 +199,38 @@ struct Q4ElasticVmmKv {
         return true;
     }
 
+    // Unmap a slot's pages beyond the 16K floor that ensure_slot_pos_mapped() always keeps.
+    // Only pages lying wholly inside this (slot, layer) slice's released token range are
+    // unmapped, since a page may straddle a layer or slot boundary. Returns the bytes released.
+    // The caller must make sure no GPU work still reads this slot.
+    size_t release_slot(int slot_id) {
+        if (!active || slot_id < 0 || slot_id >= sb) return 0;
+        const int keep = std::min(max_ctx, 16384);
+        const int mp = mapped_pos[static_cast<size_t>(slot_id)];
+        if (mp <= keep) return 0;
+        size_t freed = 0;
+        const size_t slot_off = static_cast<size_t>(slot_id) * slot_bytes;
+        for (int a = 0; a < n_layers; ++a) {
+            const size_t off0 = slot_off + static_cast<size_t>(a) * layer_bytes;
+            const size_t keep_end = off0 + static_cast<size_t>(keep) * row_bytes;
+            const size_t map_end  = off0 + static_cast<size_t>(mp) * row_bytes;
+            const size_t p0 = (keep_end + gran - 1) / gran;  // first page starting at/after the floor
+            const size_t p1 = map_end / gran;                  // first page ending past the mapped range
+            for (size_t p = p0; p < p1 && p < n_pages; ++p) {
+                if (mapped_k[p]) {
+                    cuMemUnmap(va_k + static_cast<CUdeviceptr>(p * gran), gran);
+                    cuMemRelease(h_k[p]); h_k[p] = 0; mapped_k[p] = 0; freed += gran;
+                }
+                if (mapped_v[p]) {
+                    cuMemUnmap(va_v + static_cast<CUdeviceptr>(p * gran), gran);
+                    cuMemRelease(h_v[p]); h_v[p] = 0; mapped_v[p] = 0; freed += gran;
+                }
+            }
+        }
+        mapped_pos[static_cast<size_t>(slot_id)] = keep;
+        return freed;
+    }
+
     void* k_ptr() const { return reinterpret_cast<void*>(va_k); }
     void* v_ptr() const { return reinterpret_cast<void*>(va_v); }
 

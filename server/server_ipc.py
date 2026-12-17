@@ -1214,6 +1214,10 @@ def create_app(
                                 raise
                             time.sleep(0.05)
                     sock_box[0] = s
+                    # The connect loop above set a timeout. Clear it before sending the prompt: a long
+                    # prompt blocks in sendall() while the engine prefills other requests, and the
+                    # timeout fired mid-send, dropping the request without an error to the client.
+                    s.settimeout(None)
                     try:
                         hdr = struct.pack(
                             REQ_HDR_FMT,
