@@ -29,8 +29,9 @@ import urllib.request
 import uuid
 from typing import Any
 
+import anyio
 from fastapi import Body, FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 from transformers import AutoTokenizer
 import uvicorn
 
@@ -87,6 +88,19 @@ class EngineEvicted(Exception):
     """The engine gave the request's KV memory back: memory ran short and its
     context was the largest.  Answered with 429 and Retry-After (in a stream:
     an error event); the retry reads the prompt in full."""
+
+
+class ClientDisconnected(Exception):
+    """The client of a non-streaming request closed its connection: the engine
+    stops generating for it (the IPC socket is shut down) and nothing is sent."""
+
+
+def _client_gone(raw_request: Any) -> bool:
+    """From a sync endpoint's worker thread: has the client disconnected?"""
+    try:
+        return bool(anyio.from_thread.run(raw_request.is_disconnected))
+    except RuntimeError:  # not on an AnyIO worker thread (direct calls, tests)
+        return False
 
 
 class EngineMetrics:
@@ -527,6 +541,10 @@ def create_app(
     async def _evicted_handler(request: Request, exc: EngineEvicted):
         return JSONResponse(_evict_body(request.url.path.startswith("/v1/messages")), status_code=429,
                             headers={"Retry-After": str(evict_retry_after_s), "x-should-retry": "true"})
+
+    @app.exception_handler(ClientDisconnected)
+    async def _client_gone_handler(request: Request, exc: ClientDisconnected):
+        return Response(status_code=499)  # the client is gone; nothing reaches it
 
     async def _evict_frames(frames, anthropic: bool = False):
         try:
@@ -1449,6 +1467,7 @@ def create_app(
         flags: int = 0,
         vis_payload: bytes | None = None,
         tok_lps: list | None = None,
+        raw_request: Request | None = None,
     ):
         q, abort_fn = _start_ipc_batch_queue(
             prompt_ids, max_tokens, temp, top_p, top_k, seed, rsm_mode,
@@ -1456,9 +1475,24 @@ def create_app(
             req_eos_id=req_eos_id, cache_salt_u64=cache_salt_u64, flags=flags,
             vis_payload=vis_payload, tok_lps=tok_lps if (flags & 24) == 24 else None,
         )
+        next_check = time.monotonic()
         try:
             while True:
-                code, payload = q.get()
+                if raw_request is None:
+                    code, payload = q.get()
+                else:
+                    # A non-streaming client that hangs up must stop the engine as a
+                    # streaming one does: asked every 50 ms, whether tokens arrive or not
+                    # (while decoding they arrive faster than that, so an empty queue is no clock).
+                    now = time.monotonic()
+                    if now >= next_check:
+                        next_check = now + 0.05
+                        if _client_gone(raw_request):
+                            raise ClientDisconnected()
+                    try:
+                        code, payload = q.get(timeout=0.05)
+                    except queue.Empty:
+                        continue
                 if code is None:
                     break
                 if code == -2:
@@ -1550,12 +1584,13 @@ def create_app(
         flags: int = 0,
         vis_payload: bytes | None = None,
         tok_lps: list | None = None,
+        raw_request: Request | None = None,
     ):
         for code, payload in stream_ipc_token_batches(
             prompt_ids, max_tokens, temp, top_p, top_k, seed, rsm_mode,
             priority=priority, yield_ms=yield_ms, presence_penalty=presence_penalty,
             req_eos_id=req_eos_id, cache_salt_u64=cache_salt_u64, flags=flags,
-            vis_payload=vis_payload, tok_lps=tok_lps,
+            vis_payload=vis_payload, tok_lps=tok_lps, raw_request=raw_request,
         ):
             if code < 0:
                 yield (-1, payload)
@@ -1825,7 +1860,7 @@ def create_app(
             for tid, st in stream_ipc_tokens(
                 prompt_ids, max_tokens, temp, top_p, top_k, seed, rsm_mode,
                 presence_penalty=presence_penalty, req_eos_id=req_eos,
-                cache_salt_u64=cache_salt_u64, flags=flags,
+                cache_salt_u64=cache_salt_u64, flags=flags, raw_request=raw_request,
             ):
                 if tid < 0:
                     stats = st or {}
@@ -2382,7 +2417,7 @@ def create_app(
                 prompt_ids, max_tokens, temp, top_p, top_k, seed, rsm_mode,
                 priority=req_priority, yield_ms=req_yield_ms, presence_penalty=presence_penalty,
                 req_eos_id=req_eos, cache_salt_u64=cache_salt_u64, flags=chat_flags,
-                vis_payload=vis_payload, tok_lps=tok_lps,
+                vis_payload=vis_payload, tok_lps=tok_lps, raw_request=raw_request,
             )
             if logprobs_top is not None:
                 token_source = _with_token_logprobs(token_source, tok_lps, logprobs_top, lp_out)
@@ -2831,7 +2866,7 @@ def create_app(
                 prompt_ids, max_tokens, temp, top_p, top_k, seed, rsm_mode,
                 priority=req_priority, yield_ms=req_yield_ms, presence_penalty=presence_penalty,
                 req_eos_id=eos_id, cache_salt_u64=cache_salt_u64, flags=chat_flags,
-                vis_payload=vis_payload,
+                vis_payload=vis_payload, raw_request=raw_request,
             ):
                 if tid < 0:
                     stats = st or {}
