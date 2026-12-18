@@ -199,6 +199,48 @@ struct Q4ElasticVmmKv {
         return true;
     }
 
+    // Give back the physical pages of one slot beyond keep_pos (never below the
+    // 16K floor of ensure_slot_pos_mapped).  A page is released only when it
+    // lies wholly inside this slot's slice of one layer and wholly at or after
+    // keep_pos, so no other (slot, layer) slice and no kept token can lose its
+    // backing.  The virtual range stays reserved: the kernels' offsets do not
+    // change, and ensure_slot_pos_mapped maps fresh zeroed pages on the next
+    // growth.  The caller must make sure no work in flight touches the slot
+    // beyond keep_pos (synchronize the device first).  Returns bytes released.
+    size_t trim_slot(int slot_id, int keep_pos) {
+        if (!active || slot_id < 0 || slot_id >= sb) return 0;
+        const int floor_pos = std::min(max_ctx, 16384);
+        keep_pos = std::min(max_ctx, std::max(keep_pos, floor_pos));
+        const int cur = mapped_pos[static_cast<size_t>(slot_id)];
+        if (cur <= keep_pos) return 0;
+        size_t freed = 0;
+        const size_t slot_off = static_cast<size_t>(slot_id) * slot_bytes;
+        for (int a = 0; a < n_layers; ++a) {
+            const size_t off0 = slot_off + static_cast<size_t>(a) * layer_bytes;
+            const size_t keep_end = off0 + static_cast<size_t>(keep_pos) * row_bytes;
+            const size_t slice_end = off0 + layer_bytes;
+            const size_t used_end = off0 + static_cast<size_t>(cur) * row_bytes;
+            const size_t p_lo = (keep_end + gran - 1) / gran;      // first page wholly at/after keep_pos
+            const size_t p_hi = std::min(slice_end / gran,          // pages wholly inside the slice
+                                         (used_end + gran - 1) / gran);
+            for (size_t p = p_lo; p < p_hi && p < n_pages; ++p) {
+                const CUdeviceptr off = static_cast<CUdeviceptr>(p * gran);
+                if (mapped_k[p]) {
+                    cuMemUnmap(va_k + off, gran);
+                    cuMemRelease(h_k[p]);
+                    h_k[p] = 0; mapped_k[p] = 0; freed += gran;
+                }
+                if (mapped_v[p]) {
+                    cuMemUnmap(va_v + off, gran);
+                    cuMemRelease(h_v[p]);
+                    h_v[p] = 0; mapped_v[p] = 0; freed += gran;
+                }
+            }
+        }
+        mapped_pos[static_cast<size_t>(slot_id)] = keep_pos;
+        return freed;
+    }
+
     void* k_ptr() const { return reinterpret_cast<void*>(va_k); }
     void* v_ptr() const { return reinterpret_cast<void*>(va_v); }
 

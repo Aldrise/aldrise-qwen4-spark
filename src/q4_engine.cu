@@ -16934,6 +16934,7 @@ struct Q4Engine {
         int slot_id = 0;
         bool active = false;
         bool finished = false;
+        bool evicted = false;   // ended by the KV reclaimer: IPC end packet -2, nothing archived
         TokenCallback cb = nullptr;
         void* cb_ctx = nullptr;
 
@@ -16990,6 +16991,32 @@ struct Q4Engine {
             }
         }
     };
+
+    // KV reclaim (KvReclaimer, run_ipc_server_batched).  Asked before a prefill
+    // maps KV for sl: end_pos 0 before the prefix restore, else the end of the
+    // next chunk.  True ends this prefill: its prompt is the largest context
+    // while memory stays short.  interleave holds the decodes running beside
+    // the prefill; a slot the reclaimer ends leaves it at once.
+    bool (*kv_pressure_fn)(void* ctx, BatchStreamSlot& sl, int end_pos,
+                           std::vector<BatchStreamSlot*>* interleave) = nullptr;
+    void* kv_pressure_ctx = nullptr;
+
+    // A prefill the KV reclaimer ended.  Nothing of it is kept: the cached
+    // prefix it was building is dropped with it, so the next turn of this
+    // conversation reads its prompt in full.
+    void end_prefill_evicted(BatchStreamSlot& sl, bool drop_active_prefix, int32_t* d_lp_tids, float* d_lp_out) {
+        if (sl.has_vision) q4_set_vis_chunk_base_k<<<1, 1, 0, stream>>>(-1, 0);
+        if (d_lp_tids) cudaFree(d_lp_tids);
+        if (d_lp_out)  cudaFree(d_lp_out);
+        if (drop_active_prefix && prefix_cache.active_slot_id == sl.slot_id) {
+            prefix_cache.clear_active();
+            cur_pos = 0;
+            dr_ctx_pos = 0;
+        }
+        ENG_CUDA_CHECK(cudaStreamSynchronize(stream));
+        sl.finished = true;
+        sl.evicted = true;
+    }
 
     // Run after the normal readback, before any post-commit or next draft work.
     // Each checked row is the actual unpermuted final hidden vector of this
@@ -17410,6 +17437,11 @@ struct Q4Engine {
         const auto& cids = sl.cache_ids();
         int off = 0;
 
+        if (kv_pressure_fn && kv_pressure_fn(kv_pressure_ctx, sl, 0, decode_interleave)) {
+            end_prefill_evicted(sl, false, nullptr, nullptr);
+            return;
+        }
+
         if (sl.has_vision) {
             const size_t need_emb = sl.vis_embeds_bf16.size();
             if (need_emb > d_vis_embeds_cap) {
@@ -17561,6 +17593,10 @@ struct Q4Engine {
                 (do_p_minus_1_snap && chunk_end > next_snap_pos - ENG_DR_RING_CAP));
 
             const bool is_qsa = ((sl.pos + chunk) >> 2) > Q4Plan::QSA_GROUP_BUDGET;
+            if (kv_pressure_fn && kv_pressure_fn(kv_pressure_ctx, sl, std::min(max_ctx, sl.pos + chunk), decode_interleave)) {
+                end_prefill_evicted(sl, use_pc, d_lp_tids, d_lp_out);
+                return;
+            }
             vmm_ensure(sl.slot_id, std::min(max_ctx, sl.pos + chunk));
             QsaMirrorChunk mirror_chunk(*this, chunk, chunk_end);
             static const int s_pf_graph_last_slot = []() {
@@ -20857,6 +20893,271 @@ static void run_ipc_server(Q4Engine& eng, const std::string& sock_path, const Sa
     }
 }
 
+// ============================================================================
+// KV reclaim under memory pressure (Q4_KV_RECLAIM_MIN_AVAIL_MB; 0 = off).
+//
+// The elastic VMM KV maps each slot's pages up to the longest context that
+// slot ever held, and nothing gave them back short of a restart.  On a
+// unified-memory GB10 those pages are the host's RAM, so eight slots that each
+// once held a 1M prompt bind ~87 GB.  With the mark set, the batched IPC
+// server keeps MemAvailable (/proc/meminfo, what an outside memory guard
+// reads) above it:
+//   1. lossless first: every slot gives back the pages past what it still
+//      uses -- an idle slot without the cached prefix down to the 16K floor,
+//      the cached prefix's slot down to the prefix, a running request down to
+//      its position plus one decode step, the prompt in prefill down to its
+//      own length;
+//   2. then like an OOM kill: the largest context pays.  A cached prefix is
+//      dropped (its next turn reads the prompt in full); a running request
+//      ends with IPC end packet -2, which the HTTP server answers with 429 and
+//      Retry-After, so the client backs off, retries, and the prompt is read
+//      in full; a new prompt that is itself the largest is refused before its
+//      prefill spends compute.  Contexts below Q4_KV_RECLAIM_MIN_TOKENS are
+//      never taken (freeing them barely helps); an outside guard stays the
+//      last stage below the mark.
+// Every other slot keeps running.  TP=1 only.
+// ============================================================================
+struct KvReclaimer {
+    Q4Engine& eng;
+    std::vector<Q4Engine::BatchStreamSlot>& slots;
+    std::vector<IpcStreamCtx>& sctx;
+    long   min_avail_mb = 0;
+    int    min_victim_tokens = 131072;
+    int    poll_ms = 100;
+    double tok_mib = 0.0;  // KV MiB per token and slot (K + V, all attention layers)
+    bool   armed = false;  // hook installed: mark from the environment and/or a mark file
+    std::string mark_file; // Q4_KV_RECLAIM_FILE: one number (MB), re-read at most once a second; 0 = off
+    std::chrono::steady_clock::time_point next_poll{}, next_warn{}, next_file{};
+
+    KvReclaimer(Q4Engine& e, std::vector<Q4Engine::BatchStreamSlot>& s, std::vector<IpcStreamCtx>& c)
+        : eng(e), slots(s), sctx(c) {
+        auto env_l = [](const char* n, long d) { const char* v = getenv(n); return v ? atol(v) : d; };
+        min_avail_mb      = std::max(0L, env_l("Q4_KV_RECLAIM_MIN_AVAIL_MB", 0));
+        min_victim_tokens = static_cast<int>(std::max(16384L, env_l("Q4_KV_RECLAIM_MIN_TOKENS", 131072)));
+        poll_ms           = static_cast<int>(std::max(10L, env_l("Q4_KV_RECLAIM_POLL_MS", 100)));
+        if (const char* f = getenv("Q4_KV_RECLAIM_FILE")) mark_file = f;
+        tok_mib = 2.0 * static_cast<double>(eng.vmm_kv.n_layers) * static_cast<double>(eng.vmm_kv.row_bytes) / 1048576.0;
+        armed = min_avail_mb > 0 || !mark_file.empty();
+        if (armed && (!eng.vmm_kv.active || eng.tp_size != 1)) {
+            fprintf(stderr, "[q4_reclaim] off: needs the VMM KV allocator and TP=1\n");
+            armed = false;
+            min_avail_mb = 0;
+        }
+        if (armed) {
+            read_mark_file();
+            fprintf(stderr, "[q4_reclaim] armed: keeps MemAvailable >= %ld MB%s%s, takes contexts >= %d tokens, "
+                            "polls every %d ms, %.4f MiB per token and slot\n",
+                    min_avail_mb, mark_file.empty() ? "" : ", mark file ", mark_file.c_str(),
+                    min_victim_tokens, poll_ms, tok_mib);
+        }
+    }
+    bool on() const { return armed; }
+
+    // The mark file lets an operator move the mark without a restart.
+    void read_mark_file() {
+        if (mark_file.empty()) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (now < next_file) return;
+        next_file = now + std::chrono::seconds(1);
+        FILE* f = fopen(mark_file.c_str(), "r");
+        if (!f) return;
+        long v = -1;
+        const int n = fscanf(f, "%ld", &v);
+        fclose(f);
+        if (n == 1 && v >= 0 && v != min_avail_mb) {
+            fprintf(stderr, "[q4_reclaim] mark %ld -> %ld MB (%s)\n", min_avail_mb, v, mark_file.c_str());
+            min_avail_mb = v;
+        }
+    }
+
+    static long mem_available_mb() {
+        FILE* f = fopen("/proc/meminfo", "r");
+        if (!f) return -1;
+        char line[256];
+        long kb = -1;
+        while (fgets(line, sizeof(line), f)) {
+            if (sscanf(line, "MemAvailable: %ld kB", &kb) == 1) break;
+        }
+        fclose(f);
+        return kb < 0 ? -1 : kb / 1024;
+    }
+
+    int cached_prefix(int s) const {
+        return (eng.prefix_cache.enabled && s == eng.prefix_cache.active_slot_id)
+            ? static_cast<int>(eng.prefix_cache.cached_tokens.size()) : 0;
+    }
+
+    // The tokens slot s still uses; its pages past them hold nothing anyone reads.
+    int live_end(int s, int self, int self_end) const {
+        int keep = cached_prefix(s);
+        if (s == self) return std::max(keep, self_end);
+        if (slots[s].active) keep = std::max(keep, std::min(eng.max_ctx, slots[s].pos + ENG_MAX_SPEC_M + 64));
+        return keep;
+    }
+
+    // Tier 1.  Returns MiB released.
+    double trim_unused(int self, int self_end) {
+        size_t freed = 0;
+        bool synced = false;
+        for (int s = 0; s < eng.max_batch; ++s) {
+            const int keep = live_end(s, self, self_end);
+            if (eng.vmm_kv.mapped_tokens(s) <= std::max(keep, 16384)) continue;
+            if (!synced) { ENG_CUDA_CHECK(cudaDeviceSynchronize()); synced = true; }
+            freed += eng.vmm_kv.trim_slot(s, keep);
+        }
+        return static_cast<double>(freed) / 1048576.0;
+    }
+
+    // Tier 2 candidate: the largest context, -1 when none reaches
+    // min_victim_tokens.  self (the prompt in prefill) counts with its full
+    // length; on a tie the newest work goes first (self, then a cached prefix,
+    // then a running request).  spare_prefix keeps the cached prefix out: the
+    // prompt in prefill continues it.
+    int largest(int self, int self_tokens, bool spare_prefix) const {
+        int best = -1, best_tok = 0, best_rank = -1;
+        for (int s = 0; s < eng.max_batch; ++s) {
+            int tok, rank;
+            if (s == self) { tok = self_tokens; rank = 2; }
+            else if (slots[s].active && !slots[s].finished) { tok = slots[s].pos; rank = 0; }
+            else if (!slots[s].active && !spare_prefix && cached_prefix(s) > 0) { tok = cached_prefix(s); rank = 1; }
+            else continue;
+            if (tok < min_victim_tokens) continue;
+            if (tok > best_tok || (tok == best_tok && rank > best_rank)) { best = s; best_tok = tok; best_rank = rank; }
+        }
+        return best;
+    }
+
+    // Take slot v (tier 2, never self): a running request ends (finished +
+    // evicted, out of the interleaved decodes, IPC -2 when the caller finishes
+    // it); a cached prefix is dropped.  Its pages go back at once.
+    void evict(int v, std::vector<Q4Engine::BatchStreamSlot*>* interleave) {
+        auto& sl = slots[v];
+        const bool running = sl.active;
+        const int tok = running ? sl.pos : cached_prefix(v);
+        const long before = mem_available_mb();
+        if (running) {
+            sl.finished = true;
+            sl.evicted = true;
+            if (interleave)
+                interleave->erase(std::remove(interleave->begin(), interleave->end(), &sl), interleave->end());
+            // Tell its client now, not after the prefill that asked for the room
+            // (up to ~90 s at 1M): IPC end packet -2, then the socket closes.
+            // finish_slot later finds it disconnected and writes nothing more.
+            auto& c = sctx[static_cast<size_t>(v)];
+            if (!c.disconnected && c.conn_fd >= 0) {
+                struct { int32_t tok; float prefill_ms; float step_ms; } ev_pkt{-2, 0.0f, 0.0f};
+                write_exact(c.conn_fd, &ev_pkt, sizeof(ev_pkt));
+                close(c.conn_fd);
+                c.conn_fd = -1;
+                c.disconnected = true;
+            }
+        }
+        if (eng.prefix_cache.active_slot_id == v) {
+            eng.prefix_cache.clear_active();
+            eng.cur_pos = 0;
+            eng.dr_ctx_pos = 0;
+        }
+        ENG_CUDA_CHECK(cudaDeviceSynchronize());
+        const size_t freed = eng.vmm_kv.trim_slot(v, 0);
+        fprintf(stderr, "[q4_reclaim] took slot %d (%s, %d tokens): released %.0f MiB, MemAvailable %ld -> %ld MB (mark %ld)\n",
+                v, running ? "running request ends, client retries" : "cached prefix dropped", tok,
+                static_cast<double>(freed) / 1048576.0, before, mem_available_mb(), min_avail_mb);
+    }
+
+    void warn_nothing_left(long avail, double need_mib) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now < next_warn) return;
+        next_warn = now + std::chrono::seconds(10);
+        fprintf(stderr, "[q4_reclaim] MemAvailable %ld MB, %.0f MiB still to map, mark %ld MB: no context of >= %d tokens left to take\n",
+                avail, need_mib, min_avail_mb, min_victim_tokens);
+    }
+
+    // Main loop, between decode steps (and every second while idle).  Running
+    // requests it ends are returned in gone: the caller finishes them before
+    // the next decode step.
+    void tick(std::vector<int>& gone) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now < next_poll) return;
+        next_poll = now + std::chrono::milliseconds(poll_ms);
+        read_mark_file();
+        if (min_avail_mb <= 0) return;
+        long avail = mem_available_mb();
+        if (avail < 0 || avail >= min_avail_mb) return;
+        const double t1 = trim_unused(-1, 0);
+        const long after = mem_available_mb();
+        if (t1 > 0.0)
+            fprintf(stderr, "[q4_reclaim] unused KV pages: released %.0f MiB, MemAvailable %ld -> %ld MB (mark %ld)\n",
+                    t1, avail, after, min_avail_mb);
+        avail = after;
+        for (int n = 0; n < eng.max_batch && avail >= 0 && avail < min_avail_mb; ++n) {
+            const int v = largest(-1, 0, false);
+            if (v < 0) { warn_nothing_left(avail, 0.0); break; }
+            const bool running = slots[v].active;
+            evict(v, nullptr);
+            if (running) gone.push_back(v);
+            avail = mem_available_mb();
+        }
+    }
+
+    // Before a prefill maps KV (end_pos 0: before the prefix restore).  True:
+    // this prompt is the largest context and memory stays short.
+    bool before_prefill(Q4Engine::BatchStreamSlot& sl, int end_pos,
+                        std::vector<Q4Engine::BatchStreamSlot*>* interleave) {
+        const int self = sl.slot_id;
+        const int P = static_cast<int>(sl.prompt_ids.size());
+        // A prompt inside the 16K floor maps nothing new; pressure from
+        // elsewhere is the tick's between decode steps.
+        if (P <= 16384) return false;
+        read_mark_file();
+        if (min_avail_mb <= 0) return false;
+        // A cached prefix this prompt continues counts as mapped: the restore
+        // moves it, and the slot it leaves gives its pages back in tier 1.
+        int reuse = 0;
+        if (end_pos == 0 && eng.prefix_cache.enabled && eng.prefix_cache.active_salt_tag == sl.cache_salt) {
+            const auto& ct = eng.prefix_cache.cached_tokens;
+            const auto& ids = sl.cache_ids();
+            const size_t n = std::min(ct.size(), ids.size());
+            size_t lcp = 0;
+            while (lcp < n && ct[lcp] == ids[lcp]) ++lcp;
+            reuse = static_cast<int>(lcp);
+        }
+        const bool spare_prefix = reuse > 0 && eng.prefix_cache.active_slot_id != self;
+        auto need_mib = [&]() {
+            const int have = std::max(eng.vmm_kv.mapped_tokens(self), reuse);
+            return static_cast<double>(std::max(0, P - have)) * tok_mib;
+        };
+        long avail = mem_available_mb();
+        if (avail < 0 || static_cast<double>(avail) - need_mib() >= static_cast<double>(min_avail_mb)) return false;
+        // The prompt keeps what it will fill anyway.
+        const double t1 = trim_unused(self, std::max(end_pos, P));
+        const long after = mem_available_mb();
+        if (t1 > 0.0)
+            fprintf(stderr, "[q4_reclaim] unused KV pages: released %.0f MiB, MemAvailable %ld -> %ld MB (mark %ld, prompt of %d tokens on slot %d)\n",
+                    t1, avail, after, min_avail_mb, P, self);
+        avail = after;
+        for (int n = 0; n <= eng.max_batch && avail >= 0; ++n) {
+            const double need = need_mib();
+            if (static_cast<double>(avail) - need >= static_cast<double>(min_avail_mb)) return false;
+            const int v = largest(self, P, spare_prefix);
+            if (v < 0) { warn_nothing_left(avail, need); return false; }
+            if (v == self) {
+                fprintf(stderr, "[q4_reclaim] slot %d: prompt of %d tokens is the largest context and needs %.0f MiB more, "
+                                "MemAvailable %ld MB, mark %ld MB: %s, client retries\n",
+                        self, P, need, avail, min_avail_mb, end_pos == 0 ? "refused before its prefill" : "prefill ended");
+                return true;
+            }
+            evict(v, interleave);
+            avail = mem_available_mb();
+        }
+        return false;
+    }
+};
+
+static bool kv_pressure_trampoline(void* ctx, Q4Engine::BatchStreamSlot& sl, int end_pos,
+                                   std::vector<Q4Engine::BatchStreamSlot*>* interleave) {
+    return static_cast<KvReclaimer*>(ctx)->before_prefill(sl, end_pos, interleave);
+}
+
 static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path, const SamplingParams& default_sp) {
     signal(SIGPIPE, SIG_IGN);
     const bool is_master = (eng.tp_size == 1 || eng.rank == 0);
@@ -20880,6 +21181,11 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path, 
     std::vector<Q4Engine::BatchStreamSlot> slots(eng.max_batch);
     std::vector<IpcStreamCtx> sctx(eng.max_batch);
     for (int s = 0; s < eng.max_batch; ++s) { slots[s].slot_id = s; sctx[s].conn_fd = -1; }
+    KvReclaimer reclaim(eng, slots, sctx);
+    if (reclaim.on()) {
+        eng.kv_pressure_fn = kv_pressure_trampoline;
+        eng.kv_pressure_ctx = &reclaim;
+    }
 
     auto finish_slot = [&](int s) {
         auto& sl = slots[s];
@@ -20930,9 +21236,15 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path, 
             log_counts("W17_U",counts.steps,counts.sum);
             log_counts("W17_ALL",counts.total,counts.all);
         }
-        const bool do_post_snap = (s == eng.prefix_cache.active_slot_id && eng.prefix_cache.enabled && eng.debug_dump_dir.empty() &&
+        const bool evicted = sl.evicted;
+        const bool do_post_snap = (!evicted && s == eng.prefix_cache.active_slot_id && eng.prefix_cache.enabled && eng.debug_dump_dir.empty() &&
                                    !sctx[s].disconnected && sl.pos >= Q4PrefixCache::ARCHIVE_MIN_POS);
-        if (is_master && !sctx[s].disconnected && sctx[s].conn_fd >= 0) {
+        if (evicted && is_master && !sctx[s].disconnected && sctx[s].conn_fd >= 0) {
+            // The KV reclaimer took this slot: no stats follow, the HTTP server
+            // answers "retry later" and the next try reads the prompt in full.
+            struct { int32_t tok; float prefill_ms; float step_ms; } ev_pkt{-2, 0.0f, 0.0f};
+            write_exact(sctx[s].conn_fd, &ev_pkt, sizeof(ev_pkt));
+        } else if (is_master && !sctx[s].disconnected && sctx[s].conn_fd >= 0) {
             struct { int32_t tok; float prefill_ms; float step_ms; } end_pkt{
                 -1, static_cast<float>(sl.res.prefill_ms), static_cast<float>(sl.res.decode_ms)};
             IpcStatsPkt st{};
@@ -20967,7 +21279,7 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path, 
             eng.cur_pos = sl.pos;
             eng.dr_ctx_pos = sl.dr_ctx_pos;
             eng.save_prefix_snapshot(sl.pos, true, s);
-        } else if (!sl.utility_no_clobber && eng.prefix_cache.enabled && eng.debug_dump_dir.empty() &&
+        } else if (!evicted && !sl.utility_no_clobber && eng.prefix_cache.enabled && eng.debug_dump_dir.empty() &&
                    !sctx[s].disconnected && sl.pos >= Q4PrefixCache::ARCHIVE_MIN_POS) {
             std::vector<int32_t> full_cids = sl.cache_ids();
             const size_t p_sz = sl.prompt_ids.size();
@@ -20977,6 +21289,17 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path, 
             if (static_cast<int>(full_cids.size()) >= sl.pos) {
                 eng.archive_finished_slot(s, sl.pos, full_cids, sl.cache_salt);
             }
+        }
+        if (evicted) {
+            // Its KV goes back to the system now; a cached prefix in it goes too.
+            if (eng.prefix_cache.active_slot_id == s) {
+                eng.prefix_cache.clear_active();
+                eng.cur_pos = 0;
+                eng.dr_ctx_pos = 0;
+            }
+            ENG_CUDA_CHECK(cudaDeviceSynchronize());
+            eng.vmm_kv.trim_slot(s, 0);
+            sl.evicted = false;
         }
         eng.slot_busy[s] = false;
         sl.prompt_lps.clear();
@@ -20996,6 +21319,11 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path, 
     int deferred_utility_fd = -1;
     IpcReqHdr deferred_hdr{};
     while (true) {
+        if (reclaim.on()) {
+            std::vector<int> gone;
+            reclaim.tick(gone);
+            for (int s : gone) finish_slot(s);
+        }
         int n_active = 0;
         for (int s = 0; s < eng.max_batch; ++s) if (slots[s].active) n_active++;
 
@@ -21039,7 +21367,7 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path, 
                     struct pollfd pfd{sfd, POLLIN, 0};
                     int timeout_ms = 0;
                     if (n_active == 0 && pending_short_pf.empty()) {
-                        timeout_ms = -1;
+                        timeout_ms = reclaim.on() ? 1000 : -1;  // the reclaimer also watches while idle
                     } else if (!pending_short_pf.empty() && s_ragged_short_pf > 0 && eng.max_batch > 1) {
                         timeout_ms = (n_active == 0)
                             ? ((pending_short_pf.size() == 1) ? s_burst_wait_ms : s_burst_next_ms)
