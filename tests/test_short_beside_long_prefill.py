@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""q4_engine batched IPC: requests beside a long prefill.
+"""q4_engine batched IPC: short requests beside a long prefill.
 
-A prefill reads its whole prompt in one call (about 91 s at 1M tokens). A request that ended
-beside the prefill used to get its end only when that call returned.
+A prefill reads its whole prompt in one call (about 91 s at 1M tokens). The batched IPC loop used
+to accept nothing until that call returned: a short request sent meanwhile waited for the whole
+prefill (and for every long prompt that reached the socket before it), and a request that ended
+beside the prefill got its end only after it.
 
 Runs against a server_ipc.py over q4_engine with max_batch >= 4 and no other load:
 
@@ -11,11 +13,18 @@ Runs against a server_ipc.py over q4_engine with max_batch >= 4 and no other loa
            out (five times long_tokens, its body built beforehand). R must have decoded beside L
            (two token events at least 0.3 s apart, else the case says nothing), end within 1 s
            of its last token, and end at least 1 s before L's first token.
+  starts   while L reads its prompt, probes go out every GAP_S: stream with 4 tokens, and every
+           other one without stream and 1 token (a verdict call, whose first token is its end).
+           Each sent before L's first token must get its first token within BOUND_S.
+  queued   L1, then L2 (both long), then probes. Probes sent before L2's first token (while L1
+           reads its prompt and L2 waits, then while L2 reads) get their first token within
+           BOUND_S; L2's first token comes after L1's.
 
-  python3 tests/test_short_beside_long_prefill.py <base_url> [long_tokens=200000]
+  python3 tests/test_short_beside_long_prefill.py <base_url> [long_tokens=200000] [bound_s=3]
 
-The long prompt is random token ids, sent to /v1/completions with max_tokens 1: its first token
-is its end. Exit 0 = pass. One JSON line per request, then one line per case.
+The long prompts are random token ids (distinct per prompt, so no cached prefix helps), sent
+to /v1/completions with max_tokens 1: their first token is their end. Exit 0 = pass. One JSON
+line per request, then one line per case.
 """
 import http.client
 import json
@@ -27,6 +36,8 @@ import urllib.parse
 
 base = sys.argv[1].rstrip("/")
 LONG = int(sys.argv[2]) if len(sys.argv) > 2 else 200000
+BOUND_S = float(sys.argv[3]) if len(sys.argv) > 3 else 3.0
+GAP_S = 1.0
 URL = urllib.parse.urlparse(base)
 T0 = time.time()
 NEVER = 1e9
@@ -37,6 +48,11 @@ def long_body(seed, n):
     rng = random.Random(seed)
     return {"prompt": [rng.randrange(1000, 150000) for _ in range(n)], "max_tokens": 1,
             "temperature": 0, "stream": True}
+
+
+def short_body(i, stream, max_tokens):
+    return {"prompt": "Request %d. Count on: 1, 2, 3," % i, "max_tokens": max_tokens, "temperature": 0,
+            "stream": stream, "ignore_eos": True}
 
 
 def paced_body(max_tokens):
@@ -107,8 +123,29 @@ def first(r):
     return r.get("first") or NEVER
 
 
+def probes_while(running, first_after_s=2.0):
+    """Probes every GAP_S while running() holds; returns their results."""
+    res, ths = [], []
+    time.sleep(first_after_s)
+    i = 0
+    while running():
+        stream = i % 2 == 0
+        th, out = start("probe-%d" % i, COMPLETIONS, short_body(i, stream, 4 if stream else 1), stream)
+        ths.append(th)
+        res.append(out)
+        i += 1
+        time.sleep(GAP_S)
+    for th in ths:
+        th.join()
+    return res
+
+
 def ok_http(rs):
     return all(r.get("http") == 200 and not r.get("error") for r in rs)
+
+
+def worst_ttft(ps):
+    return max((p.get("ttft") or NEVER) for p in ps) if ps else None
 
 
 cases = []
@@ -127,6 +164,28 @@ last = ev[-1] if ev else NEVER
 cases.append({"case": "ends", "pass": ok_http([r, l0]) and beside and r["end"] - last < 1.0
               and r["end"] < first(l0) - 1.0, "decoded_beside": beside, "r_last_token": last if ev else None,
               "r_end": r.get("end"), "l_first": l0.get("first")})
+
+# starts: probes while L reads its prompt.
+th_l, l1 = start("L", COMPLETIONS, long_body(2, LONG), True)
+ps = probes_while(lambda: th_l.is_alive())
+th_l.join()
+ps = [p for p in ps if p.get("sent", NEVER) < first(l1)]
+worst = worst_ttft(ps)
+cases.append({"case": "starts", "pass": bool(ps) and ok_http(ps + [l1]) and worst <= BOUND_S,
+              "probes": len(ps), "worst_ttft": worst, "l_first": l1.get("first")})
+
+# queued: probes while L1 reads and L2 waits, then while L2 reads.
+th_a, a = start("L1", COMPLETIONS, long_body(3, LONG), True)
+time.sleep(0.5)
+th_b, b = start("L2", COMPLETIONS, long_body(4, LONG), True)
+ps = probes_while(lambda: th_b.is_alive())
+th_a.join()
+th_b.join()
+ps = [p for p in ps if p.get("sent", NEVER) < first(b)]
+worst = worst_ttft(ps)
+cases.append({"case": "queued", "pass": bool(ps) and ok_http(ps + [a, b]) and worst <= BOUND_S
+              and first(a) < first(b) < NEVER, "probes": len(ps), "worst_ttft": worst,
+              "l1_first": a.get("first"), "l2_first": b.get("first")})
 
 for c in cases:
     print(json.dumps(c), flush=True)
