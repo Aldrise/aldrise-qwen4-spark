@@ -17003,7 +17003,9 @@ struct Q4Engine {
 
     // A prefill the KV reclaimer ended.  Nothing of it is kept: the cached
     // prefix it was building is dropped with it, so the next turn of this
-    // conversation reads its prompt in full.
+    // conversation reads its prompt in full.  A prompt refused before its
+    // prefill built nothing; its caller passes drop_active_prefix false, and
+    // the cached prefix on its slot stays.
     void end_prefill_evicted(BatchStreamSlot& sl, bool drop_active_prefix, int32_t* d_lp_tids, float* d_lp_out) {
         if (sl.has_vision) q4_set_vis_chunk_base_k<<<1, 1, 0, stream>>>(-1, 0);
         if (d_lp_tids) cudaFree(d_lp_tids);
@@ -20912,9 +20914,10 @@ static void run_ipc_server(Q4Engine& eng, const std::string& sock_path, const Sa
 //      ends with IPC end packet -2, which the HTTP server answers with 429 and
 //      Retry-After, so the client backs off, retries, and the prompt is read
 //      in full; a new prompt that is itself the largest is refused before its
-//      prefill spends compute.  Contexts below Q4_KV_RECLAIM_MIN_TOKENS are
-//      never taken (freeing them barely helps); an outside guard stays the
-//      last stage below the mark.
+//      prefill spends compute, and the cached prefix on its slot stays (it
+//      may belong to another conversation).  Contexts below
+//      Q4_KV_RECLAIM_MIN_TOKENS are never taken (freeing them barely helps);
+//      an outside guard stays the last stage below the mark.
 // Every other slot keeps running.  TP=1 only.
 // ============================================================================
 struct KvReclaimer {
@@ -21296,14 +21299,15 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path, 
             }
         }
         if (evicted) {
-            // Its KV goes back to the system now; a cached prefix in it goes too.
-            if (eng.prefix_cache.active_slot_id == s) {
-                eng.prefix_cache.clear_active();
-                eng.cur_pos = 0;
-                eng.dr_ctx_pos = 0;
-            }
+            // Its KV goes back to the system now, all but a cached prefix that
+            // is still here.  Only a prompt refused before its prefill leaves
+            // one (taking a slot drops its prefix, and a prefill that ends
+            // drops the prefix it was building); that prompt read nothing, so
+            // the prefix is whole and stays an ordinary candidate.
+            const int keep = (eng.prefix_cache.active_slot_id == s)
+                ? static_cast<int>(eng.prefix_cache.cached_tokens.size()) : 0;
             ENG_CUDA_CHECK(cudaDeviceSynchronize());
-            eng.vmm_kv.trim_slot(s, 0);
+            eng.vmm_kv.trim_slot(s, keep);
             sl.evicted = false;
         }
         eng.slot_busy[s] = false;
