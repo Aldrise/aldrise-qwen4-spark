@@ -525,6 +525,11 @@ def create_app(
     image_pad_id = int(image_pad_raw) if isinstance(image_pad_raw, int) and image_pad_raw >= 0 else 248056
     app = FastAPI(title=f"ALDRISE Engine V8.1 (Qwen4-35B-A3B, max_batch={max_batch})")
 
+    # Sending a prompt to the engine waits until the engine reads it, which can be after another
+    # request's whole prefill.  Q4_IPC_SEND_TIMEOUT_S > 0 bounds that wait; 0 (default) does not.
+    ipc_send_timeout_s = float(os.environ.get("Q4_IPC_SEND_TIMEOUT_S", "0") or "0")
+    ipc_send_timeout_s = ipc_send_timeout_s if ipc_send_timeout_s > 0 else None
+
     # KV reclaim (engine Q4_KV_RECLAIM_MIN_AVAIL_MB): a request whose slot the engine took gets
     # 429 + Retry-After, the answer OpenAI- and Anthropic-style clients back off and retry on;
     # inside a stream, whose 200 is already out, an error event in the same shape.
@@ -1268,6 +1273,15 @@ def create_app(
                             time.sleep(0.05)
                     sock_box[0] = s
                     try:
+                        # The engine accepts and reads a prompt only between its own steps, and one
+                        # prefill is one step (about 91 s at 1M tokens).  A prompt larger than the
+                        # socket buffer (about 50k tokens) waits in sendall until then, so the 30 s
+                        # of the connect loop must not apply here: the send waits as long as the
+                        # token loop below waits for a first token.  A client that leaves still ends
+                        # it: _abort_ipc_sock shuts the socket down, and a blocked sendall returns.
+                        if cancelled.is_set():
+                            raise ConnectionAbortedError("Client disconnected")
+                        s.settimeout(ipc_send_timeout_s)
                         hdr = struct.pack(
                             REQ_HDR_FMT,
                             max_tokens,
