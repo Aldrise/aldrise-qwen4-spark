@@ -224,21 +224,42 @@ struct Q4ElasticVmmKv {
             const size_t p_hi = std::min(slice_end / gran,          // pages wholly inside the slice
                                          (used_end + gran - 1) / gran);
             for (size_t p = p_lo; p < p_hi && p < n_pages; ++p) {
-                const CUdeviceptr off = static_cast<CUdeviceptr>(p * gran);
-                if (mapped_k[p]) {
-                    cuMemUnmap(va_k + off, gran);
-                    cuMemRelease(h_k[p]);
-                    h_k[p] = 0; mapped_k[p] = 0; freed += gran;
-                }
-                if (mapped_v[p]) {
-                    cuMemUnmap(va_v + off, gran);
-                    cuMemRelease(h_v[p]);
-                    h_v[p] = 0; mapped_v[p] = 0; freed += gran;
-                }
+                freed += release_page(va_k, h_k, mapped_k, p, "K");
+                freed += release_page(va_v, h_v, mapped_v, p, "V");
             }
         }
         mapped_pos[static_cast<size_t>(slot_id)] = keep_pos;
         return freed;
+    }
+
+    // One page of trim_slot.  Returns the bytes given back.  A page whose
+    // unmap fails stays mapped with its handle (still backed, so a later
+    // growth skips it instead of mapping over it; destroy() unmaps it) and is
+    // zeroed like a fresh page, on the same stream as map_page.  A handle
+    // whose release fails after the unmap is leaked, not counted.
+    size_t release_page(CUdeviceptr base, std::vector<CUmemGenericAllocationHandle>& handles,
+                        std::vector<uint8_t>& mapped, size_t p, const char* tag) {
+        if (!mapped[p]) return 0;
+        const CUdeviceptr va = base + static_cast<CUdeviceptr>(p * gran);
+        CUresult r = cuMemUnmap(va, gran);
+        if (r != CUDA_SUCCESS) {
+            std::fprintf(stderr, "[q4_vmm] %s page %zu stays mapped: ", tag, p);
+            log_cu("cuMemUnmap", r);
+            r = zero_stream ? cuMemsetD8Async(va, 0, gran, reinterpret_cast<CUstream>(zero_stream))
+                            : cuMemsetD8(va, 0, gran);
+            if (r != CUDA_SUCCESS) log_cu("cuMemsetD8(kept page)", r);
+            return 0;
+        }
+        mapped[p] = 0;
+        const CUmemGenericAllocationHandle h = handles[p];
+        handles[p] = 0;
+        r = cuMemRelease(h);
+        if (r != CUDA_SUCCESS) {
+            std::fprintf(stderr, "[q4_vmm] %s page %zu unmapped, handle leaked: ", tag, p);
+            log_cu("cuMemRelease", r);
+            return 0;
+        }
+        return gran;
     }
 
     void* k_ptr() const { return reinterpret_cast<void*>(va_k); }
