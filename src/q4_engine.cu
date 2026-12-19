@@ -21110,8 +21110,14 @@ struct KvReclaimer {
         if (P <= 16384) return false;
         read_mark_file();
         if (min_avail_mb <= 0) return false;
-        // A cached prefix this prompt continues counts as mapped: the restore
-        // moves it, and the slot it leaves gives its pages back in tier 1.
+        // The need is everything past what this slot already holds.  A prefix
+        // restore does not shrink it; it maps its part in one go, before the
+        // first chunk check: the D2D copy of the cached prefix from the slot
+        // that holds it (that slot keeps its pages: it may be running, and an
+        // idle one gives them back only in tier 1), the H2D copy from the host
+        // archive, a disk snapshot.  So the whole rest is checked here, the
+        // restore included.  reuse only marks a prompt that continues the
+        // cached prefix, which spare_prefix keeps.
         int reuse = 0;
         if (end_pos == 0 && eng.prefix_cache.enabled && eng.prefix_cache.active_salt_tag == sl.cache_salt) {
             const auto& ct = eng.prefix_cache.cached_tokens;
@@ -21123,8 +21129,7 @@ struct KvReclaimer {
         }
         const bool spare_prefix = reuse > 0 && eng.prefix_cache.active_slot_id != self;
         auto need_mib = [&]() {
-            const int have = std::max(eng.vmm_kv.mapped_tokens(self), reuse);
-            return static_cast<double>(std::max(0, P - have)) * tok_mib;
+            return static_cast<double>(std::max(0, P - eng.vmm_kv.mapped_tokens(self))) * tok_mib;
         };
         long avail = mem_available_mb();
         if (avail < 0 || static_cast<double>(avail) - need_mib() >= static_cast<double>(min_avail_mb)) return false;
