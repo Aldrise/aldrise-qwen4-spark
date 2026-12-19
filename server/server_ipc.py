@@ -29,8 +29,9 @@ import urllib.request
 import uuid
 from typing import Any
 
+import anyio
 from fastapi import Body, FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 from transformers import AutoTokenizer
 import uvicorn
 
@@ -59,8 +60,10 @@ def _audit_ids(prompt, generated, stats):
 # Matches IpcReqHdr in q4_engine.cu:
 # uint32 max_tokens, float temp, float top_p, int32 top_k, uint64 seed, uint32 eos_id, uint32 rsm_mode, uint32 prompt_len, float presence_penalty, uint64 cache_salt, uint32 flags
 REQ_HDR_FMT = "<IffiQIIIfQI"
-TOK_PKT_FMT = "<iff"        # int32 tok_id (-1 = DONE), float prefill_ms, float step_ms
+TOK_PKT_FMT = "<iff"        # int32 tok_id (-1 = DONE, -2 = EVICTED), float prefill_ms, float step_ms
 TOK_PKT_SIZE = struct.calcsize(TOK_PKT_FMT)
+# The engine's KV reclaimer took the request's slot (Q4_KV_RECLAIM_MIN_AVAIL_MB): no stats follow.
+TOK_EVICTED = -2
 # Matches IpcStatsPkt in q4_engine.cu: 6 int32s + 32 accepted_per_pos int32s = 38 int32s (152 bytes)
 STATS_PKT_FMT = "<38i"
 STATS_PKT_SIZE = struct.calcsize(STATS_PKT_FMT)
@@ -79,6 +82,25 @@ def _recv_exact(sock: socket.socket, n: int, cancelled: threading.Event | None =
             raise ConnectionError("IPC socket closed unexpectedly")
         buf.extend(chunk)
     return bytes(buf)
+
+
+class EngineEvicted(Exception):
+    """The engine gave the request's KV memory back: memory ran short and its
+    context was the largest.  Answered with 429 and Retry-After (in a stream:
+    an error event); the retry reads the prompt in full."""
+
+
+class ClientDisconnected(Exception):
+    """The client of a non-streaming request closed its connection: the engine
+    stops generating for it (the IPC socket is shut down) and nothing is sent."""
+
+
+def _client_gone(raw_request: Any) -> bool:
+    """From a sync endpoint's worker thread: has the client disconnected?"""
+    try:
+        return bool(anyio.from_thread.run(raw_request.is_disconnected))
+    except RuntimeError:  # not on an AnyIO worker thread (direct calls, tests)
+        return False
 
 
 class EngineMetrics:
@@ -502,6 +524,40 @@ def create_app(
     image_pad_raw = tok.convert_tokens_to_ids("<|image_pad|>")
     image_pad_id = int(image_pad_raw) if isinstance(image_pad_raw, int) and image_pad_raw >= 0 else 248056
     app = FastAPI(title=f"ALDRISE Engine V8.1 (Qwen4-35B-A3B, max_batch={max_batch})")
+
+    # Sending a prompt to the engine waits until the engine reads it, which can be after another
+    # request's whole prefill.  Q4_IPC_SEND_TIMEOUT_S > 0 bounds that wait; 0 (default) does not.
+    ipc_send_timeout_s = float(os.environ.get("Q4_IPC_SEND_TIMEOUT_S", "0") or "0")
+    ipc_send_timeout_s = ipc_send_timeout_s if ipc_send_timeout_s > 0 else None
+
+    # KV reclaim (engine Q4_KV_RECLAIM_MIN_AVAIL_MB): a request whose slot the engine took gets
+    # 429 + Retry-After, the answer OpenAI- and Anthropic-style clients back off and retry on;
+    # inside a stream, whose 200 is already out, an error event in the same shape.
+    evict_retry_after_s = max(1, int(os.environ.get("Q4_EVICT_RETRY_AFTER_S", "5") or "5"))
+    evict_msg = ("Memory ran short and this request held the largest context, so the engine gave its "
+                 "KV memory back. Retry after the Retry-After delay; the prompt will be read in full.")
+
+    def _evict_body(anthropic: bool) -> dict[str, Any]:
+        if anthropic:
+            return {"type": "error", "error": {"type": "rate_limit_error", "message": evict_msg}}
+        return {"error": {"message": evict_msg, "type": "rate_limit_error", "param": None, "code": "server_busy"}}
+
+    @app.exception_handler(EngineEvicted)
+    async def _evicted_handler(request: Request, exc: EngineEvicted):
+        return JSONResponse(_evict_body(request.url.path.startswith("/v1/messages")), status_code=429,
+                            headers={"Retry-After": str(evict_retry_after_s), "x-should-retry": "true"})
+
+    @app.exception_handler(ClientDisconnected)
+    async def _client_gone_handler(request: Request, exc: ClientDisconnected):
+        return Response(status_code=499)  # the client is gone; nothing reaches it
+
+    async def _evict_frames(frames, anthropic: bool = False):
+        try:
+            async for frm in frames:
+                yield frm
+        except EngineEvicted:
+            body = json.dumps(_evict_body(anthropic))
+            yield (f"event: error\ndata: {body}\n\n" if anthropic else f"data: {body}\n\n")
 
     # Stage 3B: Thread-safe LRU Prefix-Tokenization Cache (< 0.5 ms warm repeat & multi-turn 1M prompts!)
     _LRU_CAP = 128
@@ -1164,7 +1220,9 @@ def create_app(
         flags: int = 0,
         vis_payload: bytes | None = None,
         wake_cb=None,
+        tok_lps: list | None = None,
     ):
+        # tok_lps (IPC flag 16): one (id, logprob) list per generated token, appended before the token is queued.
         q: queue.Queue = queue.Queue()
         cancelled = threading.Event()
         sock_box: list[socket.socket | None] = [None]
@@ -1215,6 +1273,15 @@ def create_app(
                             time.sleep(0.05)
                     sock_box[0] = s
                     try:
+                        # The engine accepts and reads a prompt only between its own steps, and one
+                        # prefill is one step (about 91 s at 1M tokens).  A prompt larger than the
+                        # socket buffer (about 50k tokens) waits in sendall until then, so the 30 s
+                        # of the connect loop must not apply here: the send waits as long as the
+                        # token loop below waits for a first token.  A client that leaves still ends
+                        # it: _abort_ipc_sock shuts the socket down, and a blocked sendall returns.
+                        if cancelled.is_set():
+                            raise ConnectionAbortedError("Client disconnected")
+                        s.settimeout(ipc_send_timeout_s)
                         hdr = struct.pack(
                             REQ_HDR_FMT,
                             max_tokens,
@@ -1263,14 +1330,39 @@ def create_app(
                                     metrics.note_concurrency(cur_act)
                             burst: list[int] = []
                             consumed = 0
-                            for i in range(n_avail):
-                                off = i * TOK_PKT_SIZE
-                                tid, prefill_ms, step_ms = struct.unpack_from(TOK_PKT_FMT, rx_buf, off)
-                                consumed = off + TOK_PKT_SIZE
-                                if tid < 0:
-                                    done_pkt = (prefill_ms, step_ms)
-                                    break
-                                burst.append(tid)
+                            if tok_lps is not None:
+                                # Flag 16: each token packet is followed by uint32 n and n (int32 id, float logprob).
+                                while len(rx_buf) - consumed >= TOK_PKT_SIZE:
+                                    tid, prefill_ms, step_ms = struct.unpack_from(TOK_PKT_FMT, rx_buf, consumed)
+                                    if tid == TOK_EVICTED:
+                                        raise EngineEvicted()
+                                    if tid < 0:
+                                        consumed += TOK_PKT_SIZE
+                                        done_pkt = (prefill_ms, step_ms)
+                                        break
+                                    if len(rx_buf) - consumed < TOK_PKT_SIZE + 4:
+                                        break
+                                    (n_lp,) = struct.unpack_from("<I", rx_buf, consumed + TOK_PKT_SIZE)
+                                    if n_lp > 64:
+                                        raise ConnectionError("IPC token logprob record out of range")
+                                    need = TOK_PKT_SIZE + 4 + 8 * n_lp
+                                    if len(rx_buf) - consumed < need:
+                                        break
+                                    base = consumed + TOK_PKT_SIZE + 4
+                                    tok_lps.append([struct.unpack_from("<if", rx_buf, base + 8 * i) for i in range(n_lp)])
+                                    burst.append(tid)
+                                    consumed += need
+                            else:
+                                for i in range(n_avail):
+                                    off = i * TOK_PKT_SIZE
+                                    tid, prefill_ms, step_ms = struct.unpack_from(TOK_PKT_FMT, rx_buf, off)
+                                    consumed = off + TOK_PKT_SIZE
+                                    if tid == TOK_EVICTED:
+                                        raise EngineEvicted()
+                                    if tid < 0:
+                                        done_pkt = (prefill_ms, step_ms)
+                                        break
+                                    burst.append(tid)
                             del rx_buf[:consumed]
                             if burst and not cancelled.is_set():
                                 _q_put((1, burst))
@@ -1388,16 +1480,33 @@ def create_app(
         cache_salt_u64: int = 0,
         flags: int = 0,
         vis_payload: bytes | None = None,
+        tok_lps: list | None = None,
+        raw_request: Request | None = None,
     ):
         q, abort_fn = _start_ipc_batch_queue(
             prompt_ids, max_tokens, temp, top_p, top_k, seed, rsm_mode,
             priority=priority, yield_ms=yield_ms, presence_penalty=presence_penalty,
             req_eos_id=req_eos_id, cache_salt_u64=cache_salt_u64, flags=flags,
-            vis_payload=vis_payload,
+            vis_payload=vis_payload, tok_lps=tok_lps if (flags & 24) == 24 else None,
         )
+        next_check = time.monotonic()
         try:
             while True:
-                code, payload = q.get()
+                if raw_request is None:
+                    code, payload = q.get()
+                else:
+                    # A non-streaming client that hangs up must stop the engine as a
+                    # streaming one does: asked every 50 ms, whether tokens arrive or not
+                    # (while decoding they arrive faster than that, so an empty queue is no clock).
+                    now = time.monotonic()
+                    if now >= next_check:
+                        next_check = now + 0.05
+                        if _client_gone(raw_request):
+                            raise ClientDisconnected()
+                    try:
+                        code, payload = q.get(timeout=0.05)
+                    except queue.Empty:
+                        continue
                 if code is None:
                     break
                 if code == -2:
@@ -1424,6 +1533,7 @@ def create_app(
         cache_salt_u64: int = 0,
         flags: int = 0,
         vis_payload: bytes | None = None,
+        tok_lps: list | None = None,
     ):
         loop = asyncio.get_running_loop()
         wake_ev = asyncio.Event()
@@ -1439,7 +1549,7 @@ def create_app(
             prompt_ids, max_tokens, temp, top_p, top_k, seed, rsm_mode,
             priority=priority, yield_ms=yield_ms, presence_penalty=presence_penalty,
             req_eos_id=req_eos_id, cache_salt_u64=cache_salt_u64, flags=flags,
-            vis_payload=vis_payload, wake_cb=_wake,
+            vis_payload=vis_payload, wake_cb=_wake, tok_lps=tok_lps if (flags & 24) == 24 else None,
         )
         try:
             while True:
@@ -1487,12 +1597,14 @@ def create_app(
         cache_salt_u64: int = 0,
         flags: int = 0,
         vis_payload: bytes | None = None,
+        tok_lps: list | None = None,
+        raw_request: Request | None = None,
     ):
         for code, payload in stream_ipc_token_batches(
             prompt_ids, max_tokens, temp, top_p, top_k, seed, rsm_mode,
             priority=priority, yield_ms=yield_ms, presence_penalty=presence_penalty,
             req_eos_id=req_eos_id, cache_salt_u64=cache_salt_u64, flags=flags,
-            vis_payload=vis_payload,
+            vis_payload=vis_payload, tok_lps=tok_lps, raw_request=raw_request,
         ):
             if code < 0:
                 yield (-1, payload)
@@ -1762,7 +1874,7 @@ def create_app(
             for tid, st in stream_ipc_tokens(
                 prompt_ids, max_tokens, temp, top_p, top_k, seed, rsm_mode,
                 presence_penalty=presence_penalty, req_eos_id=req_eos,
-                cache_salt_u64=cache_salt_u64, flags=flags,
+                cache_salt_u64=cache_salt_u64, flags=flags, raw_request=raw_request,
             ):
                 if tid < 0:
                     stats = st or {}
@@ -1865,7 +1977,7 @@ def create_app(
                     if matched is not None:
                         break
 
-        return StreamingResponse(sse_gen(), media_type="text/event-stream")
+        return StreamingResponse(_evict_frames(sse_gen()), media_type="text/event-stream")
 
     def _extract_image_src_from_part(p: dict[str, Any]) -> str | None:
         pt = p.get("type")
@@ -2109,8 +2221,8 @@ def create_app(
         raise HTTPException(422, "Generated output failed JSON validation")
 
     def _chat_logprobs(req):
-        # The engine scores the first generated token only (IPC flag 8). Returns how many
-        # alternatives to list, or None when logprobs are off.
+        # The engine scores every generated token (IPC flags 8 and 16) on the row it samples from.
+        # Returns how many alternatives to list, or None when logprobs are off.
         lp, top = req.get("logprobs"), req.get("top_logprobs")
         if lp is not None and not isinstance(lp, bool):
             raise HTTPException(400, "logprobs must be a boolean")
@@ -2128,8 +2240,54 @@ def create_app(
             raise HTTPException(501, "logprobs are not available in this engine configuration (TP=1 with the BF16 lm_head only)")
         def item(tid, lp):
             text = _tok_decode([tid], skip_special_tokens=False)
+            # A non-finite value is null, as q4_http writes it (NaN is not JSON).
+            lp = lp if lp - lp == 0.0 else None
             return {"token": text, "logprob": lp, "bytes": list(text.encode("utf-8"))}
         return [dict(item(*lps[0]), top_logprobs=[item(*e) for e in lps[1:1 + top_n]])]
+
+    def _token_logprob(tid, rec, top_n):
+        # One flag-16 record: entry 0 must be the token that was emitted.
+        if not rec:
+            raise HTTPException(501, "logprobs are not available in this engine configuration (TP=1 with the BF16 lm_head only)")
+        if rec[0][0] != tid:
+            raise HTTPException(500, "engine logprobs do not belong to the emitted token")
+        return _first_token_logprobs({"first_lps": rec}, top_n)[0]
+
+    def _with_token_logprobs(source, tok_lps, top_n, lp_out):
+        # Same protocol as stream_ipc_tokens; lp_out gets one entry per token before the token goes on.
+        for tid, st in source:
+            if tid >= 0:
+                lp_out.append(_token_logprob(tid, tok_lps[len(lp_out)] if len(tok_lps) > len(lp_out) else None, top_n))
+            yield tid, st
+
+    async def _with_token_logprobs_async(source, tok_lps, top_n, lp_out):
+        # Same protocol as stream_ipc_token_batches_async.
+        async for code, payload in source:
+            if code >= 0:
+                for tid in payload:
+                    lp_out.append(_token_logprob(tid, tok_lps[len(lp_out)] if len(tok_lps) > len(lp_out) else None, top_n))
+            yield code, payload
+
+    async def _chat_logprob_frames(source, lp_out):
+        # Each chunk with a choice carries the entries of the tokens received since the previous one;
+        # in order they add up to the list of a non-streamed answer. A failure after the response has
+        # started ends the stream with an error chunk.
+        sent = 0
+        try:
+            async for raw in source:
+                if sent < len(lp_out) and raw.startswith("data: {"):
+                    data = json.loads(raw[5:])
+                    if data.get("choices"):
+                        data["choices"][0]["logprobs"] = {"content": lp_out[sent:]}
+                        sent = len(lp_out)
+                        raw = f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
+                yield raw
+        except EngineEvicted:
+            raise  # _evict_frames answers it in the shape a client retries on
+        except Exception as exc:
+            msg = str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
+            yield f"data: {json.dumps({'error': {'message': msg, 'type': 'server_error'}})}\n\n"
+            yield "data: [DONE]\n\n"
 
     async def _chat_stop_frames(source, stops):
         # Only visible text participates. Preserve native usage and close on disconnect.
@@ -2257,26 +2415,27 @@ def create_app(
         req_yield_ms = 50.0 if title_fast else 0.0
         eff_re = re_raw or str(tpl_kwargs.get("reasoning_effort", "")).strip().lower()
         chat_flags = (2 if (eff_re == "low" or 64 <= max_tokens <= 384) else 0) | (4 if title_fast else 0) | (256 if vis_payload else 0)
+        lp_out: list[dict[str, Any]] = []
+        tok_lps: list | None = None
         if logprobs_top is not None:
-            # Only the first generated token is scored. Refuse requests whose answer it would not cover.
-            if stream:
-                raise HTTPException(501, "logprobs are not supported with stream=true")
-            if max_tokens != 1:
-                raise HTTPException(501, "logprobs cover only the first generated token; set max_tokens to 1")
-            if prompt_ends_with_think:
-                raise HTTPException(501, "logprobs need thinking off (enable_thinking=false); "
-                                         "the first generated token would be reasoning")
-            chat_flags |= 8
+            # Stop strings are cut from the text after generation; the token list would run past them.
+            if stops:
+                raise HTTPException(400, "logprobs are not supported with stop")
+            chat_flags |= 8 | 16
+            tok_lps = []
 
         if not stream:
             gen_ids = []
             stats: dict[str, Any] = {}
-            for tid, st in stream_ipc_tokens(
+            token_source = stream_ipc_tokens(
                 prompt_ids, max_tokens, temp, top_p, top_k, seed, rsm_mode,
                 priority=req_priority, yield_ms=req_yield_ms, presence_penalty=presence_penalty,
                 req_eos_id=req_eos, cache_salt_u64=cache_salt_u64, flags=chat_flags,
-                vis_payload=vis_payload,
-            ):
+                vis_payload=vis_payload, tok_lps=tok_lps, raw_request=raw_request,
+            )
+            if logprobs_top is not None:
+                token_source = _with_token_logprobs(token_source, tok_lps, logprobs_top, lp_out)
+            for tid, st in token_source:
                 if tid < 0:
                     stats = st or {}
                 else:
@@ -2305,7 +2464,7 @@ def create_app(
                 finish_reason = "stop" if (not ignore_eos and gen_ids and gen_ids[-1] in (eos_id, 248044, 248046)) else "length"
             choice: dict[str, Any] = {"index": 0, "message": msg, "finish_reason": finish_reason}
             if logprobs_top is not None:
-                choice["logprobs"] = {"content": _first_token_logprobs(stats, logprobs_top)}
+                choice["logprobs"] = {"content": lp_out}
             return JSONResponse({
                 "id": req_id, "object": "chat.completion", "created": created,
                 "model": req.get("model", served_model_name),
@@ -2369,12 +2528,15 @@ def create_app(
                     frames.extend(tc_streamer.feed_text(piece))
                 return frames
 
-            async for code, payload in stream_ipc_token_batches_async(
+            token_source = stream_ipc_token_batches_async(
                 raw_request, prompt_ids, max_tokens, temp, top_p, top_k, seed, rsm_mode,
                 priority=req_priority, yield_ms=req_yield_ms, presence_penalty=presence_penalty,
                 req_eos_id=req_eos, cache_salt_u64=cache_salt_u64, flags=chat_flags,
-                vis_payload=vis_payload,
-            ):
+                vis_payload=vis_payload, tok_lps=tok_lps,
+            )
+            if logprobs_top is not None:
+                token_source = _with_token_logprobs_async(token_source, tok_lps, logprobs_top, lp_out)
+            async for code, payload in token_source:
                 if code < 0:
                     for frm in _flush_utf8_buf(force=True):
                         yield frm
@@ -2496,7 +2658,10 @@ def create_app(
                     yield frm
 
         frames = sse_gen()
-        return StreamingResponse(_chat_stop_frames(frames, stops) if stops else frames, media_type="text/event-stream")
+        if logprobs_top is not None:
+            frames = _chat_logprob_frames(frames, lp_out)
+        return StreamingResponse(_evict_frames(_chat_stop_frames(frames, stops) if stops else frames),
+                                 media_type="text/event-stream")
 
     # =========================================================================
     # Wave A6: Native Anthropic Messages API (/v1/messages & /v1/messages/count_tokens)
@@ -2715,7 +2880,7 @@ def create_app(
                 prompt_ids, max_tokens, temp, top_p, top_k, seed, rsm_mode,
                 priority=req_priority, yield_ms=req_yield_ms, presence_penalty=presence_penalty,
                 req_eos_id=eos_id, cache_salt_u64=cache_salt_u64, flags=chat_flags,
-                vis_payload=vis_payload,
+                vis_payload=vis_payload, raw_request=raw_request,
             ):
                 if tid < 0:
                     stats = st or {}
@@ -3035,7 +3200,7 @@ def create_app(
                 for frm in _flush_tc():
                     yield frm
 
-        return StreamingResponse(anthropic_sse_gen(), media_type="text/event-stream")
+        return StreamingResponse(_evict_frames(anthropic_sse_gen(), anthropic=True), media_type="text/event-stream")
 
     # Test/debug hooks (used by tests/test_server_ipc_fast.py) without touching the live server.
     app.state.tok = tok

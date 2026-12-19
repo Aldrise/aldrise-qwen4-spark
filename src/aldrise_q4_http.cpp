@@ -2329,6 +2329,8 @@ struct IpcStats {
     std::vector<float> prompt_lps;
     bool has_first_lps = false;
     std::vector<FirstTokLogprob> first_lps;
+    // IPC flag 16: one record per generated token, appended before the token is passed on.
+    std::vector<std::vector<FirstTokLogprob>> tok_lps;
 };
 
 struct IpcParams {
@@ -2477,6 +2479,8 @@ static bool ipc_generate(const std::string& sock_path,
     bool done = false;
     float end_prefill = 0.0f, end_step = 0.0f;
     std::vector<int32_t> burst;
+    // The engine sends records only when flags 8 and 16 are both set.
+    const bool tok_lp_records = (params.flags & 24u) == 24u;
     while (!done) {
         if (!need_bytes(12)) return false;
         const unsigned char* p = reinterpret_cast<const unsigned char*>(rx.data());
@@ -2494,6 +2498,33 @@ static bool ipc_generate(const std::string& sock_path,
         }
         burst.clear();
         burst.push_back(tok);
+        if (tok_lp_records) {
+            // Flag 16: uint32 n, then n (int32 id, float logprob) for this token; one token per burst.
+            if (!need_bytes(4)) return false;
+            uint32_t n_lp = 0;
+            std::memcpy(&n_lp, rx.data(), 4);
+            rx.erase(0, 4);
+            if (n_lp > 64) { err = "IPC token logprob record out of range"; abort_now(); return false; }
+            if (n_lp > 0 && !need_bytes((size_t)n_lp * 8)) return false;
+            std::vector<FirstTokLogprob> rec(n_lp);
+            for (uint32_t i = 0; i < n_lp; ++i) {
+                std::memcpy(&rec[i].id, rx.data() + (size_t)i * 8, 4);
+                std::memcpy(&rec[i].logprob, rx.data() + (size_t)i * 8 + 4, 4);
+            }
+            if (n_lp > 0) rx.erase(0, (size_t)n_lp * 8);
+            stats.tok_lps.push_back(std::move(rec));
+            if (!token_cb(burst)) {
+                err = "client write failed";
+                abort_now();
+                return false;
+            }
+            if (abort_client()) {
+                err = "client disconnected";
+                abort_now();
+                return false;
+            }
+            continue;
+        }
         // Consume any additional token packets already buffered in rx.
         while (rx.size() >= 12) {
             const unsigned char* q = reinterpret_cast<const unsigned char*>(rx.data());
@@ -2572,6 +2603,50 @@ static bool ipc_generate(const std::string& sock_path,
     ::shutdown(fd, SHUT_RDWR);
     ::close(fd);
     return true;
+}
+
+// OpenAI chat logprob entries for lps[from, lps.size()): {token, logprob, bytes, top_logprobs}.
+static std::string chat_logprob_items(const Qwen4Tokenizer& tok,
+                                      const std::vector<std::vector<FirstTokLogprob>>& lps,
+                                      size_t from, int top_n) {
+    auto item = [&](const FirstTokLogprob& e) {
+        std::string t_txt = tok.decode({e.id}, false);
+        char fbuf[64];
+        if (!std::isfinite((double)e.logprob)) std::snprintf(fbuf, sizeof(fbuf), "null");
+        else std::snprintf(fbuf, sizeof(fbuf), "%.8g", (double)e.logprob);
+        std::string js = "{\"token\":\"" + json_escape(t_txt) + "\",\"logprob\":" + fbuf + ",\"bytes\":[";
+        for (size_t bi = 0; bi < t_txt.size(); ++bi) {
+            if (bi) js.push_back(',');
+            js += std::to_string((int)(unsigned char)t_txt[bi]);
+        }
+        js.push_back(']');
+        return js;
+    };
+    std::string out;
+    for (size_t k = from; k < lps.size(); ++k) {
+        const auto& l = lps[k];
+        if (k > from) out.push_back(',');
+        out += item(l[0]) + ",\"top_logprobs\":[";
+        size_t lim = std::min<size_t>(l.size(), 1 + (size_t)top_n);
+        for (size_t i = 1; i < lim; ++i) {
+            if (i > 1) out.push_back(',');
+            out += item(l[i]) + "}";
+        }
+        out += "]}";
+    }
+    return out;
+}
+
+// Checks the flag-16 records against the tokens: "" when every token has a record whose entry 0
+// is that token, otherwise the reason.
+static std::string check_token_logprobs(const std::vector<int32_t>& gen_ids,
+                                        const std::vector<std::vector<FirstTokLogprob>>& lps) {
+    if (lps.size() != gen_ids.size()) return "logprobs are not available in this engine configuration (TP=1 with the BF16 lm_head only)";
+    for (size_t k = 0; k < lps.size(); ++k) {
+        if (lps[k].empty()) return "logprobs are not available in this engine configuration (TP=1 with the BF16 lm_head only)";
+        if (lps[k][0].id != gen_ids[k]) return "engine logprobs do not belong to the emitted token";
+    }
+    return "";
 }
 
 // ============================================================================
@@ -3830,24 +3905,8 @@ static void handle_chat_completions(ServerState& st, int cfd, const HttpRequest&
     uint32_t chat_flags = 0;
     if (eff_re == "low" || (max_tokens >= 64 && max_tokens <= 384)) chat_flags |= 2u;
     if (title_fast) chat_flags |= 4u;
-    if (logprobs_top >= 0) {
-        if (stream) {
-            send_json(cfd, 501, "Not Implemented",
-                      make_error_body("logprobs are not supported with stream=true", "server_error"));
-            return;
-        }
-        if (raw_max_tokens != 1) {
-            send_json(cfd, 501, "Not Implemented",
-                      make_error_body("logprobs cover only the first generated token; set max_tokens to 1", "server_error"));
-            return;
-        }
-        if (prompt_ends_with_think) {
-            send_json(cfd, 501, "Not Implemented",
-                      make_error_body("logprobs need thinking off (enable_thinking=false); the first generated token would be reasoning", "server_error"));
-            return;
-        }
-        chat_flags |= 8u;
-    }
+    // Flags 8 and 16: the engine scores every generated token on the row it samples from.
+    if (logprobs_top >= 0) chat_flags |= 8u | 16u;
     std::string model = root.str_or("model", st.served_model_name);
 
     IpcParams ip;
@@ -3874,12 +3933,28 @@ static void handle_chat_completions(ServerState& st, int cfd, const HttpRequest&
         bool saw_batch = active_now >= 2;
         stats.wait_ms = wait_ms;
         std::string ierr;
+        std::string lp_stop;
         bool ok = ipc_generate(st.sock_path, prompt_ids, ip, -1,
             [&](const std::vector<int32_t>& burst) {
                 gen_ids.insert(gen_ids.end(), burst.begin(), burst.end());
+                if (logprobs_top >= 0) {
+                    // Stop at the first token without its record instead of generating the rest.
+                    const size_t k = gen_ids.size() - 1;
+                    if (k >= stats.tok_lps.size() || stats.tok_lps[k].empty())
+                        lp_stop = "logprobs are not available in this engine configuration (TP=1 with the BF16 lm_head only)";
+                    else if (stats.tok_lps[k][0].id != gen_ids[k])
+                        lp_stop = "engine logprobs do not belong to the emitted token";
+                    if (!lp_stop.empty()) return false;
+                }
                 return true;
             }, stats, ierr);
         st.slots.release();
+        if (!ok && !lp_stop.empty()) {
+            const bool mismatch = lp_stop.rfind("engine", 0) == 0;
+            send_json(cfd, mismatch ? 500 : 501, mismatch ? "Internal Server Error" : "Not Implemented",
+                      make_error_body(lp_stop, "server_error"));
+            return;
+        }
         if (!ok) {
             send_json(cfd, 502, "Bad Gateway", make_error_body(ierr, "server_error"));
             return;
@@ -3907,33 +3982,14 @@ static void handle_chat_completions(ServerState& st, int cfd, const HttpRequest&
 
         std::string first_lp_json;
         if (logprobs_top >= 0) {
-            if (stats.first_lps.empty()) {
-                send_json(cfd, 501, "Not Implemented",
-                          make_error_body("logprobs are not available in this engine configuration (TP=1 with the BF16 lm_head only)", "server_error"));
+            std::string why = check_token_logprobs(gen_ids, stats.tok_lps);
+            if (!why.empty()) {
+                const bool mismatch = why.rfind("engine", 0) == 0;
+                send_json(cfd, mismatch ? 500 : 501, mismatch ? "Internal Server Error" : "Not Implemented",
+                          make_error_body(why, "server_error"));
                 return;
             }
-            auto fmt_lp_item = [&](const FirstTokLogprob& e, bool with_top, const std::string& top_arr) {
-                std::string t_txt = st.tok.decode({e.id}, false);
-                char fbuf[64];
-                if (!std::isfinite((double)e.logprob)) std::snprintf(fbuf, sizeof(fbuf), "null");
-                else std::snprintf(fbuf, sizeof(fbuf), "%.8g", (double)e.logprob);
-                std::string js = "{\"token\":\"" + json_escape(t_txt) + "\",\"logprob\":" + fbuf + ",\"bytes\":[";
-                for (size_t bi = 0; bi < t_txt.size(); ++bi) {
-                    if (bi) js.push_back(',');
-                    append_int32_fast(js, (int32_t)(unsigned char)t_txt[bi]);
-                }
-                js.push_back(']');
-                if (with_top) js += ",\"top_logprobs\":[" + top_arr + "]";
-                js.push_back('}');
-                return js;
-            };
-            std::string top_arr;
-            size_t lim = std::min<size_t>(stats.first_lps.size(), 1 + (size_t)logprobs_top);
-            for (size_t i = 1; i < lim; ++i) {
-                if (i > 1) top_arr.push_back(',');
-                top_arr += fmt_lp_item(stats.first_lps[i], false, "");
-            }
-            first_lp_json = ",\"logprobs\":{\"content\":[" + fmt_lp_item(stats.first_lps[0], true, top_arr) + "]}";
+            first_lp_json = ",\"logprobs\":{\"content\":[" + chat_logprob_items(st.tok, stats.tok_lps, 0, logprobs_top) + "]}";
         }
 
         std::string body;
@@ -3979,12 +4035,21 @@ static void handle_chat_completions(ServerState& st, int cfd, const HttpRequest&
         if (!send_all_fd(cfd, frame)) { client_ok = false; return false; }
         return true;
     };
+    // With logprobs, each chunk carries the entries of the tokens received since the previous chunk.
+    std::vector<std::vector<FirstTokLogprob>> lps;
+    size_t lp_sent = 0;
+    auto lp_field = [&]() -> std::string {
+        if (logprobs_top < 0 || lp_sent >= lps.size()) return "";
+        std::string f = ",\"logprobs\":{\"content\":[" + chat_logprob_items(st.tok, lps, lp_sent, logprobs_top) + "]}";
+        lp_sent = lps.size();
+        return f;
+    };
     auto send_delta = [&](const std::string& text, bool think_phase) -> bool {
         std::string chunk = "{\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
                             std::to_string(created) + ",\"model\":\"" + json_escape(model) + "\",\"choices\":[{\"index\":0,\"delta\":{";
         if (think_phase) chunk += "\"reasoning_content\":\"" + json_escape(text) + "\"";
         else chunk += "\"content\":\"" + json_escape(text) + "\"";
-        chunk += "},\"finish_reason\":null}]}";
+        chunk += "}" + lp_field() + ",\"finish_reason\":null}]}";
         return send_frame(chunk);
     };
     std::function<bool(bool)> flush_utf8 = [&](bool force) -> bool {
@@ -4019,9 +4084,22 @@ static void handle_chat_completions(ServerState& st, int cfd, const HttpRequest&
     IpcStats stats;
     stats.wait_ms = wait_ms;
     std::string ierr;
+    std::string lp_bad;
     bool ok = ipc_generate(st.sock_path, prompt_ids, ip, cfd,
         [&](const std::vector<int32_t>& burst) -> bool {
             for (int32_t tid : burst) {
+                if (logprobs_top >= 0) {
+                    // The record for this token was appended to stats.tok_lps before the burst.
+                    const size_t k = gen_ids.size();
+                    if (k >= stats.tok_lps.size() || stats.tok_lps[k].empty()) {
+                        if (lp_bad.empty()) lp_bad = "logprobs are not available in this engine configuration (TP=1 with the BF16 lm_head only)";
+                    } else if (stats.tok_lps[k][0].id != tid) {
+                        if (lp_bad.empty()) lp_bad = "engine logprobs do not belong to the emitted token";
+                    } else if (lp_bad.empty()) {
+                        lps.push_back(stats.tok_lps[k]);
+                    }
+                    if (!lp_bad.empty()) return false;
+                }
                 gen_ids.push_back(tid);
                 if (tid == st.tok.id_think_start) {
                     if (!flush_utf8(true)) return false;
@@ -4041,6 +4119,10 @@ static void handle_chat_completions(ServerState& st, int cfd, const HttpRequest&
     st.slots.release();
     if (!ok || !client_ok) {
         // Client disconnected or IPC error; nothing more can be sent.
+        if (logprobs_top >= 0 && client_ok) {
+            send_frame("{\"error\":{\"message\":\"" + json_escape(lp_bad.empty() ? ierr : lp_bad) + "\",\"type\":\"server_error\"}}");
+            send_all_fd(cfd, "data: [DONE]\n\n");
+        }
         return;
     }
     stats.saw_batch = saw_batch;
@@ -4058,7 +4140,7 @@ static void handle_chat_completions(ServerState& st, int cfd, const HttpRequest&
 
     std::string fin_chunk = "{\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
                             std::to_string(created) + ",\"model\":\"" + json_escape(model) +
-                            "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" + finish_reason + "\"}]}";
+                            "\",\"choices\":[{\"index\":0,\"delta\":{}" + lp_field() + ",\"finish_reason\":\"" + finish_reason + "\"}]}";
     send_frame(fin_chunk);
     std::string usage_chunk = "{\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
                               std::to_string(created) + ",\"model\":\"" + json_escape(model) + "\",\"choices\":[],\"usage\":" +
