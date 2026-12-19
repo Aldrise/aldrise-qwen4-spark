@@ -17001,6 +17001,15 @@ struct Q4Engine {
                            std::vector<BatchStreamSlot*>* interleave) = nullptr;
     void* kv_pressure_ctx = nullptr;
 
+    // Requests beside a long prefill (run_ipc_server_batched, TP=1).  A
+    // prefill is one call that reads its whole prompt (about 91 s at 1M
+    // tokens), and the IPC loop finished the requests that ended beside it
+    // only when that call returned.  After each decode step between two
+    // chunks the IPC server is called back and finishes them at once.
+    void (*beside_prefill_fn)(void* ctx, BatchStreamSlot& sl,
+                              std::vector<BatchStreamSlot*>& interleave) = nullptr;
+    void* beside_prefill_ctx = nullptr;
+
     // A prefill the KV reclaimer ended.  Nothing of it is kept: the cached
     // prefix it was building is dropped with it, so the next turn of this
     // conversation reads its prompt in full.  A prompt refused before its
@@ -17508,6 +17517,7 @@ struct Q4Engine {
                      (decode_interleave && !decode_interleave->empty())))
             throw std::runtime_error("tau calibration requires idle TP1 IPC with --no-prefix-cache");
         astra::Calibration<Q4Plan::NUM_LAYERS> calibration(probe);
+        const bool beside = beside_prefill_fn != nullptr && decode_interleave != nullptr;
         if (probe) {
             ENG_CUDA_CHECK(cudaMalloc(&tau_counts,2*Q4Plan::NUM_LAYERS*sizeof(int)));
             ENG_CUDA_CHECK(cudaMemsetAsync(tau_counts,0,2*Q4Plan::NUM_LAYERS*sizeof(int),stream));
@@ -17750,6 +17760,8 @@ struct Q4Engine {
                     std::remove_if(decode_interleave->begin(), decode_interleave->end(),
                                    [](const BatchStreamSlot* s) { return s->finished; }),
                     decode_interleave->end());
+                // What ended in this step gets its end now, not after this prefill.
+                if (beside) beside_prefill_fn(beside_prefill_ctx, sl, *decode_interleave);
             }
         }
         if (sl.has_vision) {
@@ -21357,6 +21369,27 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path, 
         return sl;
     };
 
+    // Between two chunks of a prefill (Q4Engine::beside_prefill_fn, TP=1): a
+    // request that ended beside it gets its end now, not after the prefill.
+    // Only TP=1: whether a client is gone is known on the master alone.
+    auto beside_prefill = [&](Q4Engine::BatchStreamSlot& self,
+                              std::vector<Q4Engine::BatchStreamSlot*>& interleave) {
+        for (int s = 0; s < eng.max_batch; ++s) {
+            auto& o = slots[s];
+            if (s == self.slot_id || !o.active || !(o.finished || sctx[s].disconnected)) continue;
+            interleave.erase(std::remove(interleave.begin(), interleave.end(), &o), interleave.end());
+            finish_slot(s);
+        }
+    };
+    using BesidePrefill = decltype(beside_prefill);
+    if (eng.tp_size == 1 && eng.max_batch > 1) {
+        eng.beside_prefill_fn = [](void* ctx, Q4Engine::BatchStreamSlot& self,
+                                   std::vector<Q4Engine::BatchStreamSlot*>& interleave) {
+            (*static_cast<BesidePrefill*>(ctx))(self, interleave);
+        };
+        eng.beside_prefill_ctx = &beside_prefill;
+    }
+
     int deferred_utility_fd = -1;
     IpcReqHdr deferred_hdr{};
     while (true) {
@@ -21556,7 +21589,6 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path, 
             for (int s = 0; s < eng.max_batch; ++s) {
                 if (s != free_s && slots[s].active && (slots[s].finished || sctx[s].disconnected)) {
                     finish_slot(s);
-                    n_active = std::max(0, n_active - 1);
                 }
             }
             int32_t disc = sctx[free_s].disconnected ? 1 : 0;
@@ -21564,9 +21596,10 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path, 
             sctx[free_s].disconnected = (disc != 0);
             if (sl.finished || sctx[free_s].disconnected) {
                 finish_slot(free_s);
-            } else {
-                n_active++;
             }
+            // Counted again: requests may have ended beside the prefill.
+            n_active = 0;
+            for (int s = 0; s < eng.max_batch; ++s) if (slots[s].active) n_active++;
         }
         flush_pending_short_pf();
 
