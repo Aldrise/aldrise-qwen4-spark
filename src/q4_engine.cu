@@ -21325,6 +21325,38 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path, 
         sl.cb_ctx = nullptr;
     };
 
+    // Slot s takes a request: stream context and the fields of its header.
+    // The caller moves the prompt (and any image data) in.
+    auto start_slot = [&](int s, int cfd, const IpcReqHdr& hdr) -> Q4Engine::BatchStreamSlot& {
+        SamplingParams sp = default_sp;
+        sp.temperature = hdr.temp;
+        sp.top_p = hdr.top_p;
+        sp.top_k = hdr.top_k;
+        sp.seed = hdr.seed;
+        sp.rsm = eng.rsm_force_block ? RsmMode::BLOCK : ((hdr.rsm_mode == 1) ? RsmMode::STANDARD : RsmMode::BLOCK);
+        sp.presence_penalty = hdr.presence_penalty;
+
+        sctx[s] = IpcStreamCtx{cfd, std::chrono::steady_clock::now(), true, 0.0f, false};
+        auto& sl = slots[s];
+        sl.active = true;
+        eng.slot_busy[s] = true;
+        sl.finished = false;
+        sl.cb = is_master ? ipc_token_cb : nullptr;
+        sl.cb_ctx = is_master ? &sctx[s] : nullptr;
+        sl.sp = sp;
+        sl.max_tokens = static_cast<int>(hdr.max_tokens);
+        sl.eos_id = static_cast<int>(hdr.eos_id);
+        sl.cache_salt = hdr.cache_salt;
+        sl.want_prompt_logprobs = ((hdr.flags & 1u) != 0u);
+        sl.want_first_logprobs  = ((hdr.flags & 8u) != 0u);
+        sl.want_think_cap_50pct = ((hdr.flags & 2u) != 0u);
+        sl.utility_no_clobber   = ((hdr.flags & 4u) != 0u);
+        // Flag 16 requires flag 8, which scores the first token in the prefill.
+        sl.want_tok_logprobs    = ((hdr.flags & 16u) != 0u) && sl.want_first_logprobs;
+        sl.lp_cb = (is_master && sl.want_tok_logprobs) ? ipc_tok_lp_cb : nullptr;
+        return sl;
+    };
+
     int deferred_utility_fd = -1;
     IpcReqHdr deferred_hdr{};
     while (true) {
@@ -21493,21 +21525,7 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path, 
 
             if (free_s < 0) break;
 
-            SamplingParams sp = default_sp;
-            sp.temperature = hdr.temp;
-            sp.top_p = hdr.top_p;
-            sp.top_k = hdr.top_k;
-            sp.seed = hdr.seed;
-            sp.rsm = eng.rsm_force_block ? RsmMode::BLOCK : ((hdr.rsm_mode == 1) ? RsmMode::STANDARD : RsmMode::BLOCK);
-            sp.presence_penalty = hdr.presence_penalty;
-
-            sctx[free_s] = IpcStreamCtx{cfd, std::chrono::steady_clock::now(), true, 0.0f, false};
-            auto& sl = slots[free_s];
-            sl.active = true;
-            eng.slot_busy[free_s] = true;
-            sl.finished = false;
-            sl.cb = is_master ? ipc_token_cb : nullptr;
-            sl.cb_ctx = is_master ? &sctx[free_s] : nullptr;
+            auto& sl = start_slot(free_s, cfd, hdr);
             sl.prompt_ids = std::move(pids);
             sl.cache_key_ids = std::move(req_cache_ids);
             sl.has_vision = req_has_vision;
@@ -21515,17 +21533,6 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path, 
             sl.mrope_pos3 = std::move(req_mrope_pos3);
             sl.vis_spans = std::move(req_vis_spans);
             sl.vis_embeds_bf16 = std::move(req_vis_embeds);
-            sl.sp = sp;
-            sl.max_tokens = static_cast<int>(hdr.max_tokens);
-            sl.eos_id = static_cast<int>(hdr.eos_id);
-            sl.cache_salt = hdr.cache_salt;
-            sl.want_prompt_logprobs = ((hdr.flags & 1u) != 0u);
-            sl.want_first_logprobs  = ((hdr.flags & 8u) != 0u);
-            sl.want_think_cap_50pct = ((hdr.flags & 2u) != 0u);
-            sl.utility_no_clobber   = ((hdr.flags & 4u) != 0u);
-            // Flag 16 requires flag 8, which scores the first token in the prefill.
-            sl.want_tok_logprobs    = ((hdr.flags & 16u) != 0u) && sl.want_first_logprobs;
-            sl.lp_cb = (is_master && sl.want_tok_logprobs) ? ipc_tok_lp_cb : nullptr;
 
             const int P_cur = static_cast<int>(sl.prompt_ids.size());
             const bool can_coalesce_short = (eng.tp_size == 1 && !eng.fixed_tree_ipc() && s_ragged_short_pf > 0 && eng.max_batch > 1 &&
