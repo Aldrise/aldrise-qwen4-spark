@@ -262,6 +262,10 @@ struct Q4ElasticVmmKv {
         return gran;
     }
 
+    // Unmap a slot's pages beyond the 16K floor that ensure_slot_pos_mapped() always keeps.
+    // Delegates to trim_slot(slot_id, 0) so callers inherit boundary clamping and cuMem error safety.
+    size_t release_slot(int slot_id) { return trim_slot(slot_id, 0); }
+
     void* k_ptr() const { return reinterpret_cast<void*>(va_k); }
     void* v_ptr() const { return reinterpret_cast<void*>(va_v); }
 

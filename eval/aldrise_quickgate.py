@@ -14,12 +14,14 @@ Covers 8 universal production failure modes in ~40-60 seconds:
   G6. Long-Context Boundary Needles (16K / 68K / 135K crossing uint16 65,536 & 131,072 + large payload)
   G7. 8 Executable Intelligence Canaries (Python, JS [node/gjs], C++20 [g++], math, strict JSON, constraints)
   G8. Concurrency & Mid-Stream Abort Resilience (client disconnect / Stop button -> zero deadlock/leak)
+  G9. Multi-Conversation Prefix-Cache Retention (N concurrent conversations stay warm across turns)
 
 Usage:
   python3 aldrise_quickgate.py --url http://127.0.0.1:8014
   python3 aldrise_quickgate.py --url http://127.0.0.1:8014 --out results/qg_qwen4_tp4.json
   python3 aldrise_quickgate.py --url http://127.0.0.1:8014 --diff results/qg_qwen4_tp4.json
   python3 aldrise_quickgate.py --url http://127.0.0.1:8014 --quick   # skips 135K needle (~20s)
+  python3 aldrise_quickgate.py --url http://127.0.0.1:8014 --only G9 --g9-convs 8 --g9-tokens 258000
 """
 
 from __future__ import annotations
@@ -30,6 +32,7 @@ import concurrent.futures
 import http.client
 import json
 import os
+import random
 import re
 import shutil
 import socket
@@ -1119,6 +1122,108 @@ def gate_8_abort_concurrency(base_url: str, model: str, api_key: str | None) -> 
 
 
 # ============================================================================
+# GATE 9: Multi-Conversation Prefix-Cache Retention
+# ============================================================================
+
+_G9_WORDS = ("alpha bravo cedar delta ember falcon granite harbor iris juniper kestrel lumen meadow "
+             "nickel orchid pewter quartz raven sable tundra umber violet willow xenon yarrow zephyr").split()
+
+
+def _g9_conversation(conv: int, approx_tokens: int) -> tuple[str, str, str]:
+    """Deterministic ledger with one code near the start and one near the end."""
+    rng = random.Random(1000 + conv)
+    head = f"{rng.randint(1000, 9999)}"
+    tail = f"{rng.randint(1000, 9999)}"
+    lines = [f"Ledger for conversation {conv}. OPENING_CODE={head}."]
+    for i in range(max(1, approx_tokens // 21)):  # ~21 tokens per row on the Qwen4 tokenizer
+        lines.append(f"Row {conv}-{i}: {rng.choice(_G9_WORDS)} {rng.choice(_G9_WORDS)} "
+                     f"{rng.randint(1000, 99999)} {rng.choice(_G9_WORDS)}.")
+    lines.append(f"CLOSING_CODE={tail}.")
+    return "\n".join(lines), head, tail
+
+
+def gate_9_multi_conversation_cache(base_url: str, model: str, api_key: str | None,
+                                    n_convs: int, approx_tokens: int) -> GateResult:
+    """N conversations run at once, then continue. Every follow-up must reuse its own prefix.
+
+    Turn 1 sends all N together (batched decode, so slots finish while others are busy). Turn 2
+    continues them one at a time, the worst case for LRU. Turn 3 continues them all at once
+    (batched hits). Each follow-up must reuse at least half of the previous prompt and answer with
+    its own conversation's code, which also catches a restore from the wrong entry.
+    A hit resumes from a snapshot at or before the point where the new prompt diverges from the
+    archived one (inside the previous assistant turn, as the template re-renders it), so it reuses
+    most but not all of the previous prompt; a miss reuses none. Thinking is off to keep it fast.
+    Size the archive (Q4_ARCHIVE_MAX_MB) for N x approx_tokens before raising the defaults.
+    """
+    t0 = time.perf_counter()
+    convs = []
+    for c in range(n_convs):
+        text, head, tail = _g9_conversation(c, approx_tokens)
+        convs.append({"msgs": [{"role": "user", "content": text + "\nRead the ledger, then reply with ONLY the word OK."}],
+                      "head": head, "tail": tail})
+    timeout = max(180, approx_tokens // 1000 * n_convs * 2)
+    salt = f"quickgate-g9-{time.time_ns()}"  # isolate this run from entries left by earlier runs
+
+    def run(c: int) -> ChatResult:
+        return chat_call(base_url, model, convs[c]["msgs"], api_key=api_key, temperature=0.0,
+                         max_tokens=64, stream=True, timeout=timeout,
+                         extra={"reasoning_effort": "none", "cache_salt": salt})
+
+    def run_all() -> list[ChatResult]:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=n_convs) as ex:
+            return list(ex.map(run, range(n_convs)))
+
+    details: list[str] = []
+    r1 = run_all()
+    if not all(r.ok for r in r1):
+        bad = next(r for r in r1 if not r.ok)
+        return GateResult("G9", "Multi-Conversation Cache", "FAIL", time.perf_counter() - t0,
+                          f"T1 error: {bad.error}")
+
+    def advance(c: int, prev: ChatResult, question: str) -> None:
+        convs[c]["msgs"] += [{"role": "assistant", "content": prev.content.strip() or "OK"},
+                             {"role": "user", "content": question}]
+
+    for c in range(n_convs):
+        advance(c, r1[c], "Which 4-digit number follows OPENING_CODE= in the ledger? Reply with only those digits.")
+    r2 = [run(c) for c in range(n_convs)]
+    for c in range(n_convs):
+        advance(c, r2[c], "Which 4-digit number follows CLOSING_CODE= in the ledger? Reply with only those digits.")
+    r3 = run_all()
+    dt = time.perf_counter() - t0
+
+    hits = answers = 0
+    ttfts: list[float] = []
+    for turn, results, prev, key in (("T2", r2, r1, "head"), ("T3", r3, r2, "tail")):
+        for c, r in enumerate(results):
+            if not r.ok:
+                details.append(f"{turn} conv{c} error: {r.error}")
+                continue
+            need = prev[c].prompt_tokens // 2
+            if r.cached_tokens >= need:
+                hits += 1
+                ttfts.append(r.ttft_s)
+            else:
+                details.append(f"{turn} conv{c} cache miss: cached={r.cached_tokens} need>={need} ttft={r.ttft_s:.2f}s")
+            if convs[c][key] in r.content:
+                answers += 1
+            else:
+                details.append(f"{turn} conv{c} wrong answer: want {convs[c][key]} got {r.content.strip()[:60]!r}")
+
+    total = 2 * n_convs
+    status = "PASS" if (hits == total and answers == total) else "FAIL"
+    worst = max(ttfts) if ttfts else 0.0
+    prompt = r1[0].prompt_tokens
+    summary = f"convs={n_convs} prompt~{prompt} hits={hits}/{total} answers={answers}/{total} worst_hit_ttft={worst*1000:.0f}ms"
+    return GateResult(
+        "G9", "Multi-Conversation Cache", status, dt, summary,
+        metrics={"convs": n_convs, "prompt_tokens": prompt, "hits": hits, "answers": answers,
+                 "total": total, "worst_hit_ttft_ms": round(worst * 1000, 1)},
+        details=details,
+    )
+
+
+# ============================================================================
 # Scorecard Rendering & Baseline Diff
 # ============================================================================
 
@@ -1167,6 +1272,8 @@ def main() -> int:
     ap.add_argument("--ctx-max", type=int, default=135000, help="Target tokens for Gate 6 long-context boundary test (default 135000)")
     ap.add_argument("--quick", action="store_true", help="Ultra-fast inner-loop mode (uses 16K instead of 135K for Gate 6)")
     ap.add_argument("--only", default=None, help="Comma-separated gate IDs to run (e.g. G1,G2,G7)")
+    ap.add_argument("--g9-convs", type=int, default=4, help="Gate 9: concurrent conversations (default 4, max = engine batch)")
+    ap.add_argument("--g9-tokens", type=int, default=16000, help="Gate 9: approx prompt tokens per conversation (default 16000)")
     ap.add_argument("--out", default=None, help="Path to save JSON report")
     ap.add_argument("--diff", default=None, help="Path to baseline JSON report for side-by-side comparison")
     args = ap.parse_args()
@@ -1185,6 +1292,7 @@ def main() -> int:
         ("G6", lambda: gate_6_long_context(args.url, model, args.api_key, ctx_target)),
         ("G7", lambda: gate_7_intelligence_canaries(args.url, model, args.api_key)),
         ("G8", lambda: gate_8_abort_concurrency(args.url, model, args.api_key)),
+        ("G9", lambda: gate_9_multi_conversation_cache(args.url, model, args.api_key, args.g9_convs, args.g9_tokens)),
     ]
 
     gates: list[GateResult] = []

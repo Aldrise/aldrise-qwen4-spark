@@ -816,6 +816,17 @@ struct Q4PrefixCache {
         return best;
     }
 
+    // Q4_ARCHIVE_MAX_SLOTS overrides the fixed entry cap. With a large Q4_ARCHIVE_MAX_MB, short
+    // entries (page reads, utility calls) otherwise push long conversations out in LRU order
+    // well before the byte budget is reached; raising the cap lets the byte budget decide.
+    static int max_archive_slots() {
+        static const int s_max_slots = []() {
+            const char* e = getenv("Q4_ARCHIVE_MAX_SLOTS");
+            return e ? std::max(1, atoi(e)) : MAX_ARCHIVE_SLOTS;
+        }();
+        return s_max_slots;
+    }
+
     static size_t max_archive_bytes() {
         static const size_t s_max_arch_bytes = []() {
             const char* e = getenv("Q4_ARCHIVE_MAX_MB");
@@ -836,7 +847,7 @@ struct Q4PrefixCache {
             else ++it;
         }
         while (!archived.empty() &&
-               (static_cast<int>(archived.size()) > MAX_ARCHIVE_SLOTS || tot_bytes() > s_max_arch_bytes)) {
+               (static_cast<int>(archived.size()) > max_archive_slots() || tot_bytes() > s_max_arch_bytes)) {
             archived.erase(archived.begin());
         }
     }
@@ -4410,6 +4421,57 @@ struct Q4Engine {
         return kv + index + size_t(pos) * sizeof(int32_t);
     }
 
+    static size_t archived_slot_bytes(const Q4ArchivedPrefixSlot& slot) {
+        size_t b = slot.attn_k.size() + slot.attn_v.size()
+                 + slot.qsa_k_cache.size() * sizeof(uint16_t)
+                 + slot.qsa_k_q4.size() * sizeof(uint4)
+                 + slot.qsa_k_s8.size() * sizeof(uint32_t)
+                 + slot.cached_tokens.size() * sizeof(int32_t);
+        for (const auto& sp : slot.snaps) b += sp->byte_size();
+        return b;
+    }
+
+    // Fold archived entries that are strict prefixes of the entry being archived into it: their
+    // snapshots move over and their now-redundant KV copy is freed. A multi-turn conversation then
+    // holds one archive entry instead of one per turn. Batched hits copy an entry rather than take
+    // it, so without this every earlier turn stays behind and the LRU fills with duplicates.
+    void absorb_superseded_archives(Q4ArchivedPrefixSlot& slot) {
+        const int pos = slot.saved_pos;
+        if (static_cast<int>(slot.cached_tokens.size()) < pos) return;
+        bool absorbed = false;
+        for (auto it = prefix_cache.archived.begin(); it != prefix_cache.archived.end(); ) {
+            const auto& ex = *it;
+            if (ex.kv_is_bf16 == slot.kv_is_bf16 && ex.qsa_k_bf16 == slot.qsa_k_bf16 &&
+                ex.salt_tag == slot.salt_tag && ex.has_drafter == slot.has_drafter &&
+                ex.dspark_slot == slot.dspark_slot && ex.saved_pos < pos &&
+                static_cast<int>(ex.cached_tokens.size()) >= ex.saved_pos &&
+                std::equal(ex.cached_tokens.begin(), ex.cached_tokens.begin() + ex.saved_pos, slot.cached_tokens.begin())) {
+                for (const auto& sp : ex.snaps) if (sp && sp->pos <= ex.saved_pos) slot.snaps.push_back(sp);
+                it = prefix_cache.archived.erase(it);
+                absorbed = true;
+            } else {
+                ++it;
+            }
+        }
+        if (!absorbed) return;
+        std::sort(slot.snaps.begin(), slot.snaps.end(), [](const Q4PrefixSnapshotPtr& a, const Q4PrefixSnapshotPtr& b) { return a->pos < b->pos; });
+        slot.snaps.erase(std::unique(slot.snaps.begin(), slot.snaps.end(), [](const Q4PrefixSnapshotPtr& a, const Q4PrefixSnapshotPtr& b) { return a->pos == b->pos; }), slot.snaps.end());
+        while (static_cast<int>(slot.snaps.size()) > Q4PrefixCache::MAX_SNAPS_PER_SLOT) slot.snaps.erase(slot.snaps.begin());
+        slot.total_bytes = archived_slot_bytes(slot);
+    }
+
+    // Q4_ARCHIVE_SNAPS_KEEP=N keeps only the newest N GDN snapshots per archived entry (0 = all,
+    // the default). Prefill stride snapshots (every 32K) add ~65 MB each, so a 258K entry carries
+    // ~0.5 GB of them; a continuation only needs the newest. Trade-off: a request that branches
+    // from an earlier point of the conversation falls back further (or misses).
+    void trim_archive_snaps(Q4ArchivedPrefixSlot& slot) {
+        static const int keep = []() { const char* e = getenv("Q4_ARCHIVE_SNAPS_KEEP"); return e ? std::max(0, atoi(e)) : 0; }();
+        if (keep <= 0 || static_cast<int>(slot.snaps.size()) <= keep) return;
+        std::sort(slot.snaps.begin(), slot.snaps.end(), [](const Q4PrefixSnapshotPtr& a, const Q4PrefixSnapshotPtr& b) { return a->pos < b->pos; });
+        slot.snaps.erase(slot.snaps.begin(), slot.snaps.end() - keep);
+        slot.total_bytes = archived_slot_bytes(slot);
+    }
+
     void archive_active_prefix() {
         if (!prefix_cache.enabled || !debug_dump_dir.empty()) return;
         const int sid_i = prefix_cache.active_slot_id;
@@ -4430,9 +4492,11 @@ struct Q4Engine {
         if (!eligible || estimate > arch_cap) return;
         vmm_ensure(sid_i, pos);
 
-        // Avoid duplicating an identical or shorter prefix already archived
+        // Avoid duplicating an identical or shorter prefix already archived under the same salt.
+        // An entry with another salt can never serve this conversation, so it is no duplicate.
         for (const auto& ex : prefix_cache.archived) {
-            if (ex.kv_is_bf16 == kv_is_bf16 && ex.qsa_k_bf16 == qsa_k_bf16 && ex.saved_pos >= pos &&
+            if (ex.kv_is_bf16 == kv_is_bf16 && ex.qsa_k_bf16 == qsa_k_bf16 &&
+                ex.salt_tag == prefix_cache.active_salt_tag && ex.saved_pos >= pos &&
                 std::equal(prefix_cache.cached_tokens.begin(), prefix_cache.cached_tokens.begin() + pos, ex.cached_tokens.begin())) {
                 return;
             }
@@ -4521,6 +4585,9 @@ struct Q4Engine {
                          + slot.cached_tokens.size() * sizeof(int32_t);
         for (const auto& s : slot.snaps) slot.total_bytes += s->byte_size();
 
+        if (slot.total_bytes > arch_cap) return;
+        absorb_superseded_archives(slot);
+        trim_archive_snaps(slot);
         if (slot.total_bytes > arch_cap) return;
         prefix_cache.archived.push_back(std::move(slot));
         prefix_cache.evict_to_budget();
@@ -4646,6 +4713,9 @@ struct Q4Engine {
                          + slot.qsa_k_s8.size() * sizeof(uint32_t)
                          + slot.cached_tokens.size() * sizeof(int32_t)
                          + h->byte_size();
+        if (slot.total_bytes > arch_cap) return;
+        absorb_superseded_archives(slot);
+        trim_archive_snaps(slot);
         if (slot.total_bytes > arch_cap) return;
         prefix_cache.archived.push_back(std::move(slot));
         prefix_cache.evict_to_budget();
@@ -21361,6 +21431,16 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path, 
             eng.cur_pos = sl.pos;
             eng.dr_ctx_pos = sl.dr_ctx_pos;
             eng.save_prefix_snapshot(sl.pos, true, s);
+            // Archive the active slot as soon as it finishes, while cur_pos (set above) is still
+            // its own. Leaving it to the next miss loses it under batching: by then the shared
+            // cur_pos belongs to another slot, so the finished conversation is skipped.
+            // archive_active_prefix() keeps all of the slot's snapshots, including the ones
+            // before the generated turn, which a follow-up needs when its re-rendered history
+            // differs from the generated tokens. The duplicate check in archive_active_prefix()
+            // stops a later call from adding the same conversation twice.
+            if (!sl.utility_no_clobber && !sctx[s].disconnected && sl.pos >= Q4PrefixCache::ARCHIVE_MIN_POS) {
+                eng.archive_active_prefix();
+            }
         } else if (!evicted && !sl.utility_no_clobber && eng.prefix_cache.enabled && eng.debug_dump_dir.empty() &&
                    !sctx[s].disconnected && sl.pos >= Q4PrefixCache::ARCHIVE_MIN_POS) {
             std::vector<int32_t> full_cids = sl.cache_ids();
@@ -21383,6 +21463,20 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path, 
             ENG_CUDA_CHECK(cudaDeviceSynchronize());
             eng.vmm_kv.trim_slot(s, keep);
             sl.evicted = false;
+        } else if (s != eng.prefix_cache.active_slot_id && eng.vmm_kv.active) {
+            // Give back a finished non-active slot's KV pages. Its contents are already in the host
+            // archive (above), and VMM pages are otherwise never unmapped, so a 262K conversation kept
+            // ~2.3 GiB of device memory per slot after it ended - on a unified-memory box, RAM that the
+            // archive needs. Only the active slot is read again in place (D2D hits and
+            // archive_active_prefix()); every other slot is re-filled by a restore or a prefill, both of
+            // which call vmm_ensure() first. Q4_VMM_RELEASE_ON_FINISH=0 turns this off.
+            static const int s_rel = []() { const char* e = getenv("Q4_VMM_RELEASE_ON_FINISH"); return e ? atoi(e) : 1; }();
+            if (s_rel && eng.vmm_kv.mapped_tokens(s) > 16384) {
+                ENG_CUDA_CHECK(cudaDeviceSynchronize());
+                const size_t fr = eng.vmm_kv.release_slot(s);
+                fprintf(stderr, "[q4_vmm] released slot %d: %.2f GiB (mapped now %.2f GiB)\n", s,
+                        fr / 1073741824.0, eng.vmm_kv.mapped_bytes() / 1073741824.0);
+            }
         }
         eng.slot_busy[s] = false;
         sl.prompt_lps.clear();
