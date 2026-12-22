@@ -2331,6 +2331,8 @@ struct IpcStats {
     std::vector<FirstTokLogprob> first_lps;
     // IPC flag 16: one record per generated token, appended before the token is passed on.
     std::vector<std::vector<FirstTokLogprob>> tok_lps;
+    // IPC end packet -2: KV reclaimer took the slot under memory pressure (no stats follow).
+    bool evicted = false;
 };
 
 struct IpcParams {
@@ -2490,6 +2492,11 @@ static bool ipc_generate(const std::string& sock_path,
         std::memcpy(&pms, p + 4, 4);
         std::memcpy(&sms, p + 8, 4);
         rx.erase(0, 12);
+        if (tok == -2) {
+            stats.evicted = true;
+            done = true;
+            break;
+        }
         if (tok < 0) {
             end_prefill = pms;
             end_step = sms;
@@ -2534,6 +2541,11 @@ static bool ipc_generate(const std::string& sock_path,
             std::memcpy(&p2, q + 4, 4);
             std::memcpy(&s2, q + 8, 4);
             rx.erase(0, 12);
+            if (tok2 == -2) {
+                stats.evicted = true;
+                done = true;
+                break;
+            }
             if (tok2 < 0) {
                 end_prefill = p2;
                 end_step = s2;
@@ -2552,6 +2564,11 @@ static bool ipc_generate(const std::string& sock_path,
             abort_now();
             return false;
         }
+    }
+    if (stats.evicted) {
+        err = "KV memory reclaimed; retry later";
+        abort_now();
+        return false;
     }
     stats.prefill_ms = end_prefill;
     stats.decode_ms = end_step;
@@ -2846,6 +2863,35 @@ static bool send_sse_headers(int fd) {
 
 static std::string make_error_body(const std::string& msg, const std::string& type = "invalid_request_error") {
     return "{\"error\":{\"message\":\"" + json_escape(msg) + "\",\"type\":\"" + type + "\"}}";
+}
+
+static std::string make_evict_body() {
+    static const char* kMsg =
+        "Memory ran short and this request held the largest context, so the engine gave its "
+        "KV memory back. Retry after the Retry-After delay; the prompt will be read in full.";
+    return std::string("{\"error\":{\"message\":\"") + kMsg +
+           "\",\"type\":\"rate_limit_error\",\"param\":null,\"code\":\"server_busy\"}}";
+}
+
+static bool send_evicted_json(int fd) {
+    static const int retry_after = []() {
+        const char* e = std::getenv("Q4_EVICT_RETRY_AFTER_S");
+        int v = (e && *e) ? std::atoi(e) : 5;
+        return v >= 1 ? v : 1;
+    }();
+    std::string body = make_evict_body();
+    char hdr[384];
+    int n = std::snprintf(hdr, sizeof(hdr),
+                          "HTTP/1.1 429 Too Many Requests\r\n"
+                          "Content-Type: application/json; charset=utf-8\r\n"
+                          "Content-Length: %zu\r\n"
+                          "Retry-After: %d\r\n"
+                          "x-should-retry: true\r\n"
+                          "Access-Control-Allow-Origin: *\r\n"
+                          "Connection: close\r\n\r\n",
+                          body.size(), retry_after);
+    if (n <= 0) return false;
+    return send_all_fd(fd, hdr, (size_t)n) && send_all_fd(fd, body);
 }
 
 struct HttpRequest {
@@ -3949,6 +3995,10 @@ static void handle_chat_completions(ServerState& st, int cfd, const HttpRequest&
                 return true;
             }, stats, ierr);
         st.slots.release();
+        if (stats.evicted) {
+            send_evicted_json(cfd);
+            return;
+        }
         if (!ok && !lp_stop.empty()) {
             const bool mismatch = lp_stop.rfind("engine", 0) == 0;
             send_json(cfd, mismatch ? 500 : 501, mismatch ? "Internal Server Error" : "Not Implemented",
@@ -4029,10 +4079,19 @@ static void handle_chat_completions(ServerState& st, int cfd, const HttpRequest&
     bool in_think = prompt_ends_with_think;
     std::vector<int32_t> utf8_buf;
     bool client_ok = true;
+    // Tool calls (#27): with tools in the request, everything from the <tool_call> token on is
+    // held back and parsed at the end with the same parser as the non-streaming path, then sent
+    // as OpenAI delta.tool_calls. Whitespace-only content is held until real text follows, so the
+    // "\n\n" the model writes before a tool call does not reach the client as content.
+    bool tc_mode = false;
+    std::vector<int32_t> tc_ids;
+    std::string ws_hold;
+    auto last_frame_t = std::chrono::steady_clock::now();
 
     auto send_frame = [&](const std::string& js) -> bool {
         std::string frame = "data: " + js + "\n\n";
         if (!send_all_fd(cfd, frame)) { client_ok = false; return false; }
+        last_frame_t = std::chrono::steady_clock::now();
         return true;
     };
     // With logprobs, each chunk carries the entries of the tokens received since the previous chunk.
@@ -4044,12 +4103,26 @@ static void handle_chat_completions(ServerState& st, int cfd, const HttpRequest&
         lp_sent = lps.size();
         return f;
     };
-    auto send_delta = [&](const std::string& text, bool think_phase) -> bool {
+    auto send_raw_delta = [&](const std::string& text, bool think_phase) -> bool {
         std::string chunk = "{\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
                             std::to_string(created) + ",\"model\":\"" + json_escape(model) + "\",\"choices\":[{\"index\":0,\"delta\":{";
         if (think_phase) chunk += "\"reasoning_content\":\"" + json_escape(text) + "\"";
         else chunk += "\"content\":\"" + json_escape(text) + "\"";
         chunk += "}" + lp_field() + ",\"finish_reason\":null}]}";
+        return send_frame(chunk);
+    };
+    auto send_delta = [&](const std::string& text, bool think_phase) -> bool {
+        if (!tools_truthy || think_phase) return send_raw_delta(text, think_phase);
+        if (text.find_first_not_of(" \t\r\n") == std::string::npos) { ws_hold += text; return true; }
+        if (ws_hold.empty()) return send_raw_delta(text, false);
+        std::string joined = ws_hold + text;
+        ws_hold.clear();
+        return send_raw_delta(joined, false);
+    };
+    auto send_chunk_delta = [&](const std::string& delta_body) -> bool {
+        std::string chunk = "{\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
+                            std::to_string(created) + ",\"model\":\"" + json_escape(model) + "\",\"choices\":[{\"index\":0,\"delta\":{" +
+                            delta_body + "}" + lp_field() + ",\"finish_reason\":null}]}";
         return send_frame(chunk);
     };
     std::function<bool(bool)> flush_utf8 = [&](bool force) -> bool {
@@ -4101,6 +4174,16 @@ static void handle_chat_completions(ServerState& st, int cfd, const HttpRequest&
                     if (!lp_bad.empty()) return false;
                 }
                 gen_ids.push_back(tid);
+                if (tc_mode) { tc_ids.push_back(tid); continue; }
+                if (tools_truthy && tid == st.tok.id_tool_call_start) {
+                    // Same rule as split_qwen3_reasoning: a tool call ends any open think span.
+                    if (!flush_utf8(true)) return false;
+                    in_think = false;
+                    ws_hold.clear();
+                    tc_mode = true;
+                    tc_ids.push_back(tid);
+                    continue;
+                }
                 if (tid == st.tok.id_think_start) {
                     if (!flush_utf8(true)) return false;
                     in_think = true;
@@ -4114,12 +4197,19 @@ static void handle_chat_completions(ServerState& st, int cfd, const HttpRequest&
                 utf8_buf.push_back(tid);
             }
             if (!flush_utf8(false)) return false;
+            if (tc_mode && std::chrono::steady_clock::now() - last_frame_t > std::chrono::seconds(5)) {
+                // SSE comment: keeps proxies and client read timeouts alive while a long call is held.
+                if (!send_all_fd(cfd, ": keepalive\n\n")) { client_ok = false; return false; }
+                last_frame_t = std::chrono::steady_clock::now();
+            }
             return client_ok;
         }, stats, ierr);
     st.slots.release();
     if (!ok || !client_ok) {
         // Client disconnected or IPC error; nothing more can be sent.
-        if (logprobs_top >= 0 && client_ok) {
+        if (stats.evicted && client_ok) {
+            send_frame(make_evict_body());
+        } else if (logprobs_top >= 0 && client_ok) {
             send_frame("{\"error\":{\"message\":\"" + json_escape(lp_bad.empty() ? ierr : lp_bad) + "\",\"type\":\"server_error\"}}");
             send_all_fd(cfd, "data: [DONE]\n\n");
         }
@@ -4137,6 +4227,39 @@ static void handle_chat_completions(ServerState& st, int cfd, const HttpRequest&
         for (int32_t x : stop_set) if (last == x) hit_eos_stop = true;
     }
     std::string finish_reason = hit_eos_stop ? "stop" : "length";
+
+    if (tc_mode) {
+        // Decode the held span the way split_qwen3_reasoning does for the non-streaming path.
+        std::vector<int32_t> filtered;
+        filtered.reserve(tc_ids.size());
+        for (int32_t t : tc_ids) {
+            if (t == st.tok.id_eos || t == 248044 || t == 248046) continue;
+            filtered.push_back(t);
+        }
+        std::string tc_raw = st.tok.decode(filtered, false);
+        std::string tc_clean;
+        bool tc_null = false;
+        std::vector<ParsedToolCallOut> tcs;
+        parse_tool_calls_output(tc_raw, tools_j, tc_clean, tc_null, tcs);
+        if (tcs.empty()) {
+            // Nothing parsed: send the text as content, as the non-streaming path does.
+            if (!tc_raw.empty()) send_raw_delta(tc_raw, false);
+        } else {
+            if (!tc_null && !tc_clean.empty()) send_raw_delta(tc_clean, false);
+            for (size_t i = 0; i < tcs.size() && client_ok; ++i) {
+                std::string idx = std::to_string(i);
+                send_chunk_delta("\"tool_calls\":[{\"index\":" + idx + ",\"id\":\"" + tcs[i].id +
+                                 "\",\"type\":\"function\",\"function\":{\"name\":\"" + json_escape(tcs[i].name) +
+                                 "\",\"arguments\":\"\"}}]");
+                send_chunk_delta("\"tool_calls\":[{\"index\":" + idx + ",\"function\":{\"arguments\":\"" +
+                                 json_escape(tcs[i].arguments_json) + "\"}}]");
+            }
+            if (!ignore_eos) finish_reason = "tool_calls";
+        }
+    } else if (!ws_hold.empty()) {
+        send_raw_delta(ws_hold, false);
+        ws_hold.clear();
+    }
 
     std::string fin_chunk = "{\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
                             std::to_string(created) + ",\"model\":\"" + json_escape(model) +
@@ -4337,6 +4460,10 @@ static void handle_completions(ServerState& st, int cfd, const HttpRequest& req)
                 return true;
             }, stats, ierr);
         st.slots.release();
+        if (stats.evicted) {
+            send_evicted_json(cfd);
+            return;
+        }
         if (!ok) {
             send_json(cfd, 502, "Bad Gateway", make_error_body(ierr, "server_error"));
             return;
@@ -4429,7 +4556,12 @@ static void handle_completions(ServerState& st, int cfd, const HttpRequest& req)
             return client_ok;
         }, stats, ierr);
     st.slots.release();
-    if (!ok || !client_ok) return;
+    if (!ok || !client_ok) {
+        if (stats.evicted && client_ok) {
+            send_frame(make_evict_body());
+        }
+        return;
+    }
     stats.saw_batch = saw_batch;
     std::string tail = id_stream.flush();
     auto tail_res = stop_filter.feed(tail);
