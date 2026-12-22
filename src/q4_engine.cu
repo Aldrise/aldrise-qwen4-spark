@@ -17001,6 +17001,71 @@ struct Q4Engine {
                            std::vector<BatchStreamSlot*>* interleave) = nullptr;
     void* kv_pressure_ctx = nullptr;
 
+    // Short prompts beside a long prefill (run_ipc_server_batched, TP=1).  A
+    // prefill is one call that reads its whole prompt (about 91 s at 1M
+    // tokens), and the IPC loop accepts nothing until it returns.  Between two
+    // chunks the IPC server is called back: it finishes the requests that
+    // ended beside this prefill and, with admit, starts prompts of at most
+    // beside_max_tokens() on free slots, each with a prefill of its own; they
+    // join interleave and decode beside this prefill.
+    void (*beside_prefill_fn)(void* ctx, BatchStreamSlot& sl,
+                              std::vector<BatchStreamSlot*>& interleave, bool admit) = nullptr;
+    void* beside_prefill_ctx = nullptr;
+
+    // Q4_INTERLEAVE_PF_CHUNK: the chunk of a prefill with streams beside it.
+    static int interleave_pf_chunk() {
+        static const int s = []() { const char* e = getenv("Q4_INTERLEAVE_PF_CHUNK"); return e ? std::max(512, atoi(e)) : 8192; }();
+        return s;
+    }
+
+    // Q4_SHORT_BESIDE_PREFILL: the largest prompt started between two chunks
+    // of another prefill, 0 = off.  At most one chunk (also the most one gap
+    // starts in all), so the prefill and the streams beside it pay about one
+    // chunk's time or less per gap; and at most the KV reclaimer's 16K floor,
+    // so a short prompt never asks the reclaimer (which could take the slot of
+    // the prefill it runs beside) and what it maps is in MemAvailable before
+    // that prefill's next chunk check.  Off with the QSA mirror (a prefill
+    // resets its valid range).
+    int beside_max_tokens() const {
+        static const int s_env = []() { const char* e = getenv("Q4_SHORT_BESIDE_PREFILL"); return e ? std::max(0, atoi(e)) : -1; }();
+        if (qsa_mirror.active) return 0;
+        const int cap = std::min({batch_prefill_limit(), interleave_pf_chunk(), 16384});
+        return s_env < 0 ? cap : std::min(s_env, cap);
+    }
+
+    // A prefill started from the callback does not call it again (a short
+    // prompt on the cached prefix's slot can take two chunks, split at its
+    // snapshot).
+    bool beside_running = false;
+
+    // beside_prefill_fn between two chunks of sl's prefill.  The prefills it
+    // runs change engine-wide state that sl's prefill carries from chunk to
+    // chunk: the draft pool's choice (prompt and active slot, drafter, sink
+    // pins) and the stochastic head's width.  They are put back.  The rest a
+    // chunk reads is per slot or set again by every chunk, and a short prompt
+    // does not take the cached prefix sl may be building: sl's slot is busy,
+    // so find_and_restore_prefix only reads it.
+    void beside_chunks(BatchStreamSlot& sl, std::vector<BatchStreamSlot*>& interleave, bool admit) {
+        // With no stream beside it a prefill only enqueues its chunks (graph
+        // replays), so the loop runs ahead of the GPU and would ask for new
+        // requests long before this chunk ends: on a 200k prompt every gap
+        // came in its first second, and the next host wait was the snapshot
+        // before the prompt's tail.  Wait for this chunk, so the callback
+        // runs at its end and a short prompt starts right after it.
+        if (admit) ENG_CUDA_CHECK(cudaStreamSynchronize(stream));
+        const int pool_prompt = prompt_dspark_slot, pool_active = active_dspark_slot, pins = drafter_sink_pins;
+        const DrafterModelWeights dr = drafter;
+        beside_running = true;
+        beside_prefill_fn(beside_prefill_ctx, sl, interleave, admit);
+        beside_running = false;
+        prompt_dspark_slot = pool_prompt;
+        active_dspark_slot = pool_active;
+        drafter = dr;
+        drafter_sink_pins = pins;
+        w19_stoch.k = sl.certified_k;
+        flush_c1_pending_gdn();
+    }
+
     // A prefill the KV reclaimer ended.  Nothing of it is kept: the cached
     // prefix it was building is dropped with it, so the next turn of this
     // conversation reads its prompt in full.  A prompt refused before its
@@ -17508,6 +17573,12 @@ struct Q4Engine {
                      (decode_interleave && !decode_interleave->empty())))
             throw std::runtime_error("tau calibration requires idle TP1 IPC with --no-prefix-cache");
         astra::Calibration<Q4Plan::NUM_LAYERS> calibration(probe);
+        // Short prompts may start between two chunks (beside_chunks), not
+        // beside a vision prompt (a prefill sets the image state again for
+        // all), a tau calibration, or with the QSA mirror (a prefill resets
+        // its valid range).
+        const bool beside = beside_prefill_fn != nullptr && !beside_running && decode_interleave != nullptr &&
+                            !sl.has_vision && probe == nullptr && !qsa_mirror.active;
         if (probe) {
             ENG_CUDA_CHECK(cudaMalloc(&tau_counts,2*Q4Plan::NUM_LAYERS*sizeof(int)));
             ENG_CUDA_CHECK(cudaMemsetAsync(tau_counts,0,2*Q4Plan::NUM_LAYERS*sizeof(int),stream));
@@ -17565,9 +17636,8 @@ struct Q4Engine {
         while (off < P) {
             const int chunk_off = off;
             const bool has_running_dec = (decode_interleave != nullptr && !decode_interleave->empty());
-            static const int s_interleave_pf_c = []() { const char* e = getenv("Q4_INTERLEAVE_PF_CHUNK"); return e ? std::max(512, atoi(e)) : 8192; }();
             const int max_pf_c = std::min(batch_prefill_limit(),
-                                          has_running_dec ? s_interleave_pf_c : pf_chunk_req);
+                                          has_running_dec ? interleave_pf_chunk() : pf_chunk_req);
             const int p_snap_pos = compute_pre_tail_snap_pos(P);
             const int next_snap_pos = std::min(p_snap_pos, last_snap_pos + eff_snap_stride);
             const int chunk = plan_prefill_chunk(
@@ -17741,7 +17811,10 @@ struct Q4Engine {
                 ENG_CUDA_CHECK(cudaStreamSynchronize(stream));
             }
 
-            // Interleave 1 decode step for active in-flight streams between 1,024-tok prefill chunks (STAG. C4 < 0.3s gap!)
+            // Between two chunks: what ended beside this prefill gets its end,
+            // short prompts may start on free slots (beside_chunks), then one
+            // decode step for every stream beside it (STAG. C4 < 0.3s gap!).
+            if (!is_last_chunk && beside) beside_chunks(sl, *decode_interleave, true);
             if (!is_last_chunk && decode_interleave && !decode_interleave->empty()) {
                 step_batch_decode(*decode_interleave, true);
                 w19_stoch.k = sl.certified_k;
@@ -17750,6 +17823,7 @@ struct Q4Engine {
                     std::remove_if(decode_interleave->begin(), decode_interleave->end(),
                                    [](const BatchStreamSlot* s) { return s->finished; }),
                     decode_interleave->end());
+                if (beside) beside_chunks(sl, *decode_interleave, false);
             }
         }
         if (sl.has_vision) {
@@ -21325,6 +21399,141 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path, 
         sl.cb_ctx = nullptr;
     };
 
+    // Slot s takes a request: stream context and the fields of its header.
+    // The caller moves the prompt (and any image data) in.
+    auto start_slot = [&](int s, int cfd, const IpcReqHdr& hdr) -> Q4Engine::BatchStreamSlot& {
+        SamplingParams sp = default_sp;
+        sp.temperature = hdr.temp;
+        sp.top_p = hdr.top_p;
+        sp.top_k = hdr.top_k;
+        sp.seed = hdr.seed;
+        sp.rsm = eng.rsm_force_block ? RsmMode::BLOCK : ((hdr.rsm_mode == 1) ? RsmMode::STANDARD : RsmMode::BLOCK);
+        sp.presence_penalty = hdr.presence_penalty;
+
+        sctx[s] = IpcStreamCtx{cfd, std::chrono::steady_clock::now(), true, 0.0f, false};
+        auto& sl = slots[s];
+        sl.active = true;
+        eng.slot_busy[s] = true;
+        sl.finished = false;
+        sl.cb = is_master ? ipc_token_cb : nullptr;
+        sl.cb_ctx = is_master ? &sctx[s] : nullptr;
+        sl.sp = sp;
+        sl.max_tokens = static_cast<int>(hdr.max_tokens);
+        sl.eos_id = static_cast<int>(hdr.eos_id);
+        sl.cache_salt = hdr.cache_salt;
+        sl.want_prompt_logprobs = ((hdr.flags & 1u) != 0u);
+        sl.want_first_logprobs  = ((hdr.flags & 8u) != 0u);
+        sl.want_think_cap_50pct = ((hdr.flags & 2u) != 0u);
+        sl.utility_no_clobber   = ((hdr.flags & 4u) != 0u);
+        // Flag 16 requires flag 8, which scores the first token in the prefill.
+        sl.want_tok_logprobs    = ((hdr.flags & 16u) != 0u) && sl.want_first_logprobs;
+        sl.lp_cb = (is_master && sl.want_tok_logprobs) ? ipc_tok_lp_cb : nullptr;
+        return sl;
+    };
+
+    // Requests accepted between two chunks of a prefill that do not start
+    // there (a prompt longer than beside_max, an image, a utility request
+    // that would need the hot slot, a prompt over the gap's budget).  Their
+    // header is read; the main loop takes them in arrival order, before any
+    // new connection, and a later gap starts the ones that fit there.
+    struct IpcQueued { int fd; IpcReqHdr hdr; };
+    std::vector<IpcQueued> queued;
+
+    // Between two chunks of a prefill (Q4Engine::beside_chunks, TP=1).  A
+    // request that ended beside it gets its end now, not after the prefill.
+    // With admit, connections waiting on the socket are accepted while a slot
+    // is free: a prompt of up to beside_max tokens runs its prefill here and
+    // decodes beside this one; any other request goes to queued, so the short
+    // ones behind it are not held up for a whole prefill.  Only TP=1: whether
+    // a client is gone is known on the master alone.
+    const int beside_max = (eng.tp_size == 1 && eng.max_batch > 1) ? eng.beside_max_tokens() : 0;
+    // The slot a request starts on beside a prefill, -1 if it does not: a
+    // prompt of up to beside_max tokens without an image, on the slot the
+    // main loop would pick (a utility request never takes the hot slot).
+    auto beside_slot = [&](const IpcReqHdr& hdr) {
+        if (hdr.prompt_len > static_cast<uint32_t>(beside_max) || (hdr.flags & 256u) != 0u) return -1;
+        const bool utility = (hdr.flags & 4u) != 0u;
+        int s_new = -1;
+        for (int s = 0; utility && s < eng.max_batch && s_new < 0; ++s)
+            if (!slots[s].active && s != eng.prefix_cache.active_slot_id) s_new = s;
+        for (int s = 0; !(utility && eng.prefix_cache.enabled) && s < eng.max_batch && s_new < 0; ++s)
+            if (!slots[s].active) s_new = s;
+        return s_new;
+    };
+    auto beside_prefill = [&](Q4Engine::BatchStreamSlot& self,
+                              std::vector<Q4Engine::BatchStreamSlot*>& interleave, bool admit) {
+        for (int s = 0; s < eng.max_batch; ++s) {
+            auto& o = slots[s];
+            if (s == self.slot_id || !o.active || !(o.finished || sctx[s].disconnected)) continue;
+            interleave.erase(std::remove(interleave.begin(), interleave.end(), &o), interleave.end());
+            finish_slot(s);
+        }
+        // One gap starts prompts of beside_max tokens in all, so the streams
+        // beside the prefill wait at most that much more for their step.
+        int budget = beside_max;
+        while (admit) {
+            bool any_free = false;
+            for (int s = 0; s < eng.max_batch; ++s) any_free = any_free || !slots[s].active;
+            if (!any_free) return;
+            int a_fd = -1;
+            IpcReqHdr hdr{};
+            // A queued request that can start now comes first: one that came
+            // in over this gap's budget, or a utility request that waited for
+            // a slot other than the hot one.
+            size_t qi = 0;
+            while (qi < queued.size() && beside_slot(queued[qi].hdr) < 0) ++qi;
+            if (qi < queued.size()) {
+                if (static_cast<int>(queued[qi].hdr.prompt_len) > budget) return;
+                a_fd = queued[qi].fd;
+                hdr = queued[qi].hdr;
+                queued.erase(queued.begin() + static_cast<std::ptrdiff_t>(qi));
+            } else {
+                struct pollfd pfd{sfd, POLLIN, 0};
+                if (poll(&pfd, 1, 0) <= 0 || !(pfd.revents & POLLIN)) return;
+                a_fd = accept(sfd, nullptr, nullptr);
+                if (a_fd < 0) return;
+                if (!read_exact(a_fd, &hdr, sizeof(hdr)) || hdr.prompt_len == 0 || hdr.prompt_len >= static_cast<uint32_t>(eng.max_ctx)) {
+                    close(a_fd);
+                    continue;
+                }
+                hdr.max_tokens = std::max<uint32_t>(1u, std::min<uint32_t>(hdr.max_tokens, static_cast<uint32_t>(eng.max_ctx) - hdr.prompt_len));
+                if (beside_slot(hdr) < 0 || static_cast<int>(hdr.prompt_len) > budget) {
+                    queued.push_back({a_fd, hdr});
+                    continue;
+                }
+            }
+            const int s_new = beside_slot(hdr);
+            budget -= static_cast<int>(hdr.prompt_len);
+            std::vector<int32_t> pids(hdr.prompt_len);
+            if (!read_exact(a_fd, pids.data(), hdr.prompt_len * sizeof(int32_t))) {
+                close(a_fd);
+                continue;
+            }
+            auto& sl = start_slot(s_new, a_fd, hdr);
+            sl.prompt_ids = std::move(pids);
+            sl.cache_key_ids.clear();
+            sl.has_vision = false;
+            sl.mrope_delta = 0;
+            sl.mrope_pos3.clear();
+            sl.vis_spans.clear();
+            sl.vis_embeds_bf16.clear();
+            eng.prefill_into_batch_slot(sl, &interleave);
+            if (sl.finished || sctx[s_new].disconnected) finish_slot(s_new);
+            else interleave.push_back(&sl);
+        }
+    };
+    using BesidePrefill = decltype(beside_prefill);
+    if (beside_max > 0) {
+        eng.beside_prefill_fn = [](void* ctx, Q4Engine::BatchStreamSlot& self,
+                                   std::vector<Q4Engine::BatchStreamSlot*>& interleave, bool admit) {
+            (*static_cast<BesidePrefill*>(ctx))(self, interleave, admit);
+        };
+        eng.beside_prefill_ctx = &beside_prefill;
+    }
+    if (is_master)
+        fprintf(stderr, "[q4_engine] prompts of up to %d tokens start between two chunks of another prefill (Q4_SHORT_BESIDE_PREFILL)\n",
+                beside_max);
+
     int deferred_utility_fd = -1;
     IpcReqHdr deferred_hdr{};
     while (true) {
@@ -21382,11 +21591,23 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path, 
                             ? ((pending_short_pf.size() == 1) ? s_burst_wait_ms : s_burst_next_ms)
                             : 2;
                     }
-                    int pr = deferred_utility_fd >= 0 ? 1 : poll(&pfd, 1, timeout_ms);
-                    if (pr <= 0 || (deferred_utility_fd < 0 && !(pfd.revents & POLLIN))) break;
-                    const bool deferred = deferred_utility_fd >= 0;
-                    int a_fd = deferred ? deferred_utility_fd : accept(sfd, nullptr, nullptr);
-                    if (deferred) { hdr = deferred_hdr; deferred_utility_fd = -1; }
+                    // A request queued beside a prefill comes before any new connection.
+                    const bool from_queue = deferred_utility_fd < 0 && !queued.empty();
+                    int pr = (deferred_utility_fd >= 0 || from_queue) ? 1 : poll(&pfd, 1, timeout_ms);
+                    if (pr <= 0 || (deferred_utility_fd < 0 && !from_queue && !(pfd.revents & POLLIN))) break;
+                    const bool deferred = deferred_utility_fd >= 0 || from_queue;
+                    int a_fd = -1;
+                    if (deferred_utility_fd >= 0) {
+                        a_fd = deferred_utility_fd;
+                        hdr = deferred_hdr;
+                        deferred_utility_fd = -1;
+                    } else if (from_queue) {
+                        a_fd = queued.front().fd;
+                        hdr = queued.front().hdr;
+                        queued.erase(queued.begin());
+                    } else {
+                        a_fd = accept(sfd, nullptr, nullptr);
+                    }
                     if (a_fd < 0) break;
                     if ((!deferred && !read_exact(a_fd, &hdr, sizeof(hdr))) || hdr.prompt_len == 0 || hdr.prompt_len >= static_cast<uint32_t>(eng.max_ctx)) {
                         close(a_fd);
@@ -21493,21 +21714,7 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path, 
 
             if (free_s < 0) break;
 
-            SamplingParams sp = default_sp;
-            sp.temperature = hdr.temp;
-            sp.top_p = hdr.top_p;
-            sp.top_k = hdr.top_k;
-            sp.seed = hdr.seed;
-            sp.rsm = eng.rsm_force_block ? RsmMode::BLOCK : ((hdr.rsm_mode == 1) ? RsmMode::STANDARD : RsmMode::BLOCK);
-            sp.presence_penalty = hdr.presence_penalty;
-
-            sctx[free_s] = IpcStreamCtx{cfd, std::chrono::steady_clock::now(), true, 0.0f, false};
-            auto& sl = slots[free_s];
-            sl.active = true;
-            eng.slot_busy[free_s] = true;
-            sl.finished = false;
-            sl.cb = is_master ? ipc_token_cb : nullptr;
-            sl.cb_ctx = is_master ? &sctx[free_s] : nullptr;
+            auto& sl = start_slot(free_s, cfd, hdr);
             sl.prompt_ids = std::move(pids);
             sl.cache_key_ids = std::move(req_cache_ids);
             sl.has_vision = req_has_vision;
@@ -21515,17 +21722,6 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path, 
             sl.mrope_pos3 = std::move(req_mrope_pos3);
             sl.vis_spans = std::move(req_vis_spans);
             sl.vis_embeds_bf16 = std::move(req_vis_embeds);
-            sl.sp = sp;
-            sl.max_tokens = static_cast<int>(hdr.max_tokens);
-            sl.eos_id = static_cast<int>(hdr.eos_id);
-            sl.cache_salt = hdr.cache_salt;
-            sl.want_prompt_logprobs = ((hdr.flags & 1u) != 0u);
-            sl.want_first_logprobs  = ((hdr.flags & 8u) != 0u);
-            sl.want_think_cap_50pct = ((hdr.flags & 2u) != 0u);
-            sl.utility_no_clobber   = ((hdr.flags & 4u) != 0u);
-            // Flag 16 requires flag 8, which scores the first token in the prefill.
-            sl.want_tok_logprobs    = ((hdr.flags & 16u) != 0u) && sl.want_first_logprobs;
-            sl.lp_cb = (is_master && sl.want_tok_logprobs) ? ipc_tok_lp_cb : nullptr;
 
             const int P_cur = static_cast<int>(sl.prompt_ids.size());
             const bool can_coalesce_short = (eng.tp_size == 1 && !eng.fixed_tree_ipc() && s_ragged_short_pf > 0 && eng.max_batch > 1 &&
@@ -21545,11 +21741,12 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path, 
                 }
             }
 
-            eng.prefill_into_batch_slot(sl, running_dec.empty() ? nullptr : &running_dec);
+            // Always a list, even an empty one: short prompts started between
+            // two chunks of this prefill join it (beside_prefill).
+            eng.prefill_into_batch_slot(sl, &running_dec);
             for (int s = 0; s < eng.max_batch; ++s) {
                 if (s != free_s && slots[s].active && (slots[s].finished || sctx[s].disconnected)) {
                     finish_slot(s);
-                    n_active = std::max(0, n_active - 1);
                 }
             }
             int32_t disc = sctx[free_s].disconnected ? 1 : 0;
@@ -21557,9 +21754,10 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path, 
             sctx[free_s].disconnected = (disc != 0);
             if (sl.finished || sctx[free_s].disconnected) {
                 finish_slot(free_s);
-            } else {
-                n_active++;
             }
+            // Counted again: requests may have started and ended beside the prefill.
+            n_active = 0;
+            for (int s = 0; s < eng.max_batch; ++s) if (slots[s].active) n_active++;
         }
         flush_pending_short_pf();
 
