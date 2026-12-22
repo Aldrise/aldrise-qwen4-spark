@@ -2011,6 +2011,12 @@ struct Q4Engine {
     __nv_bfloat16* d_last_pf_x_bf16 = nullptr; // [2048] 4 KiB post-TTFT pos=P snapshot last-row final_hc activation
     Q4TokLogprob*  d_first_lps = nullptr;      // [Q4_FIRST_TOKEN_TOPK + 1], allocated on first use
     Q4FirstLpPart* d_first_lp_part = nullptr;  // [Q4_FIRST_LP_SLICES], allocated on first use
+    // IPC flag 16 (logprobs of every generated token), allocated on first use for tok_lp_cap rows.
+    int            tok_lp_cap = 0;
+    uint64_t       tok_lp_turn = 0;            // counts decode calls that had logprob and other slots
+    float*         d_tok_lp_logits = nullptr;  // [tok_lp_cap, vocab_local]
+    Q4FirstLpPart* d_tok_lp_part = nullptr;    // [tok_lp_cap, Q4_FIRST_LP_SLICES]
+    Q4TokLogprob*  d_tok_lp_out = nullptr;     // [tok_lp_cap, Q4_FIRST_TOKEN_TOPK + 1]
     __half2*       sh_had_h2 = nullptr;        // [24, 256] (Stage 3A Single-Pass Had-64!)
     float*         sh_had_sc = nullptr;        // [24]
     float*         d_tok_reach = nullptr;      // [24]
@@ -16951,6 +16957,9 @@ struct Q4Engine {
         bool want_first_logprobs  = false;
         bool want_think_cap_50pct = false;
         bool utility_no_clobber   = false;
+        // IPC flag 16: every generated token gets a logprob record, passed to lp_cb right after cb.
+        bool want_tok_logprobs    = false;
+        void (*lp_cb)(const Q4TokLogprob* lps, int n, void* ctx) = nullptr;
 
         int pos = 0;
         int dr_ctx_pos = 0;
@@ -17292,6 +17301,48 @@ struct Q4Engine {
         ENG_CUDA_CHECK(cudaMemcpyAsync(sl.first_lps.data(), d_first_lps, sl.first_lps.size() * sizeof(Q4TokLogprob),
                                        cudaMemcpyDeviceToHost, stream));
         ENG_CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+
+    // IPC flag 16: log-probabilities of decode tokens, the same computation as first_token_logprobs
+    // for n rows at once. Row r of x (n contiguous rows of 2048) is the final hidden vector whose
+    // next token is chosen[r]; out gets n blocks of 1 + Q4_FIRST_TOKEN_TOPK entries (entry 0 is
+    // chosen[r]). Returns false, with out empty, without a full BF16 head, with TP=2 or for bad input.
+    bool tok_logprobs_rows(const __nv_bfloat16* x, int n, const int32_t* chosen, std::vector<Q4TokLogprob>& out) {
+        out.clear();
+        const int V = dims().vocab_local;
+        const int cap = std::max(max_batch, 1 + kThinkCloseNoteLen);
+        if (tp_size != 1 || target.lm_head_bf16 == nullptr || x == nullptr || n <= 0 || n > cap) return false;
+        for (int r = 0; r < n; ++r) if (chosen[r] < 0 || chosen[r] >= V) return false;
+        if (tok_lp_cap < cap) {
+            if (d_tok_lp_logits) { cudaFree(d_tok_lp_logits); d_tok_lp_logits = nullptr; }
+            if (d_tok_lp_part) { cudaFree(d_tok_lp_part); d_tok_lp_part = nullptr; }
+            if (d_tok_lp_out) { cudaFree(d_tok_lp_out); d_tok_lp_out = nullptr; }
+            tok_lp_cap = 0;
+            // Allocated in the decode loop: on failure the request gets no records (answered as
+            // unsupported) instead of ending the process.
+            if (cudaMalloc(&d_tok_lp_logits, static_cast<size_t>(cap) * V * sizeof(float)) != cudaSuccess ||
+                cudaMalloc(&d_tok_lp_part, static_cast<size_t>(cap) * Q4_FIRST_LP_SLICES * sizeof(Q4FirstLpPart)) != cudaSuccess ||
+                cudaMalloc(&d_tok_lp_out, static_cast<size_t>(cap) * (Q4_FIRST_TOKEN_TOPK + 1) * sizeof(Q4TokLogprob)) != cudaSuccess) {
+                (void)cudaGetLastError();
+                if (d_tok_lp_logits) { cudaFree(d_tok_lp_logits); d_tok_lp_logits = nullptr; }
+                if (d_tok_lp_part) { cudaFree(d_tok_lp_part); d_tok_lp_part = nullptr; }
+                if (d_tok_lp_out) { cudaFree(d_tok_lp_out); d_tok_lp_out = nullptr; }
+                return false;
+            }
+            tok_lp_cap = cap;
+        }
+        lt.run_bf16_f32(target.lm_head_bf16, x, d_tok_lp_logits, n, V, 2048, stream);
+        for (int r = 0; r < n; ++r) {
+            const float* row = d_tok_lp_logits + static_cast<size_t>(r) * V;
+            Q4FirstLpPart* part = d_tok_lp_part + static_cast<size_t>(r) * Q4_FIRST_LP_SLICES;
+            q4_first_lp_part_k<<<Q4_FIRST_LP_SLICES, 256, 0, stream>>>(row, V, part);
+            q4_first_lp_merge_k<<<1, 256, 0, stream>>>(row, part, Q4_FIRST_LP_SLICES, chosen[r],
+                                                       d_tok_lp_out + static_cast<size_t>(r) * (Q4_FIRST_TOKEN_TOPK + 1));
+        }
+        out.resize(static_cast<size_t>(n) * (Q4_FIRST_TOKEN_TOPK + 1));
+        ENG_CUDA_CHECK(cudaMemcpyAsync(out.data(), d_tok_lp_out, out.size() * sizeof(Q4TokLogprob), cudaMemcpyDeviceToHost, stream));
+        ENG_CUDA_CHECK(cudaStreamSynchronize(stream));
+        return true;
     }
 
     void prefill_into_batch_slot(BatchStreamSlot& sl, std::vector<BatchStreamSlot*>* decode_interleave = nullptr) {
@@ -17722,6 +17773,7 @@ struct Q4Engine {
             q4_mark_seen_tok_k<<<1, 1, 0, stream>>>(slot_seen, first_tok);
         }
         if (sl.cb) sl.cb(first_tok, sl.cb_ctx);
+        if (sl.want_tok_logprobs && sl.lp_cb) sl.lp_cb(sl.first_lps.data(), static_cast<int>(sl.first_lps.size()), sl.cb_ctx);
         if (need_post_ttft_p_snap) {
             save_prefix_snapshot(P, /*allow_disk=*/false, sl.slot_id, d_last_pf_x_bf16);
         }
@@ -17922,15 +17974,38 @@ struct Q4Engine {
         }
     }
 
-    void step_batch_decode(std::vector<BatchStreamSlot*>& active, bool interleaved = false) {
+    void step_batch_decode(std::vector<BatchStreamSlot*>& active, bool interleaved = false, bool lp_only = false) {
         const int B = static_cast<int>(active.size());
         if (B <= 0) return;
+        if (!lp_only) {
+            // IPC flag 16: slots that want every token's logprobs decode in a step of their own with
+            // one row per slot and no drafts, so each token comes from the row it is scored on.
+            // The other slots take this step as before, without them.
+            // With other slots active, the logprob step runs on every Q4_TOK_LP_EVERY-th call (default 2),
+            // which bounds the extra forward the other slots wait for.
+            static const int s_tok_lp_every = []() { const char* e = getenv("Q4_TOK_LP_EVERY"); return e ? std::max(1, atoi(e)) : 2; }();
+            std::vector<BatchStreamSlot*> lp_slots, rest;
+            for (auto* s : active) (s->want_tok_logprobs ? lp_slots : rest).push_back(s);
+            if (!lp_slots.empty()) {
+                if (!rest.empty()) step_batch_decode(rest, interleaved, false);
+                if (rest.empty() || (tok_lp_turn++ % static_cast<uint64_t>(s_tok_lp_every)) == 0) {
+                    step_batch_decode(lp_slots, interleaved, true);
+                    // A foreign forward ran: prepared fast-path state of the other slots is stale,
+                    // as after an interleaved prefill.
+                    for (auto* other : rest) {
+                        other->w16_ready = false;
+                        other->w18_prepared_slot = -1;
+                    }
+                }
+                return;
+            }
+        }
         const bool want_code_moe = has_code_moe_cfg();
         const bool want_code_fence_trk = want_code_moe || (temp_code >= 0.0f) || (slot_v3() && h_tok_safety_lut.empty());
 
         // ---- Fast Path: Single Stream on Slot 0 -> Full UBTree-12 + Dual-SAM + Session-TAGE + Car #2 (0 ms B=1 overhead!) ----
-        if (B!=1 || active[0]->slot_id!=0 || active[0]->step_idx<=1) tier0.reset_sequence();
-        if (!interleaved && B == 1 && active[0]->slot_id == 0) {
+        if (!lp_only && (B!=1 || active[0]->slot_id!=0 || active[0]->step_idx<=1)) tier0.reset_sequence();
+        if (!lp_only && !interleaved && B == 1 && active[0]->slot_id == 0) {
             BatchStreamSlot* sl = active[0];
             // Rebind after any interleaved prefill or packed step. Do not
             // reset statistics or sampling counters when resuming a stream.
@@ -19378,6 +19453,7 @@ struct Q4Engine {
             M_b = std::min(M_b, capped_mb);
         }
         for (auto* sl : active) M_b = std::min(M_b, max_ctx - sl->pos);
+        if (lp_only) M_b = 1;
         const int K_b = M_b - 1;
 
         int j_ctx_b[ENG_MAX_BATCH];
@@ -19615,6 +19691,18 @@ struct Q4Engine {
         }
         ENG_CUDA_CHECK(cudaStreamSynchronize(stream));
 
+        // IPC flag 16: the token each slot emits this step and its log-probabilities from its row.
+        std::vector<Q4TokLogprob> lp_rows;
+        int32_t lp_chosen[ENG_MAX_BATCH];
+        if (lp_only) {
+            if (M_b != 1) throw std::logic_error("logprob step needs one row per slot");
+            for (int b = 0; b < B; ++b) {
+                lp_chosen[b] = (full_row[b] || temps_b[b] > 0.0f) ? h_pin->vout_b[b][0]
+                                                                  : static_cast<int32_t>(h_pin->top1_p[b] & 0xFFFFFFFFull);
+            }
+            if (!tok_logprobs_rows(x_buf, B, lp_chosen, lp_rows)) lp_rows.clear();
+        }
+
         // 4. Per-Stream Commit (Lazy GDN + Immediate PLE/QSA + Batched Drafter KV!) & Token Emit!
         int commit_pos_b[ENG_MAX_BATCH];
         int commit_L_b[ENG_MAX_BATCH];
@@ -19711,6 +19799,11 @@ struct Q4Engine {
                 sl->prop_reg.track_tok(v8_regime, bonus_tok);
                 if (slot_seen) q4_mark_seen_tok_k<<<1, 1, 0, stream>>>(slot_seen, bonus_tok);
                 if (sl->cb) sl->cb(bonus_tok, sl->cb_ctx);
+                if (lp_only && sl->lp_cb) {
+                    const bool have = !lp_rows.empty() && n_acc == 0 && lp_chosen[b] == bonus_tok;
+                    sl->lp_cb(have ? lp_rows.data() + static_cast<size_t>(b) * (Q4_FIRST_TOKEN_TOPK + 1) : nullptr,
+                              have ? Q4_FIRST_TOKEN_TOPK + 1 : 0, sl->cb_ctx);
+                }
                 if (q4_is_eos_tok(bonus_tok, sl->eos_id)) hit_eos = true;
             }
             sl->anchor = bonus_tok;
@@ -19769,6 +19862,20 @@ struct Q4Engine {
                 enqueue_drafter_store_ctx_kv(L_fwd, sl->pos, sid, 0);
             }
             ENG_CUDA_CHECK(cudaStreamSynchronize(stream));
+            // IPC flag 16: forward row k holds the hidden vector that precedes forced token k
+            // (the note, then </think>); each forced token gets its log-probability under that row.
+            std::vector<Q4TokLogprob> lp_forced;
+            if (sl->want_tok_logprobs && sl->lp_cb) {
+                int32_t forced[1 + kThinkCloseNoteLen];
+                for (int k = 0; k < L_fwd; ++k) forced[k] = (k < n_note) ? kThinkCloseNoteIds[k] : 248069;
+                if (!tok_logprobs_rows(x_buf, L_fwd, forced, lp_forced)) lp_forced.clear();
+            }
+            auto emit_forced_lp = [&](int k) {
+                if (!sl->want_tok_logprobs || !sl->lp_cb) return;
+                const bool have = !lp_forced.empty();
+                sl->lp_cb(have ? lp_forced.data() + static_cast<size_t>(k) * (Q4_FIRST_TOKEN_TOPK + 1) : nullptr,
+                          have ? Q4_FIRST_TOKEN_TOPK + 1 : 0, sl->cb_ctx);
+            };
             if (prefix_cache.enabled && debug_dump_dir.empty() && sid == prefix_cache.active_slot_id) {
                 prefix_cache.cached_tokens.push_back(sl->anchor);
                 for (int ni = 0; ni < n_note; ++ni) prefix_cache.cached_tokens.push_back(kThinkCloseNoteIds[ni]);
@@ -19786,6 +19893,7 @@ struct Q4Engine {
                 sl->ctx.track_tok(tnote, h_tok_safety_lut, judge_lut_ver, judge_code_strict, want_code_fence_trk);
                 sl->prop_reg.track_tok(v8_regime, tnote);
                 if (sl->cb) sl->cb(tnote, sl->cb_ctx);
+                emit_forced_lp(ni);
             }
             constexpr int32_t kThinkEndId = 248069;
             if (slot_seen) q4_mark_seen_tok_k<<<1,1,0,stream>>>(slot_seen,kThinkEndId);
@@ -19795,6 +19903,7 @@ struct Q4Engine {
             sl->prop_reg.track_tok(v8_regime, kThinkEndId);
             sl->ctx.think_breaks_cnt++;
             if (sl->cb) sl->cb(kThinkEndId, sl->cb_ctx);
+            emit_forced_lp(n_note);
             fprintf(stderr, "[q4_think_guard] Slot %d broke deliberation loop after %d think tokens (reason=%s, pos=%d, close_note=%d) -> emitted </think>\n",
                     sid, prev_think_toks, brk_why, sl->pos, n_note);
             sl->anchor = kThinkEndId;
@@ -20368,6 +20477,10 @@ struct Q4Engine {
         if (d_last_pf_x_bf16) { cudaFree(d_last_pf_x_bf16); d_last_pf_x_bf16 = nullptr; }
         if (d_first_lps) { cudaFree(d_first_lps); d_first_lps = nullptr; }
         if (d_first_lp_part) { cudaFree(d_first_lp_part); d_first_lp_part = nullptr; }
+        if (d_tok_lp_logits) { cudaFree(d_tok_lp_logits); d_tok_lp_logits = nullptr; }
+        if (d_tok_lp_part) { cudaFree(d_tok_lp_part); d_tok_lp_part = nullptr; }
+        if (d_tok_lp_out) { cudaFree(d_tok_lp_out); d_tok_lp_out = nullptr; }
+        tok_lp_cap = 0;
         lt.destroy_cache();
         if (lt.lt) cublasLtDestroy(lt.lt);
         if (lt.ws) cudaFree(lt.ws);
@@ -20632,6 +20745,15 @@ static void ipc_token_cb(int32_t tok, void* vctx) {
     if (!write_exact(c->conn_fd, &pkt, sizeof(pkt))) c->disconnected = true;
 }
 
+// IPC flag 16: after a token packet, uint32 n then n (int32 id, float logprob); n = 0 when unavailable.
+static void ipc_tok_lp_cb(const Q4TokLogprob* lps, int n, void* vctx) {
+    auto* c = reinterpret_cast<IpcStreamCtx*>(vctx);
+    if (c->disconnected) return;
+    const uint32_t un = (lps != nullptr && n > 0) ? static_cast<uint32_t>(n) : 0u;
+    if (!write_exact(c->conn_fd, &un, sizeof(un)) ||
+        (un > 0 && !write_exact(c->conn_fd, lps, un * sizeof(Q4TokLogprob)))) c->disconnected = true;
+}
+
 static bool ipc_abort_cb(void* vctx) {
     if (!vctx) return false;
     auto* c = reinterpret_cast<IpcStreamCtx*>(vctx);
@@ -20862,6 +20984,8 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path, 
         sl.first_lps.clear();
         sl.want_first_logprobs  = false;
         sl.utility_no_clobber   = false;
+        sl.want_tok_logprobs    = false;
+        sl.lp_cb = nullptr;
         sl.cache_salt = 0;
         sl.active = false;
         sl.finished = false;
@@ -21062,6 +21186,9 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path, 
             sl.want_first_logprobs  = ((hdr.flags & 8u) != 0u);
             sl.want_think_cap_50pct = ((hdr.flags & 2u) != 0u);
             sl.utility_no_clobber   = ((hdr.flags & 4u) != 0u);
+            // Flag 16 requires flag 8, which scores the first token in the prefill.
+            sl.want_tok_logprobs    = ((hdr.flags & 16u) != 0u) && sl.want_first_logprobs;
+            sl.lp_cb = (is_master && sl.want_tok_logprobs) ? ipc_tok_lp_cb : nullptr;
 
             const int P_cur = static_cast<int>(sl.prompt_ids.size());
             const bool can_coalesce_short = (eng.tp_size == 1 && !eng.fixed_tree_ipc() && s_ragged_short_pf > 0 && eng.max_batch > 1 &&
