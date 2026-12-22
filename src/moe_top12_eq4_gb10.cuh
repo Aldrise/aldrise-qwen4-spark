@@ -20,7 +20,8 @@ __global__ void __launch_bounds__(1024) route12(
     int* __restrict__ nactive, int* __restrict__ counts, int* __restrict__ toks,
     int* __restrict__ slots, float* __restrict__ weights, int M,
     const int* __restrict__ src_row=nullptr,
-    const unsigned long long* __restrict__ think_mask=nullptr, int rows_per_slot=1) {
+    const unsigned long long* __restrict__ think_mask=nullptr, int rows_per_slot=1,
+    const uint8_t* __restrict__ expert_keep=nullptr) {
     const int tid=threadIdx.x, m=(RankOnly ? blockIdx.x*blockDim.x : 0)/32+(tid>>5), lane=tid&31;
     __shared__ unsigned mask[256];
     __shared__ int scan[8], base[256];
@@ -39,6 +40,13 @@ __global__ void __launch_bounds__(1024) route12(
         for (int i=0;i<8;i++) x[i]=r[lane+32*i];
         if (think_mask && !((*think_mask >> (m/rows_per_slot)) & 1ull)) keff=8;
         float vmax=0.f, s8=0.f;
+        // Batch-LOD: non-kept experts are masked before ranking, so slot 0
+        // cannot select an excluded expert. The global expert pool shrinks
+        // but each token still picks keff.
+        if (expert_keep) {
+            #pragma unroll
+            for(int i=0;i<8;i++) if(!expert_keep[lane+32*i]) x[i]=-CUDART_INF_F;
+        }
         #pragma unroll 1
         for (int k=0;k<keff;k++) {
             float v=-CUDART_INF_F;
