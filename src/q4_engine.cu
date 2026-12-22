@@ -772,6 +772,24 @@ struct Q4PrefixCache {
     std::vector<int32_t>             cached_tokens;
     std::vector<Q4PrefixSnapshotPtr> snaps;
     std::vector<Q4ArchivedPrefixSlot> archived; // LRU: front=oldest, back=MRU
+    // Q4_SLOT_SNAPS=1: host snapshots of each non-active slot's current prompt (active slot uses `snaps`).
+    std::vector<Q4PrefixSnapshotPtr> slot_snaps[ENG_MAX_BATCH];
+
+    static bool slot_snaps_on() {
+        static const bool on = []() { const char* e = getenv("Q4_SLOT_SNAPS"); return e && atoi(e) > 0; }();
+        return on;
+    }
+
+    // Keep the first two (tools/system setup boundaries needed by new tasks) and the last two (recent turns).
+    static void prune_snaps(std::vector<Q4PrefixSnapshotPtr>& v) {
+        std::stable_sort(v.begin(), v.end(), [](const Q4PrefixSnapshotPtr& a, const Q4PrefixSnapshotPtr& b) {
+            return a->pos < b->pos || (a->pos == b->pos && a->has_last_x && !b->has_last_x);
+        });
+        v.erase(std::unique(v.begin(), v.end(), [](const Q4PrefixSnapshotPtr& a, const Q4PrefixSnapshotPtr& b) {
+            return a->pos == b->pos;
+        }), v.end());
+        if (v.size() > 4) v.erase(v.begin() + 2, v.end() - 2);
+    }
 
     void flush_writer() {
         if (asnap_writer_thread.joinable()) asnap_writer_thread.join();
@@ -790,6 +808,7 @@ struct Q4PrefixCache {
     void clear() {
         clear_active();
         archived.clear();
+        for (auto& v : slot_snaps) v.clear();
     }
 
     static int find_best_snap_in(
@@ -3842,7 +3861,8 @@ struct Q4Engine {
         }
 
         if (static_cast<int>(prefix_cache.snaps.size()) >= Q4PrefixCache::MAX_SNAPS_PER_SLOT) {
-            prefix_cache.snaps.erase(prefix_cache.snaps.begin());
+            const bool keep_setup = Q4PrefixCache::slot_snaps_on() && prefix_cache.snaps.size() > 4;
+            prefix_cache.snaps.erase(prefix_cache.snaps.begin() + (keep_setup ? 2 : 0));
         }
         // M1 Fix: Cap active GPU-resident snapshots to <= 3 (~180..370 MiB max even at T=3 Looped-Qwen4),
         // demoting older active snapshots to host RAM so 32-slot long-prompt runs never consume 2.3..3.95 GiB VRAM!
@@ -4454,9 +4474,13 @@ struct Q4Engine {
             }
         }
         if (!absorbed) return;
-        std::sort(slot.snaps.begin(), slot.snaps.end(), [](const Q4PrefixSnapshotPtr& a, const Q4PrefixSnapshotPtr& b) { return a->pos < b->pos; });
-        slot.snaps.erase(std::unique(slot.snaps.begin(), slot.snaps.end(), [](const Q4PrefixSnapshotPtr& a, const Q4PrefixSnapshotPtr& b) { return a->pos == b->pos; }), slot.snaps.end());
-        while (static_cast<int>(slot.snaps.size()) > Q4PrefixCache::MAX_SNAPS_PER_SLOT) slot.snaps.erase(slot.snaps.begin());
+        if (Q4PrefixCache::slot_snaps_on()) {
+            Q4PrefixCache::prune_snaps(slot.snaps);
+        } else {
+            std::sort(slot.snaps.begin(), slot.snaps.end(), [](const Q4PrefixSnapshotPtr& a, const Q4PrefixSnapshotPtr& b) { return a->pos < b->pos; });
+            slot.snaps.erase(std::unique(slot.snaps.begin(), slot.snaps.end(), [](const Q4PrefixSnapshotPtr& a, const Q4PrefixSnapshotPtr& b) { return a->pos == b->pos; }), slot.snaps.end());
+            while (static_cast<int>(slot.snaps.size()) > Q4PrefixCache::MAX_SNAPS_PER_SLOT) slot.snaps.erase(slot.snaps.begin());
+        }
         slot.total_bytes = archived_slot_bytes(slot);
     }
 
@@ -4484,7 +4508,13 @@ struct Q4Engine {
         if (!arch_cap) return;
         size_t estimate = archive_prefix_bytes(pos);
         bool eligible = false;
-        for (const auto& snap : prefix_cache.snaps) {
+        std::vector<Q4PrefixSnapshotPtr> arch_snaps = prefix_cache.snaps;
+        if (Q4PrefixCache::slot_snaps_on()) {
+            arch_snaps.erase(std::remove_if(arch_snaps.begin(), arch_snaps.end(),
+                                            [&](const Q4PrefixSnapshotPtr& x) { return !x || x->pos > pos; }), arch_snaps.end());
+            Q4PrefixCache::prune_snaps(arch_snaps);
+        }
+        for (const auto& snap : arch_snaps) {
             if (!snap || snap->pos > pos) continue;
             eligible = true;
             estimate += snap->byte_size();
@@ -4519,7 +4549,7 @@ struct Q4Engine {
         slot.dspark_slot = prefix_cache.active_dspark_slot_tag;
         slot.salt_tag = prefix_cache.active_salt_tag;
         slot.cached_tokens.assign(prefix_cache.cached_tokens.begin(), prefix_cache.cached_tokens.begin() + pos);
-        for (const auto& s : prefix_cache.snaps) {
+        for (const auto& s : arch_snaps) {
             if (s->pos <= pos) {
                 slot.snaps.push_back(s->on_gpu ? snapshot_to_host(*s) : s);
             }
@@ -4593,31 +4623,8 @@ struct Q4Engine {
         prefix_cache.evict_to_budget();
     }
 
-    // Archive a non-active batch slot directly into host LRU when it completes at MAX_BATCH > 1
-    void archive_finished_slot(int slot_id, int pos, const std::vector<int32_t>& tok_seq, uint64_t salt_tag) {
-        if (!prefix_cache.enabled || !debug_dump_dir.empty()) return;
-        if (pos < Q4PrefixCache::ARCHIVE_MIN_POS || static_cast<int>(tok_seq.size()) < pos) return;
-        const size_t arch_cap = Q4PrefixCache::max_archive_bytes();
-        const size_t ring = drafter.loaded ? size_t(std::min(pos, ENG_DR_RING_CAP)) *
-            Q4Plan::DRAFT_NUM_LAYERS * Q4Plan::DRAFT_HKV * 128 * 2 : 0;
-        const size_t snap_bytes = slot_gdn_ssm_elems() * (gdn_state_fp16 ? sizeof(uint16_t) : sizeof(float))
-            + (gdn_state_fp16 ? slot_gdn_sc_elems() * sizeof(float) : 0)
-            + (slot_gdn_conv_elems() + slot_ple_conv_elems() + slot_qsa_tail_elems() + ring) * sizeof(uint16_t)
-            + 2 * sizeof(int32_t);
-        if (!arch_cap || archive_prefix_bytes(pos) + snap_bytes > arch_cap) return;
-        vmm_ensure(slot_id, pos);
-        for (const auto& ex : prefix_cache.archived) {
-            if (ex.kv_is_bf16 == kv_is_bf16 && ex.qsa_k_bf16 == qsa_k_bf16 && ex.salt_tag == salt_tag && ex.saved_pos >= pos &&
-                std::equal(tok_seq.begin(), tok_seq.begin() + pos, ex.cached_tokens.begin())) {
-                return;
-            }
-        }
-        if (pos <= 2048) {
-            for (auto it = prefix_cache.archived.begin(); it != prefix_cache.archived.end(); ) {
-                if (it->saved_pos <= 2048) it = prefix_cache.archived.erase(it);
-                else ++it;
-            }
-        }
+    // Exact state of one slot after `pos` committed tokens, copied to host RAM. The caller synchronizes the stream.
+    std::shared_ptr<Q4PrefixSnapshot> host_snapshot_of_slot(int slot_id, int pos) {
         const size_t sid = static_cast<size_t>(slot_id);
         auto h = std::make_shared<Q4PrefixSnapshot>();
         h->pos = pos;
@@ -4658,6 +4665,46 @@ struct Q4Engine {
                                                dr_cpy_e * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
             }
         }
+        return h;
+    }
+
+    void save_slot_snapshot(int slot_id, int pos) {
+        if (pos <= 0 || slot_id < 0 || slot_id >= ENG_MAX_BATCH) return;
+        for (const auto& x : prefix_cache.slot_snaps[slot_id]) if (x && x->pos == pos) return;
+        flush_c1_pending_gdn();
+        auto h = host_snapshot_of_slot(slot_id, pos);
+        ENG_CUDA_CHECK(cudaStreamSynchronize(stream));
+        prefix_cache.slot_snaps[slot_id].push_back(std::move(h));
+    }
+
+    // Archive a non-active batch slot directly into host LRU when it completes at MAX_BATCH > 1
+    void archive_finished_slot(int slot_id, int pos, const std::vector<int32_t>& tok_seq, uint64_t salt_tag) {
+        if (!prefix_cache.enabled || !debug_dump_dir.empty()) return;
+        if (pos < Q4PrefixCache::ARCHIVE_MIN_POS || static_cast<int>(tok_seq.size()) < pos) return;
+        const size_t arch_cap = Q4PrefixCache::max_archive_bytes();
+        const size_t ring = drafter.loaded ? size_t(std::min(pos, ENG_DR_RING_CAP)) *
+            Q4Plan::DRAFT_NUM_LAYERS * Q4Plan::DRAFT_HKV * 128 * 2 : 0;
+        const size_t snap_bytes = slot_gdn_ssm_elems() * (gdn_state_fp16 ? sizeof(uint16_t) : sizeof(float))
+            + (gdn_state_fp16 ? slot_gdn_sc_elems() * sizeof(float) : 0)
+            + (slot_gdn_conv_elems() + slot_ple_conv_elems() + slot_qsa_tail_elems() + ring) * sizeof(uint16_t)
+            + 2 * sizeof(int32_t);
+        if (!arch_cap || archive_prefix_bytes(pos) + snap_bytes > arch_cap) return;
+        vmm_ensure(slot_id, pos);
+        for (const auto& ex : prefix_cache.archived) {
+            if (ex.kv_is_bf16 == kv_is_bf16 && ex.qsa_k_bf16 == qsa_k_bf16 && ex.salt_tag == salt_tag && ex.saved_pos >= pos &&
+                std::equal(tok_seq.begin(), tok_seq.begin() + pos, ex.cached_tokens.begin())) {
+                return;
+            }
+        }
+        if (pos <= 2048) {
+            for (auto it = prefix_cache.archived.begin(); it != prefix_cache.archived.end(); ) {
+                if (it->saved_pos <= 2048) it = prefix_cache.archived.erase(it);
+                else ++it;
+            }
+        }
+        const size_t sid = static_cast<size_t>(slot_id);
+        if (Q4PrefixCache::slot_snaps_on()) flush_c1_pending_gdn();
+        auto h = host_snapshot_of_slot(slot_id, pos);
 
         Q4ArchivedPrefixSlot slot{};
         slot.saved_pos = pos;
@@ -4667,7 +4714,12 @@ struct Q4Engine {
         slot.dspark_slot = active_dspark_slot;
         slot.salt_tag = salt_tag;
         slot.cached_tokens.assign(tok_seq.begin(), tok_seq.begin() + pos);
+        if (Q4PrefixCache::slot_snaps_on()) {
+            for (const auto& x : prefix_cache.slot_snaps[slot_id]) if (x && x->pos < pos) slot.snaps.push_back(x);
+            prefix_cache.slot_snaps[slot_id].clear();
+        }
         slot.snaps.push_back(h);
+        if (Q4PrefixCache::slot_snaps_on()) Q4PrefixCache::prune_snaps(slot.snaps);
 
         const size_t elem_b = kv_is_bf16 ? 2 : 1;
         const size_t row_b = static_cast<size_t>(dims().attn_kv_dim) * elem_b;
@@ -4707,12 +4759,7 @@ struct Q4Engine {
             }
         }
         ENG_CUDA_CHECK(cudaStreamSynchronize(stream));
-        slot.total_bytes = slot.attn_k.size() + slot.attn_v.size()
-                         + slot.qsa_k_cache.size() * sizeof(uint16_t)
-                         + slot.qsa_k_q4.size() * sizeof(uint4)
-                         + slot.qsa_k_s8.size() * sizeof(uint32_t)
-                         + slot.cached_tokens.size() * sizeof(int32_t)
-                         + h->byte_size();
+        slot.total_bytes = archived_slot_bytes(slot);
         if (slot.total_bytes > arch_cap) return;
         absorb_superseded_archives(slot);
         trim_archive_snaps(slot);
@@ -4793,7 +4840,7 @@ struct Q4Engine {
         }
     }
 
-    void copy_prefix_slot_d2d(int src_slot, int dst_slot, int pos) {
+    void copy_prefix_slot_d2d(int src_slot, int dst_slot, int pos, bool copy_ring = true) {
         if (src_slot == dst_slot || pos <= 0) return;
         vmm_ensure(src_slot, pos);
         vmm_ensure(dst_slot, pos);
@@ -4847,7 +4894,7 @@ struct Q4Engine {
                 }
             }
         }
-        if (drafter.loaded && dr_k_ctx && dr_v_ctx) {
+        if (copy_ring && drafter.loaded && dr_k_ctx && dr_v_ctx) {
             const int n_ring = std::min(pos, ENG_DR_RING_CAP);
             if (n_ring > 0) {
                 const size_t dr_row_e = static_cast<size_t>(Q4Plan::DRAFT_HKV) * 128;
@@ -4869,6 +4916,7 @@ struct Q4Engine {
     bool find_and_restore_prefix(const std::vector<int32_t>& prompt_ids, int& restored_pos, uint64_t req_salt = 0, bool force_no_restore = false, int slot_id = 0, bool no_adopt_active = false, bool allow_full_last_x = false) {
         restored_pos = 0;
         flush_c1_pending_gdn();
+        if (slot_id >= 0 && slot_id < ENG_MAX_BATCH) prefix_cache.slot_snaps[slot_id].clear();
         if (!prefix_cache.enabled || !debug_dump_dir.empty()) {
             reset_kv_slot(slot_id);
             if (slot_id == prefix_cache.active_slot_id) prefix_cache.clear_active();
@@ -4927,11 +4975,18 @@ struct Q4Engine {
 
         if (act_pos > 0 && act_pos >= best_arch_pos) {
             // Fast Active Hit: pure async D2D (~0.3 ms, ZERO sync before M=1 graphed prefill!)
-            const auto& snap = *prefix_cache.snaps[act_idx];
+            // Q4_SLOT_SNAPS=1: save an idle active conversation before a partial hit cuts >4096 tokens off it.
+            const Q4PrefixSnapshotPtr snap_hold = prefix_cache.snaps[act_idx];
+            if (Q4PrefixCache::slot_snaps_on() && !pc_other_busy &&
+                std::min(cur_pos, static_cast<int>(prefix_cache.cached_tokens.size())) - act_pos >= 4096) {
+                archive_active_prefix();
+            }
+            const auto& snap = *snap_hold;
             vmm_ensure(slot_id, act_pos);
             restore_snapshot_states(snap, slot_id);
             if (slot_id != prefix_cache.active_slot_id) {
-                copy_prefix_slot_d2d(prefix_cache.active_slot_id, slot_id, act_pos);
+                copy_prefix_slot_d2d(prefix_cache.active_slot_id, slot_id, act_pos,
+                                     /*copy_ring=*/!(Q4PrefixCache::slot_snaps_on() && snap.dr_ring_rows > 0));
             }
             if (!pc_other_busy) {
                 cur_pos = act_pos;
@@ -4943,6 +4998,16 @@ struct Q4Engine {
                     if (s->pos <= act_pos) kept.push_back(s);
                 }
                 prefix_cache.snaps = std::move(kept);
+            } else if (Q4PrefixCache::slot_snaps_on()) {
+                // The busy active session stays in place; inherit its setup snapshots and the matched snapshot.
+                std::vector<Q4PrefixSnapshotPtr> inh;
+                for (const auto& x : prefix_cache.snaps) {
+                    if (x && x->pos <= act_pos && (inh.size() < 2 || x->pos == act_pos)) {
+                        inh.push_back(x->on_gpu ? snapshot_to_host(*x) : x);
+                    }
+                }
+                ENG_CUDA_CHECK(cudaStreamSynchronize(stream));
+                prefix_cache.slot_snaps[slot_id] = std::move(inh);
             }
             if (enable_sam && sam_clear) sam_clear(0, slot_id);
         if (enable_template_sam && template_sam_clear) template_sam_clear(slot_id);
@@ -5034,6 +5099,14 @@ struct Q4Engine {
             if (enable_sam && sam_clear) sam_clear(0, slot_id);
         if (enable_template_sam && template_sam_clear) template_sam_clear(slot_id);
             ENG_CUDA_CHECK(cudaStreamSynchronize(stream));
+            if (!adopt_arch && Q4PrefixCache::slot_snaps_on()) {
+                for (const auto& x : chosen->snaps) {
+                    if (x && x->pos <= best_arch_pos) prefix_cache.slot_snaps[slot_id].push_back(x);
+                }
+                std::rotate(prefix_cache.archived.begin() + best_arch_slot,
+                            prefix_cache.archived.begin() + best_arch_slot + 1,
+                            prefix_cache.archived.end()); // refresh LRU to MRU
+            }
             restored_pos = best_arch_pos;
             return true;
         }
@@ -17145,6 +17218,9 @@ struct Q4Engine {
         if (sl.has_vision) q4_set_vis_chunk_base_k<<<1, 1, 0, stream>>>(-1, 0);
         if (d_lp_tids) cudaFree(d_lp_tids);
         if (d_lp_out)  cudaFree(d_lp_out);
+        if (sl.slot_id >= 0 && sl.slot_id < ENG_MAX_BATCH) {
+            prefix_cache.slot_snaps[sl.slot_id].clear();
+        }
         if (drop_active_prefix && prefix_cache.active_slot_id == sl.slot_id) {
             prefix_cache.clear_active();
             cur_pos = 0;
@@ -17663,8 +17739,10 @@ struct Q4Engine {
 
         const bool use_pc = prefix_cache.enabled && debug_dump_dir.empty() && (sl.slot_id == prefix_cache.active_slot_id);
         const bool do_p_minus_1_snap = use_pc && (P > 32);
+        const bool side_pc = Q4PrefixCache::slot_snaps_on() && !use_pc && prefix_cache.enabled && debug_dump_dir.empty() &&
+                             !sl.utility_no_clobber && !sl.want_prompt_logprobs && !sl.has_vision && P > 2048;
         int sys_snap_pos = 0;
-        if (do_p_minus_1_snap && P > 512) {
+        if ((do_p_minus_1_snap || side_pc) && P > 512) {
             // Snapshot at the second-to-last `<|im_end|>` (248046) — end of system/tools block or previous assistant turn —
             // when >= 512 tokens and trailing user turn <= 4096 tokens (keeps 32K+ single-turn cold prefill benchmarks 100% graphed!).
             int seen = 0;
@@ -17680,6 +17758,39 @@ struct Q4Engine {
                     }
                 }
             }
+        }
+        // Q4_SLOT_SNAPS=1: also capture the first two `<|im_end|>` boundaries (tools block, then system prompt)
+        // so tasks opening with a long user message (>4096 tokens) or multi-turn conversations always leave
+        // both reusable setup snapshots behind.
+        int sys_snap_next = 0;
+        int sys_snap_after = 0;
+        if (Q4PrefixCache::slot_snaps_on() && (do_p_minus_1_snap || side_pc) && P > 2048) {
+            int scan = 0;
+            int found_snaps[2] = {0, 0};
+            int n_found = 0;
+            while (scan < P - 2 && n_found < 2) {
+                while (scan < P - 2 && cids[scan] != 248046) ++scan;
+                if (scan >= P - 2) break;
+                int cut = scan + 1;
+                if (cut < P - 2 && cids[cut] == 198) ++cut;
+                const int boundary = cut & ~63;
+                if (boundary >= 2048 && boundary > off && boundary < P - 1 &&
+                    (n_found == 0 || boundary > found_snaps[n_found - 1])) {
+                    found_snaps[n_found++] = boundary;
+                }
+                ++scan;
+            }
+            int merged[3] = {0, 0, 0};
+            int n_merged = 0;
+            auto push_unique = [&](int pos) {
+                if (pos <= 0 || (n_merged > 0 && pos <= merged[n_merged - 1])) return;
+                if (n_merged < 3) merged[n_merged++] = pos;
+            };
+            for (int k = 0; k < n_found; ++k) push_unique(found_snaps[k]);
+            push_unique(sys_snap_pos);
+            if (n_merged > 0) sys_snap_pos = merged[0];
+            if (n_merged > 1) sys_snap_next = merged[1];
+            if (n_merged > 2) sys_snap_after = merged[2];
         }
         int pf_chunk_req = disagg_macro_pf_chunk();
         if (prefill_chunk_auto) {
@@ -17807,12 +17918,14 @@ struct Q4Engine {
                 cudaEventDestroy(pf_e0); cudaEventDestroy(pf_e1);
             }
             if (drafter.loaded && use_draft_state) {
-                const int dr_m = (sl.pos == 0 && !is_last_chunk &&
+                const bool snap_end = Q4PrefixCache::slot_snaps_on() && sys_snap_pos > 0 && (side_pc || do_p_minus_1_snap) &&
+                                      sl.pos < sys_snap_pos && chunk_end > sys_snap_pos - ENG_DR_RING_CAP;
+                const int dr_m = (sl.pos == 0 && !is_last_chunk && !snap_end &&
                                   (P - (sl.pos + chunk) >= ENG_DR_RING_CAP - drafter_sink_pins))
                                      ? drafter_sink_pins : chunk;
                 if (need_dr_ctx) enqueue_drafter_store_ctx_kv(
                     dr_m, sl.pos, sl.slot_id, 0, nullptr,
-                    is_last_chunk || (P - (sl.pos + chunk) < ENG_DR_RING_CAP - drafter_sink_pins));
+                    is_last_chunk || snap_end || (P - (sl.pos + chunk) < ENG_DR_RING_CAP - drafter_sink_pins));
                 sl.dr_ctx_pos = sl.pos + chunk;
             }
             if (use_pc) {
@@ -17829,6 +17942,12 @@ struct Q4Engine {
                 save_prefix_snapshot(sl.pos, /*allow_disk=*/false, sl.slot_id);
                 if (off == p_snap_pos) pending_disk_snap_pos = sl.pos;
                 last_snap_pos = sl.pos;
+            }
+            if (side_pc && !is_last_chunk && sys_snap_pos > 0 && off == sys_snap_pos) save_slot_snapshot(sl.slot_id, sl.pos);
+            if (sys_snap_next > 0 && off == sys_snap_pos) {
+                sys_snap_pos = sys_snap_next;
+                sys_snap_next = sys_snap_after;
+                sys_snap_after = 0;
             }
 
             if (is_last_chunk) {
@@ -17959,6 +18078,7 @@ struct Q4Engine {
         if (need_post_ttft_p_snap) {
             save_prefix_snapshot(P, /*allow_disk=*/false, sl.slot_id, d_last_pf_x_bf16);
         }
+        if (side_pc && sl.pos == P) save_slot_snapshot(sl.slot_id, P);
         if (pending_disk_snap_pos > 0) {
             save_prefix_snapshot(pending_disk_snap_pos, /*allow_disk=*/true, sl.slot_id);
         }
@@ -21478,6 +21598,7 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path, 
                         fr / 1073741824.0, eng.vmm_kv.mapped_bytes() / 1073741824.0);
             }
         }
+        eng.prefix_cache.slot_snaps[s].clear();
         eng.slot_busy[s] = false;
         sl.prompt_lps.clear();
         sl.want_prompt_logprobs = false;
