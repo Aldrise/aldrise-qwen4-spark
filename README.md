@@ -1,6 +1,8 @@
 # ALDRISE Engine V8.3
 
-[Technical Release Notes](https://aldrise.com/releases/v8-3/) · [Weights & Sidecars (Hugging Face)](https://huggingface.co/ALDRISE/Qwen4-35B-A3B-ALDRISE-SM121)
+[![ALDRISE Engine V8.3](assets/aldrise-v83-release.gif)](https://aldrise.com/assets/aldrise-v83-release.mp4)
+
+[Watch full silent 1080p60 release video](https://aldrise.com/assets/aldrise-v83-release.mp4) · [Technical Release Notes](https://aldrise.com/releases/v8-3/) · [Weights & Sidecars (Hugging Face)](https://huggingface.co/ALDRISE/Qwen4-35B-A3B-ALDRISE-SM121)
 
 Run `Qwen4-35B-A3B` on **1 to 4 NVIDIA DGX Sparks** (`GB10 sm_121a`, stock CUDA 13.0) with up to **1,048,576 tokens** of context, eight concurrent requests (`TP = 1`), and **zero Docker or Python runtime dependencies** in native C++17 mode.
 
