@@ -10800,21 +10800,25 @@ struct Q4Engine {
                 }
             };
             if (decode12) {
-                // Batch-LOD (opt-in): when --batch-ecap is enabled, cap the
-                // global expert pool to eff_becap before top-keff ranking.
-                const bool is_b_outer = (batch_ecap_outer > 0) &&
-                    (layer < batch_ecap_outer || layer >= Q4Plan::NUM_LAYERS - batch_ecap_outer);
-                const int eff_becap = (bmeta_dev && batch_B >= 2 && batch_ecap >= 8 && batch_ecap < 256 && !is_b_outer) ? batch_ecap : 0;
-                const uint8_t* keep = nullptr;
-                if (eff_becap > 0) {
-                    moe_batch_ecap_mass_k<<<M, 32, 0, stream>>>(router_out, sh_gate_sig, d_batch_exp_mass, M);
-                    moe_batch_ecap_select_k<<<1, 256, 0, stream>>>(d_batch_exp_mass, d_batch_exp_keep, eff_becap);
-                    keep = d_batch_exp_keep;
-                }
                 // Probe the original tree with eight IDs per row. Select
                 // retained rows before indexing their twelve assignments.
-                if (cut17) qbr2::route<8><<<M,32,0,stream>>>(router_out,topk_ids,topk_wts,sh_gate_sig,0);
-                else route12(nullptr,keep);
+                if (cut17) {
+                    qbr2::route<8><<<M,32,0,stream>>>(router_out,topk_ids,topk_wts,sh_gate_sig,0);
+                } else {
+                    // Batch-LOD (opt-in): when --batch-ecap is enabled (>= 12 so every row still
+                    // ranks all keff <= 12 experts cleanly), cap the global expert pool before ranking.
+                    const bool is_b_outer = (batch_ecap_outer > 0) &&
+                        (layer < batch_ecap_outer || layer >= Q4Plan::NUM_LAYERS - batch_ecap_outer);
+                    const int eff_becap = (bmeta_dev && batch_B >= 2 && batch_ecap >= 12 && batch_ecap < 256 && !is_b_outer) ? batch_ecap : 0;
+                    const uint8_t* keep = nullptr;
+                    if (eff_becap > 0) {
+                        moe_batch_ecap_mass_k<<<M, 32, 0, stream>>>(router_out, sh_gate_sig, d_batch_exp_mass, M);
+                        moe_batch_ecap_select_k<<<1, 256, 0, stream>>>(d_batch_exp_mass, d_batch_exp_keep, eff_becap);
+                        keep = d_batch_exp_keep;
+                        eff_ecap = eff_becap;
+                    }
+                    route12(nullptr,keep);
+                }
             } else if (is_dec && (!commit_direct || M == 1)) {
                 const bool is_outer_l = (moe_ecap_outer > 0) &&
                     (layer < moe_ecap_outer || layer >= Q4Plan::NUM_LAYERS - moe_ecap_outer);
@@ -11069,17 +11073,7 @@ struct Q4Engine {
                     w17::w17_stash_k<<<dim3(21,15),128,0,stream>>>(st,&out->keep,M);
                 }
                 // Logits are still in pre-cut order. S1 reads compact activations.
-                // Batch-LOD (opt-in): same keep-mask gating as the other decode12 path.
-                const bool is_b_outer2 = (batch_ecap_outer > 0) &&
-                    (layer < batch_ecap_outer || layer >= Q4Plan::NUM_LAYERS - batch_ecap_outer);
-                const int eff_becap2 = (bmeta_dev && batch_B >= 2 && batch_ecap >= 8 && batch_ecap < 256 && !is_b_outer2) ? batch_ecap : 0;
-                const uint8_t* keep2 = nullptr;
-                if (eff_becap2 > 0) {
-                    moe_batch_ecap_mass_k<<<M, 32, 0, stream>>>(router_out, sh_gate_sig, d_batch_exp_mass, M);
-                    moe_batch_ecap_select_k<<<1, 256, 0, stream>>>(d_batch_exp_mass, d_batch_exp_keep, eff_becap2);
-                    keep2 = d_batch_exp_keep;
-                }
-                if (decode12) route12(out->keep.prev,keep2);
+                if (decode12) route12(out->keep.prev,nullptr);
                 else moe_build_buckets_dyn_k<<<1,256,0,stream>>>(topk_ids,topk_wts,moe_active_exps,
                     moe_active_offs,moe_num_active,moe_exp_counts,moe_exp_toks,moe_exp_slots,moe_exp_wts,M);
                 mark18(w16p::Cut);
@@ -11098,7 +11092,7 @@ struct Q4Engine {
             // ---- Routed 256E MoE Stage 1 + Stage 2 (QTIP L=16 HYB-2048 TC OR Native NVFP4 TC; Symmetric TP=1 & TP=2!) ----
             p_end(sp_out->moe_route_ms);
             p_start();
-            const int max_e = decode12 ? std::min(256,12*M) : w11_live ? w11_keep*8 : is_dec ? std::min(256, (eff_ecap > 0 && M >= 2) ? eff_ecap : (M * 8)) : (eff_ecap > 0 ? eff_ecap : 256);
+            const int max_e = decode12 ? std::min(256, (eff_ecap > 0 && M >= 2) ? eff_ecap : (12 * M)) : w11_live ? w11_keep*8 : is_dec ? std::min(256, (eff_ecap > 0 && M >= 2) ? eff_ecap : (M * 8)) : (eff_ecap > 0 ? eff_ecap : 256);
             const dim3 g1_moe(max_e, d.moe_n_blks);
             const dim3 g2_moe(max_e, 16);
             static int env_qtip_mt = -1;
