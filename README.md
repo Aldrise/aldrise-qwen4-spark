@@ -113,6 +113,17 @@ Use `"stream": true` for server-sent events. Both frontends support `/v1/chat/co
 
 Chat requests can set `logprobs: true` and `top_logprobs` (`0` to `20`) to retrieve exact log-probabilities from the BF16 `lm_head` over the full vocabulary for every generated token in `choices[0].logprobs.content`: reasoning tokens, `</think>` and the end-of-turn token included, as SGLang lists them. Streamed, each chunk carries the entries of the tokens received since the previous chunk. The engine scores each token on the row it samples it from (IPC flags 8 and 16). Slots with `logprobs` decode without speculative drafts, one token per step, in a step of their own next to the other slots; while other slots are active it runs on every `Q4_TOK_LP_EVERY`-th step (default 2), which limits what it costs them. Requests without `logprobs` are unchanged when none with `logprobs` run; next to them they decode as a batch without those slots. A token the reasoning guard inserts (`</think>` and its note) gets its log-probability under the row before it, so there entry 0 need not be the most likely token. `stop` with `logprobs` answers 400 on `server_ipc.py`.
 
+### Reasoning budget cap (opt-in)
+
+Requests with `64 <= max_tokens < 2048` receive no reasoning budget cap by default, so a long prompt can starve its answer: the reasoning span consumes the whole budget and the response is truncated (`finish_reason: length`) with `0` content tokens. To enable the cap, export the following before starting a launcher — the launchers forward them as caller overrides and the shipped defaults stay `0`/`0` so no cap is imposed unless you opt in:
+
+```bash
+export Q4_THINK_BUDGET_CAP=1   # enable the per-request budget-cap block
+export Q4_MAX_THINK_TOKS=1024  # optional hard per-span cap (tokens); 0 disables it
+```
+
+`Q4_MAX_THINK_TOKS=1024` is optional; the budget-cap block alone already caps reasoning at `max_tokens / 4` for mid-size requests and `max_tokens * 3/4` or `max_tokens / 2` for larger budgets. Measured 2026-12-19 (`ecap=128`, top-12): `seq_long` reasoning ratio `1.0 -> 0.362`, content `0 -> 150` tokens, starvation cleared; concurrent scaling within noise of baseline.
+
 Run [QuickGate](eval/aldrise_quickgate.py) only against a dedicated test service. Isolate the client because gate seven executes generated code:
 
 ```bash

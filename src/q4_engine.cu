@@ -1456,6 +1456,7 @@ struct Q4Engine {
             int think_cap = 0;
             if (max_tokens >= 2048) think_cap = max_tokens >= 4096 ? max_tokens / 2 : max_tokens * 3 / 4;
             else if (want_think_cap_50pct && max_tokens >= 64) think_cap = max_tokens / 2;
+            else if (max_tokens >= 64) think_cap = max_tokens / 4;
             if (think_cap > 0 && think_toks_total >= think_cap) return "think_budget_50pct";
         }
         if (!s_think_loop_break || think_breaks_cnt >= 2) return nullptr;

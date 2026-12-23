@@ -95,6 +95,9 @@ sock="$runtime/engine.sock"
 cp "$cal/q4_lt_algos_sm121.bin" "$runtime/"
 
 # Preserve any caller-supplied Q4_* overrides across unified_decode.env defaults.
+# Opt-in reasoning budget cap: export Q4_THINK_BUDGET_CAP=1 and optionally
+# Q4_MAX_THINK_TOKS=1024 before launching; unified_decode.env keeps both at 0.
+# Caller exports are preserved below and override the shipped defaults.
 mapfile -t _caller_q4_overrides < <(env | grep -E '^Q4_[A-Za-z0-9_]+=' || true)
 
 sed -e 's|/release/|'"$cal"'/|g' "$envfile" > "$runtime/engine.env.sh"
