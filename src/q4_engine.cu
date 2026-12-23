@@ -854,6 +854,31 @@ struct Q4PrefixCache {
         return s_max_arch_bytes;
     }
 
+    static int archive_snaps_keep() {
+        static const int keep = []() {
+            const char* e = getenv("Q4_ARCHIVE_SNAPS_KEEP");
+            return e ? std::max(0, atoi(e)) : 0;
+        }();
+        return keep;
+    }
+
+    // Drop one snapshot from an archived entry (always keeping at least the newest)
+    // so multi-turn snapshot growth shrinks gracefully before evicting an entire conversation.
+    static bool drop_oldest_snap(Q4ArchivedPrefixSlot& slot) {
+        if (slot.snaps.size() <= 1) return false;
+        std::stable_sort(slot.snaps.begin(), slot.snaps.end(),
+            [](const Q4PrefixSnapshotPtr& a, const Q4PrefixSnapshotPtr& b) {
+                if (!a || !b) return !a && b;
+                return a->pos < b->pos || (a->pos == b->pos && !a->has_last_x && b->has_last_x);
+            });
+        // With Q4_SLOT_SNAPS=1, prune intermediate turn snaps before touching setup snaps.
+        const size_t victim = (slot_snaps_on() && slot.snaps.size() > 3) ? (slot.snaps.size() - 2) : 0;
+        const size_t freed = slot.snaps[victim] ? slot.snaps[victim]->byte_size() : 0;
+        slot.snaps.erase(slot.snaps.begin() + victim);
+        slot.total_bytes = (slot.total_bytes >= freed) ? (slot.total_bytes - freed) : 0;
+        return true;
+    }
+
     void evict_to_budget() {
         auto tot_bytes = [&]() {
             size_t b = 0;
@@ -862,12 +887,28 @@ struct Q4PrefixCache {
         };
         const size_t s_max_arch_bytes = max_archive_bytes();
         for (auto it = archived.begin(); it != archived.end(); ) {
-            if (s_max_arch_bytes == 0 || it->total_bytes > s_max_arch_bytes) it = archived.erase(it);
+            if (s_max_arch_bytes == 0) {
+                it = archived.erase(it);
+                continue;
+            }
+            while (it->total_bytes > s_max_arch_bytes && drop_oldest_snap(*it)) {}
+            if (it->total_bytes > s_max_arch_bytes) it = archived.erase(it);
             else ++it;
         }
-        while (!archived.empty() &&
-               (static_cast<int>(archived.size()) > max_archive_slots() || tot_bytes() > s_max_arch_bytes)) {
+        while (!archived.empty() && static_cast<int>(archived.size()) > max_archive_slots()) {
             archived.erase(archived.begin());
+        }
+        while (!archived.empty() && tot_bytes() > s_max_arch_bytes) {
+            bool pruned = false;
+            for (auto& s : archived) {
+                if (drop_oldest_snap(s)) {
+                    pruned = true;
+                    break;
+                }
+            }
+            if (!pruned) {
+                archived.erase(archived.begin());
+            }
         }
     }
 };
@@ -4490,9 +4531,13 @@ struct Q4Engine {
     // ~0.5 GB of them; a continuation only needs the newest. Trade-off: a request that branches
     // from an earlier point of the conversation falls back further (or misses).
     void trim_archive_snaps(Q4ArchivedPrefixSlot& slot) {
-        static const int keep = []() { const char* e = getenv("Q4_ARCHIVE_SNAPS_KEEP"); return e ? std::max(0, atoi(e)) : 0; }();
+        const int keep = Q4PrefixCache::archive_snaps_keep();
         if (keep <= 0 || static_cast<int>(slot.snaps.size()) <= keep) return;
-        std::sort(slot.snaps.begin(), slot.snaps.end(), [](const Q4PrefixSnapshotPtr& a, const Q4PrefixSnapshotPtr& b) { return a->pos < b->pos; });
+        std::stable_sort(slot.snaps.begin(), slot.snaps.end(),
+            [](const Q4PrefixSnapshotPtr& a, const Q4PrefixSnapshotPtr& b) {
+                if (!a || !b) return !a && b;
+                return a->pos < b->pos || (a->pos == b->pos && !a->has_last_x && b->has_last_x);
+            });
         slot.snaps.erase(slot.snaps.begin(), slot.snaps.end() - keep);
         slot.total_bytes = archived_slot_bytes(slot);
     }
@@ -4507,20 +4552,38 @@ struct Q4Engine {
         if (!prefix_cache.snap_dir.empty() && prefix_cache.last_disk_snap_pos >= prefix_cache.snaps.back()->pos) return;
         const size_t arch_cap = Q4PrefixCache::max_archive_bytes();
         if (!arch_cap) return;
-        size_t estimate = archive_prefix_bytes(pos);
-        bool eligible = false;
-        std::vector<Q4PrefixSnapshotPtr> arch_snaps = prefix_cache.snaps;
+        const size_t prefix_bytes = archive_prefix_bytes(pos);
+        if (prefix_bytes >= arch_cap) return;
+        std::vector<Q4PrefixSnapshotPtr> arch_snaps;
+        arch_snaps.reserve(prefix_cache.snaps.size());
+        for (const auto& snap : prefix_cache.snaps) {
+            if (snap && snap->pos <= pos) arch_snaps.push_back(snap);
+        }
+        if (arch_snaps.empty()) return;
         if (Q4PrefixCache::slot_snaps_on()) {
-            arch_snaps.erase(std::remove_if(arch_snaps.begin(), arch_snaps.end(),
-                                            [&](const Q4PrefixSnapshotPtr& x) { return !x || x->pos > pos; }), arch_snaps.end());
             Q4PrefixCache::prune_snaps(arch_snaps);
+        } else {
+            std::stable_sort(arch_snaps.begin(), arch_snaps.end(),
+                [](const Q4PrefixSnapshotPtr& a, const Q4PrefixSnapshotPtr& b) {
+                    return a->pos < b->pos || (a->pos == b->pos && a->has_last_x && !b->has_last_x);
+                });
+            arch_snaps.erase(std::unique(arch_snaps.begin(), arch_snaps.end(),
+                [](const Q4PrefixSnapshotPtr& a, const Q4PrefixSnapshotPtr& b) {
+                    return a->pos == b->pos;
+                }), arch_snaps.end());
         }
-        for (const auto& snap : arch_snaps) {
-            if (!snap || snap->pos > pos) continue;
-            eligible = true;
-            estimate += snap->byte_size();
+        const int snaps_keep = Q4PrefixCache::archive_snaps_keep();
+        if (snaps_keep > 0 && static_cast<int>(arch_snaps.size()) > snaps_keep) {
+            arch_snaps.erase(arch_snaps.begin(), arch_snaps.end() - snaps_keep);
         }
-        if (!eligible || estimate > arch_cap) return;
+        size_t snaps_bytes = 0;
+        for (const auto& snap : arch_snaps) snaps_bytes += snap->byte_size();
+        while (arch_snaps.size() > 1 && prefix_bytes + snaps_bytes > arch_cap) {
+            const size_t victim = (Q4PrefixCache::slot_snaps_on() && arch_snaps.size() > 3) ? (arch_snaps.size() - 2) : 0;
+            snaps_bytes -= arch_snaps[victim]->byte_size();
+            arch_snaps.erase(arch_snaps.begin() + victim);
+        }
+        if (prefix_bytes + snaps_bytes > arch_cap) return;
         vmm_ensure(sid_i, pos);
 
         // Avoid duplicating an identical or shorter prefix already archived under the same salt.
@@ -4609,16 +4672,12 @@ struct Q4Engine {
         }
         ENG_CUDA_CHECK(cudaStreamSynchronize(stream));
 
-        slot.total_bytes = slot.attn_k.size() + slot.attn_v.size()
-                         + slot.qsa_k_cache.size() * sizeof(uint16_t)
-                         + slot.qsa_k_q4.size() * sizeof(uint4)
-                         + slot.qsa_k_s8.size() * sizeof(uint32_t)
-                         + slot.cached_tokens.size() * sizeof(int32_t);
-        for (const auto& s : slot.snaps) slot.total_bytes += s->byte_size();
-
+        slot.total_bytes = archived_slot_bytes(slot);
+        while (slot.total_bytes > arch_cap && Q4PrefixCache::drop_oldest_snap(slot)) {}
         if (slot.total_bytes > arch_cap) return;
         absorb_superseded_archives(slot);
         trim_archive_snaps(slot);
+        while (slot.total_bytes > arch_cap && Q4PrefixCache::drop_oldest_snap(slot)) {}
         if (slot.total_bytes > arch_cap) return;
         prefix_cache.archived.push_back(std::move(slot));
         prefix_cache.evict_to_budget();
@@ -4761,9 +4820,11 @@ struct Q4Engine {
         }
         ENG_CUDA_CHECK(cudaStreamSynchronize(stream));
         slot.total_bytes = archived_slot_bytes(slot);
+        while (slot.total_bytes > arch_cap && Q4PrefixCache::drop_oldest_snap(slot)) {}
         if (slot.total_bytes > arch_cap) return;
         absorb_superseded_archives(slot);
         trim_archive_snaps(slot);
+        while (slot.total_bytes > arch_cap && Q4PrefixCache::drop_oldest_snap(slot)) {}
         if (slot.total_bytes > arch_cap) return;
         prefix_cache.archived.push_back(std::move(slot));
         prefix_cache.evict_to_budget();
