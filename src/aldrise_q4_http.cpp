@@ -34,6 +34,7 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -2356,14 +2357,35 @@ static double monotonic_ms() {
 static bool send_all_fd(int fd, const void* buf, size_t len) {
     const char* p = reinterpret_cast<const char*>(buf);
     size_t sent = 0;
+    bool have_deadline = false;
+    std::chrono::steady_clock::time_point deadline{};
     while (sent < len) {
         ssize_t n = ::send(fd, p + sent, len - sent, MSG_NOSIGNAL);
         if (n < 0) {
             if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                const auto now = std::chrono::steady_clock::now();
+                if (!have_deadline) {
+                    deadline = now + std::chrono::seconds(30);
+                    have_deadline = true;
+                }
+                const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    deadline - now).count();
+                if (rem_ms > 0) {
+                    pollfd pfd{fd, POLLOUT, 0};
+                    int pr = ::poll(&pfd, 1, static_cast<int>(std::min<int64_t>(rem_ms, 5000)));
+                    if (pr > 0 && (pfd.revents & POLLOUT) &&
+                        !(pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                        continue;
+                    }
+                    if (pr == 0) continue;
+                }
+            }
             return false;
         }
         if (n == 0) return false;
         sent += (size_t)n;
+        have_deadline = false;
     }
     return true;
 }
@@ -2855,10 +2877,33 @@ static bool send_sse_headers(int fd) {
     const char* hdr =
         "HTTP/1.1 200 OK\r\n"
         "Content-Type: text/event-stream; charset=utf-8\r\n"
-        "Cache-Control: no-cache\r\n"
+        "Cache-Control: no-cache, no-transform\r\n"
+        "X-Accel-Buffering: no\r\n"
+        "Transfer-Encoding: chunked\r\n"
         "Connection: close\r\n"
         "Access-Control-Allow-Origin: *\r\n\r\n";
     return send_all_fd(fd, hdr, std::strlen(hdr));
+}
+
+static bool send_sse_chunk(int fd, const char* data, size_t len) {
+    if (len == 0) return true;
+    char hdr[32];
+    int n = std::snprintf(hdr, sizeof(hdr), "%zx\r\n", len);
+    if (n <= 0) return false;
+    std::string frame;
+    frame.reserve((size_t)n + len + 2);
+    frame.append(hdr, (size_t)n);
+    frame.append(data, len);
+    frame.append("\r\n", 2);
+    return send_all_fd(fd, frame.data(), frame.size());
+}
+
+static bool send_sse_chunk(int fd, const std::string& s) {
+    return send_sse_chunk(fd, s.data(), s.size());
+}
+
+static bool send_sse_end(int fd) {
+    return send_all_fd(fd, "0\r\n\r\n", 5);
 }
 
 static std::string make_error_body(const std::string& msg, const std::string& type = "invalid_request_error") {
@@ -2929,6 +2974,7 @@ static bool parse_http_request(int fd, HttpRequest& req) {
 
     size_t content_length = 0;
     bool expect_continue = false;
+    bool is_chunked = false;
     size_t pos = (line_end == std::string::npos) ? head.size() : line_end + 2;
     while (pos < head.size()) {
         size_t next = head.find("\r\n", pos);
@@ -2937,21 +2983,90 @@ static bool parse_http_request(int fd, HttpRequest& req) {
         if (colon != std::string::npos) {
             std::string key = lower_ascii(line.substr(0, colon));
             std::string val = trim_ascii(line.substr(colon + 1));
-            if (key == "content-length") content_length = (size_t)std::strtoull(val.c_str(), nullptr, 10);
-            else if (key == "expect" && lower_ascii(val) == "100-continue") expect_continue = true;
+            if (key == "content-length") {
+                content_length = (size_t)std::strtoull(val.c_str(), nullptr, 10);
+            } else if (key == "expect") {
+                if (lower_ascii(val).find("100-continue") != std::string::npos)
+                    expect_continue = true;
+            } else if (key == "transfer-encoding") {
+                if (lower_ascii(val).find("chunked") != std::string::npos)
+                    is_chunked = true;
+            }
         }
         if (next == std::string::npos) break;
         pos = next + 2;
     }
-    if (content_length > (64u << 20)) return false;
-    if (expect_continue && body.size() < content_length) {
-        const char* cont = "HTTP/1.1 100 Continue\r\n\r\n";
-        ::send(fd, cont, std::strlen(cont), MSG_NOSIGNAL);
+    // 64 MiB body cap so full 1M-context JSON payloads are never rejected.
+    constexpr size_t kMaxBody = 64u << 20;
+    if (!is_chunked && content_length > kMaxBody) return false;
+    if (expect_continue && (is_chunked ? body.empty() : body.size() < content_length)) {
+        if (!send_all_fd(fd, "HTTP/1.1 100 Continue\r\n\r\n", 25)) return false;
+    }
+    if (is_chunked) {
+        std::string decoded;
+        size_t cursor = 0;
+        auto recv_more = [&]() -> bool {
+            if (cursor > 65536) {
+                body.erase(0, cursor);
+                cursor = 0;
+            }
+            while (true) {
+                ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+                if (n < 0) { if (errno == EINTR) continue; return false; }
+                if (n == 0) return false;
+                body.append(tmp, (size_t)n);
+                return true;
+            }
+        };
+        while (true) {
+            size_t crlf = std::string::npos;
+            while ((crlf = body.find("\r\n", cursor)) == std::string::npos) {
+                if (body.size() - cursor > 1024) return false;
+                if (!recv_more()) return false;
+            }
+            std::string sz_line = body.substr(cursor, crlf - cursor);
+            cursor = crlf + 2;
+            size_t semi = sz_line.find(';');
+            if (semi != std::string::npos) sz_line.resize(semi);
+            while (!sz_line.empty() && (sz_line.front() == ' ' || sz_line.front() == '\t')) sz_line.erase(sz_line.begin());
+            while (!sz_line.empty() && (sz_line.back() == ' ' || sz_line.back() == '\t')) sz_line.pop_back();
+            if (sz_line.empty()) return false;
+            char* endp = nullptr;
+            errno = 0;
+            unsigned long long chunk_len = std::strtoull(sz_line.c_str(), &endp, 16);
+            if (errno != 0 || endp != sz_line.c_str() + sz_line.size()) return false;
+            if (chunk_len == 0) {
+                // Consume optional trailer headers terminated by an empty CRLF line.
+                while (true) {
+                    size_t tcrlf = std::string::npos;
+                    while ((tcrlf = body.find("\r\n", cursor)) == std::string::npos) {
+                        if (body.size() - cursor > 65536) return false;
+                        if (!recv_more()) return false;
+                    }
+                    if (tcrlf == cursor) {
+                        cursor = tcrlf + 2;
+                        break;
+                    }
+                    cursor = tcrlf + 2;
+                }
+                break;
+            }
+            if (chunk_len > kMaxBody || decoded.size() > kMaxBody - (size_t)chunk_len) return false;
+            while (body.size() - cursor < (size_t)chunk_len + 2) {
+                if (!recv_more()) return false;
+            }
+            decoded.append(body.data() + cursor, (size_t)chunk_len);
+            cursor += (size_t)chunk_len;
+            if (body[cursor] != '\r' || body[cursor + 1] != '\n') return false;
+            cursor += 2;
+        }
+        req.body = std::move(decoded);
+        return true;
     }
     while (body.size() < content_length) {
         ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
         if (n < 0) { if (errno == EINTR) continue; return false; }
-        if (n == 0) break;
+        if (n == 0) return false;
         body.append(tmp, (size_t)n);
     }
     if (body.size() > content_length) body.resize(content_length);
@@ -3817,7 +3932,9 @@ static void handle_chat_completions(ServerState& st, int cfd, const HttpRequest&
     std::string nerr;
     normalize_messages(msgs_j, messages, has_image, nerr);
     if (has_image) {
-        send_json(cfd, 400, "Bad Request", make_error_body("vision/image inputs are not supported by this build"));
+        send_json(cfd, 400, "Bad Request", make_error_body(
+            "vision/image inputs are not supported by the text-only q4_http frontend; "
+            "launch with scripts/start_aldrise_v8.sh (server/server_ipc.py --preload-vision) for multimodal vision support"));
         return;
     }
 
@@ -4090,7 +4207,7 @@ static void handle_chat_completions(ServerState& st, int cfd, const HttpRequest&
 
     auto send_frame = [&](const std::string& js) -> bool {
         std::string frame = "data: " + js + "\n\n";
-        if (!send_all_fd(cfd, frame)) { client_ok = false; return false; }
+        if (!send_sse_chunk(cfd, frame)) { client_ok = false; return false; }
         last_frame_t = std::chrono::steady_clock::now();
         return true;
     };
@@ -4199,7 +4316,7 @@ static void handle_chat_completions(ServerState& st, int cfd, const HttpRequest&
             if (!flush_utf8(false)) return false;
             if (tc_mode && std::chrono::steady_clock::now() - last_frame_t > std::chrono::seconds(5)) {
                 // SSE comment: keeps proxies and client read timeouts alive while a long call is held.
-                if (!send_all_fd(cfd, ": keepalive\n\n")) { client_ok = false; return false; }
+                if (!send_sse_chunk(cfd, ": keepalive\n\n", 13)) { client_ok = false; return false; }
                 last_frame_t = std::chrono::steady_clock::now();
             }
             return client_ok;
@@ -4208,10 +4325,11 @@ static void handle_chat_completions(ServerState& st, int cfd, const HttpRequest&
     if (!ok || !client_ok) {
         // Client disconnected or IPC error; nothing more can be sent.
         if (stats.evicted && client_ok) {
-            send_frame(make_evict_body());
+            if (send_frame(make_evict_body())) send_sse_end(cfd);
         } else if (logprobs_top >= 0 && client_ok) {
-            send_frame("{\"error\":{\"message\":\"" + json_escape(lp_bad.empty() ? ierr : lp_bad) + "\",\"type\":\"server_error\"}}");
-            send_all_fd(cfd, "data: [DONE]\n\n");
+            if (send_frame("{\"error\":{\"message\":\"" + json_escape(lp_bad.empty() ? ierr : lp_bad) + "\",\"type\":\"server_error\"}}")) {
+                if (send_sse_chunk(cfd, "data: [DONE]\n\n", 14)) send_sse_end(cfd);
+            }
         }
         return;
     }
@@ -4264,12 +4382,12 @@ static void handle_chat_completions(ServerState& st, int cfd, const HttpRequest&
     std::string fin_chunk = "{\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
                             std::to_string(created) + ",\"model\":\"" + json_escape(model) +
                             "\",\"choices\":[{\"index\":0,\"delta\":{}" + lp_field() + ",\"finish_reason\":\"" + finish_reason + "\"}]}";
-    send_frame(fin_chunk);
     std::string usage_chunk = "{\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
                               std::to_string(created) + ",\"model\":\"" + json_escape(model) + "\",\"choices\":[],\"usage\":" +
                               build_usage_json(prompt_ids.size(), gen_ids.size(), stats) + "}";
-    send_frame(usage_chunk);
-    send_all_fd(cfd, "data: [DONE]\n\n");
+    if (client_ok && send_frame(fin_chunk) && send_frame(usage_chunk)) {
+        if (send_sse_chunk(cfd, "data: [DONE]\n\n", 14)) send_sse_end(cfd);
+    }
     // log line comparable to server_ipc.py
     double d_ms = stats.decode_ms;
     double p_ms = stats.prefill_ms;
@@ -4526,7 +4644,7 @@ static void handle_completions(ServerState& st, int cfd, const HttpRequest& req)
     bool client_ok = true;
     auto send_frame = [&](const std::string& js) -> bool {
         std::string frame = "data: " + js + "\n\n";
-        if (!send_all_fd(cfd, frame)) { client_ok = false; return false; }
+        if (!send_sse_chunk(cfd, frame)) { client_ok = false; return false; }
         return true;
     };
     IpcStats stats;
@@ -4558,7 +4676,7 @@ static void handle_completions(ServerState& st, int cfd, const HttpRequest& req)
     st.slots.release();
     if (!ok || !client_ok) {
         if (stats.evicted && client_ok) {
-            send_frame(make_evict_body());
+            if (send_frame(make_evict_body())) send_sse_end(cfd);
         }
         return;
     }
@@ -4579,13 +4697,15 @@ static void handle_completions(ServerState& st, int cfd, const HttpRequest& req)
     bool hit_eos = !ignore_eos && !gen_ids.empty() &&
                    (gen_ids.back() == st.tok.id_eos || gen_ids.back() == 248044 || gen_ids.back() == 248046);
     const char* finish_reason = (stop_hit || hit_eos) ? "stop" : "length";
-    send_frame("{\"id\":\"" + req_id + "\",\"object\":\"text_completion\",\"created\":" +
-               std::to_string(created) + ",\"model\":\"" + json_escape(model) +
-               "\",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"" + std::string(finish_reason) + "\"}]}");
-    send_frame("{\"id\":\"" + req_id + "\",\"object\":\"text_completion\",\"created\":" +
-               std::to_string(created) + ",\"model\":\"" + json_escape(model) + "\",\"choices\":[],\"usage\":" +
-               build_usage_json(prompt_ids.size(), gen_ids.size(), stats) + "}");
-    send_all_fd(cfd, "data: [DONE]\n\n");
+    if (client_ok &&
+        send_frame("{\"id\":\"" + req_id + "\",\"object\":\"text_completion\",\"created\":" +
+                   std::to_string(created) + ",\"model\":\"" + json_escape(model) +
+                   "\",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"" + std::string(finish_reason) + "\"}]}") &&
+        send_frame("{\"id\":\"" + req_id + "\",\"object\":\"text_completion\",\"created\":" +
+                   std::to_string(created) + ",\"model\":\"" + json_escape(model) + "\",\"choices\":[],\"usage\":" +
+                   build_usage_json(prompt_ids.size(), gen_ids.size(), stats) + "}")) {
+        if (send_sse_chunk(cfd, "data: [DONE]\n\n", 14)) send_sse_end(cfd);
+    }
 }
 
 // ============================================================================
@@ -4651,10 +4771,10 @@ static void handle_health(ServerState& st, int cfd) {
 static void handle_models(ServerState& st, int cfd) {
     std::string body = "{\"object\":\"list\",\"data\":[{\"id\":\"" + json_escape(st.served_model_name) +
         "\",\"object\":\"model\",\"owned_by\":\"aldrise-q4-engine\",\"max_model_len\":" + std::to_string(st.max_ctx) +
-        ",\"modalities\":[\"text\",\"image\"],\"input_modalities\":[\"text\",\"image\"],"
-        "\"output_modalities\":[\"text\"],\"capabilities\":{\"vision\":true,\"image\":true,\"tools\":true,"
-        "\"tool_call\":true,\"reasoning\":true},\"architecture\":{\"modality\":\"text+image->text\","
-        "\"input_modalities\":[\"text\",\"image\"],\"output_modalities\":[\"text\"]}}]}";
+        ",\"modalities\":[\"text\"],\"input_modalities\":[\"text\"],"
+        "\"output_modalities\":[\"text\"],\"capabilities\":{\"vision\":false,\"image\":false,\"tools\":true,"
+        "\"tool_call\":true,\"reasoning\":true},\"architecture\":{\"modality\":\"text->text\","
+        "\"input_modalities\":[\"text\"],\"output_modalities\":[\"text\"]}}]}";
     send_json(cfd, 200, "OK", body);
 }
 
@@ -4665,6 +4785,8 @@ static void handle_metrics(ServerState& st, int cfd) {
 }
 
 static void handle_client(ServerState* st, int cfd) {
+    int nodelay = 1;
+    setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
     timeval tv;
     tv.tv_sec = 120;
     tv.tv_usec = 0;

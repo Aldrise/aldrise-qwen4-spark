@@ -110,13 +110,13 @@ def verify(hot32k, w13, w2, quant_cal, mount, model_dir, verify_hashes="0"):
                     digest.update(block)
             if digest.hexdigest() != hashes[name]:
                 raise ValueError(f"Sidecar SHA-256 mismatch: {name}")
-        print(f"V8.2 verified {len(files)} sidecar SHA-256 hashes and {len(shards)} checkpoint shards.")
+        print(f"V8.3 verified {len(files)} sidecar SHA-256 hashes and {len(shards)} checkpoint shards.")
     else:
-        print(f"V8.2 verified {len(files)} sidecar sizes and {len(shards)} checkpoint shards (pass --verify-hashes for full SHA-256).")
+        print(f"V8.3 verified {len(files)} sidecar sizes and {len(shards)} checkpoint shards (pass --verify-hashes for full SHA-256).")
 
 
 if __name__ == "__main__":
     try:
         verify(*sys.argv[1:])
     except (OSError, ValueError, KeyError) as error:
-        sys.exit(f"V8.2 preflight failed: {error}")
+        sys.exit(f"V8.3 preflight failed: {error}")

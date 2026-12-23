@@ -3702,27 +3702,17 @@ w10_pf128_s1_k(
     const bool cache_w_l2 = (c_base + M_TILE < cnt);
     const int n_blk = col * 4 + n_sub;
     const bool valid_nb = true; // TP1: 8 groups of four blocks
-    const int64_t w_base = (static_cast<int64_t>(e) * n_blks + (valid_nb ? n_blk : 0)) * 64 * 32;
+    const int w_base = (e * n_blks + n_blk) * (64 * 32);
 
     constexpr int Q4_STRIDE = N_BLKS * 2;
-    __shared__ int32_t  s_toks[M_TILE];                 //   512 B
-    alignas(16) __shared__ uint32_t s_W[2][4][64][4];   // 8,192 B (MOE-2 zero-bank-conflict fragment stride)
-    alignas(4) __shared__ uint16_t s_Ws_h[2][4][32][2];            // 1,024 B
-    alignas(16) __shared__ uint32_t s_X[2][M_TILE][8]; // 8,192 B
-    alignas(16) __shared__ uint32_t s_xs[M_TILE][33];   // 16,896 B (MOE-1 coprime stride eliminates 32-way bank conflicts)
+    __shared__ int32_t  s_toks[M_TILE];                        //    512 B
+    alignas(16) __shared__ uint32_t s_W[2][2][4][64][4];       // 16,384 B (K128 2-stage)
+    alignas(16) __shared__ uint16_t s_Ws_h[2][2][4][2][32];    //  2,048 B (16B-aligned cp.async!)
+    alignas(16) __shared__ uint32_t s_X[2][2][M_TILE][8];      // 16,384 B
+    alignas(16) __shared__ uint32_t s_xs[2][M_TILE][2];        //  2,048 B (8B cp.async per tok!)
 
     for (int t = tid; t < M_TILE; t += 256) {
         s_toks[t] = (t < nc) ? eng_ld_cg_i32(exp_toks + off_base + c_base + t) : 0;
-    }
-    __syncthreads();
-
-    #pragma unroll
-    for (int idx = tid; idx < M_TILE * 8; idx += 256) {
-        const int t = idx >> 3, c = idx & 7;
-        uint4 v = make_uint4(0, 0, 0, 0);
-        if (t < nc) v = reinterpret_cast<const uint4*>(X_s4 + static_cast<int64_t>(s_toks[t]) * 32)[c];
-        uint32_t* p_xs = s_xs[t] + 4 * c;
-        p_xs[0] = v.x; p_xs[1] = v.y; p_xs[2] = v.z; p_xs[3] = v.w;
     }
     __syncthreads();
 
@@ -3731,29 +3721,41 @@ w10_pf128_s1_k(
 
     // W13 is 288 MiB per layer. Hint streaming for those lines, leaving
     // the gathered 9 MiB of X and scales at normal priority for M=8192.
-    unsigned long long cold;
-    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(cold));
-    auto issue_cp_X = [&](int slot, int k_idx) {
-        #pragma unroll
-        for (int idx = tid; idx < M_TILE * 2; idx += 256) {
-            const int cp_tok  = idx >> 1;
-            const int cp_half = idx & 1;
-            const uint4* src = reinterpret_cast<const uint4*>(X_q4 + static_cast<int64_t>(s_toks[cp_tok]) * 256 + k_idx * 8);
-            eng_cp_async_cg_16(&reinterpret_cast<uint4*>(s_X[slot][cp_tok])[cp_half ^ ((cp_tok >> 2) & 1)], src + cp_half, cp_tok < nc);
+    auto issue_k128 = [&](int slot, int k128) {
+        const int cp_tok  = tid >> 1;
+        const int cp_half = tid & 1;
+        const int wr = m_sub * 32 + lane;
+        const int xrow = s_toks[cp_tok];
+        unsigned long long cold = 0;
+        if (!cache_w_l2) asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(cold));
+        #pragma unroll 1
+        for (int sub = 0; sub < 2; ++sub) {
+            const int k_idx = k128 * 2 + sub;
+            const uint4* src = reinterpret_cast<const uint4*>(X_q4 + xrow * 256 + k_idx * 8);
+            eng_cp_async_cg_16(&reinterpret_cast<uint4*>(s_X[slot][sub][cp_tok])[cp_half ^ ((cp_tok >> 2) & 1)], src + cp_half, cp_tok < nc);
+            const unsigned dst = unsigned(__cvta_generic_to_shared(&s_W[slot][sub][n_sub][wr][0]));
+            if (cache_w_l2) {
+                asm volatile("cp.async.cg.shared.global [%0],[%1],16;"
+                             :: "r"(dst), "l"(W13_q + w_base + k_idx * 64 + wr) : "memory");
+            } else {
+                asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0],[%1],16,%2,%3;"
+                             :: "r"(dst), "l"(W13_q + w_base + k_idx * 64 + wr), "r"(16), "l"(cold) : "memory");
+            }
+            if (lane < 4) {
+                eng_cp_async_cg_16(&s_Ws_h[slot][sub][n_sub][m_sub][lane * 8],
+                                   W13_s + w_base + (k_idx * 2 + m_sub) * 32 + lane * 8, true);
+            }
         }
-        const int wr = m_sub*32 + lane;
-        const unsigned dst = unsigned(__cvta_generic_to_shared(&s_W[slot][n_sub][wr][0]));
-        asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0],[%1],16,%2,%3;"
-                     :: "r"(dst), "l"(W13_q + w_base + k_idx*64 + wr), "r"(16), "l"(cold) : "memory");
+        if (tid < M_TILE) {
+            const unsigned dxs = unsigned(__cvta_generic_to_shared(&s_xs[slot][tid][0]));
+            const void* sxs = X_s4 + s_toks[tid] * 32 + k128 * 2;
+            asm volatile("cp.async.ca.shared.global [%0],[%1],8,%2;"
+                         :: "r"(dxs), "l"(sxs), "r"(tid < nc ? 8 : 0) : "memory");
+        }
         eng_cp_async_commit();
     };
 
-    issue_cp_X(0, 0);
-    uint16_t pf_ws = 0;
-    if (valid_nb) {
-        const int64_t off0 = w_base + m_sub * 32 + lane;
-        pf_ws = cache_w_l2 ? W13_s[off0] : eng_ld_cs_u16(W13_s + off0);
-    }
+    issue_k128(0, 0);
 
     float g_acc[N_TILES][4], u_acc[N_TILES][4];
     #pragma unroll
@@ -3763,53 +3765,47 @@ w10_pf128_s1_k(
     }
 
     #pragma unroll 1
-    for (int k64 = 0; k64 < 32; ++k64) {
-        const int cur_s = k64 & 1;
+    for (int k128 = 0; k128 < 16; ++k128) {
+        const int cur_s = k128 & 1;
         eng_cp_async_wait<0>();
-        if (valid_nb) {
-            s_Ws_h[cur_s][n_sub][lane][m_sub] = pf_ws;
-        }
         __syncthreads();
 
-        if (k64 + 1 < 32) {
-            const int nxt_k = k64 + 1;
-            issue_cp_X(cur_s ^ 1, nxt_k);
-            if (valid_nb) {
-                const int64_t off_n = w_base + (nxt_k * 2 + m_sub) * 32 + lane;
-                pf_ws = cache_w_l2 ? W13_s[off_n] : eng_ld_cs_u16(W13_s + off_n);
-            }
+        if (k128 + 1 < 16) {
+            issue_k128(cur_s ^ 1, k128 + 1);
         }
 
         if (valid_nb && nc_w > 0) {
-            // Each group of eight lanes supplies addresses for one 8x8 fragment.
-            // Pair gate/up (S1) or both 16-column output halves (S2).
             const int wr = (lane & 15) + 2*(lane & 16);
-            uint32_t ga0, ga1, ga2, ga3, ua0, ua1, ua2, ua3;
-            eng_ldmatrix_x4(ga0, ga1, ga2, ga3, &s_W[cur_s][n_sub][wr][0]);
-            eng_ldmatrix_x4(ua0, ua1, ua2, ua3, &s_W[cur_s][n_sub][wr+16][0]);
             const int sc_row = gid + 8*(t4 & 1);
-            const auto* ws = reinterpret_cast<const uint32_t*>(&s_Ws_h[cur_s][n_sub][0][0]);
-            const uint32_t gsa = ws[sc_row], usa = ws[16+sc_row];
-
             #pragma unroll
-            for (int t = 0; t < N_TILES; ++t) {
-                if (t < 4 || nc_w > 32) {
-                    const int ml = m_off + t * 8 + gid;
-                    uint32_t b0, b1;
-                    const int half = ((lane >> 3) ^ (lane >> 2)) & 1;
-                    eng_ldmatrix_x2(b0, b1, &s_X[cur_s][m_off+t*8+(lane&7)][4*half]);
-                    const uint32_t sb = s_xs[ml][k64];
-                    sm120_mma_mxf4_m16n8k64(g_acc[t][0], g_acc[t][1], g_acc[t][2], g_acc[t][3], ga0, ga1, ga2, ga3, b0, b1, gsa, sb);
-                    sm120_mma_mxf4_m16n8k64(u_acc[t][0], u_acc[t][1], u_acc[t][2], u_acc[t][3], ua0, ua1, ua2, ua3, b0, b1, usa, sb);
+            for (int sub = 0; sub < 2; ++sub) {
+                uint32_t ga0, ga1, ga2, ga3, ua0, ua1, ua2, ua3;
+                eng_ldmatrix_x4(ga0, ga1, ga2, ga3, &s_W[cur_s][sub][n_sub][wr][0]);
+                eng_ldmatrix_x4(ua0, ua1, ua2, ua3, &s_W[cur_s][sub][n_sub][wr+16][0]);
+                const auto* ws = s_Ws_h[cur_s][sub][n_sub];
+                const uint32_t gsa = ws[0][sc_row] | (uint32_t(ws[1][sc_row]) << 16);
+                const uint32_t usa = ws[0][sc_row+16] | (uint32_t(ws[1][sc_row+16]) << 16);
+
+                #pragma unroll
+                for (int t = 0; t < N_TILES; ++t) {
+                    if (t < 4 || nc_w > 32) {
+                        const int ml = m_off + t * 8 + gid;
+                        uint32_t b0, b1;
+                        const int half = ((lane >> 3) ^ (lane >> 2)) & 1;
+                        eng_ldmatrix_x2(b0, b1, &s_X[cur_s][sub][m_off+t*8+(lane&7)][4*half]);
+                        const uint32_t sb = s_xs[cur_s][ml][sub];
+                        sm120_mma_mxf4_m16n8k64(g_acc[t][0], g_acc[t][1], g_acc[t][2], g_acc[t][3], ga0, ga1, ga2, ga3, b0, b1, gsa, sb);
+                        sm120_mma_mxf4_m16n8k64(u_acc[t][0], u_acc[t][1], u_acc[t][2], u_acc[t][3], ua0, ua1, ua2, ua3, b0, b1, usa, sb);
+                    }
                 }
             }
         }
     }
     __syncthreads();
 
-    float*   s_tsc    = reinterpret_cast<float*>(&s_W[0][0][0][0]);
-    uint8_t* s_sc_out = reinterpret_cast<uint8_t*>(&s_W[1][0][0][0]);
-    uint2*   s_q4_out = reinterpret_cast<uint2*>(&s_xs[0][0]); // 20,480 B >= 5,120 B (coalesces sparse S1 stores!)
+    float*   s_tsc    = reinterpret_cast<float*>(&s_W[0][0][0][0][0]);
+    uint8_t* s_sc_out = reinterpret_cast<uint8_t*>(&s_W[1][0][0][0][0]);
+    uint2*   s_q4_out = reinterpret_cast<uint2*>(&s_X[0][0][0][0]); // 16,384 B >= 4,096 B (coalesces sparse S1 stores!)
     if (tid < nc)  s_tsc[tid] = X_tok_sc[s_toks[tid]];
     if (tid < M_TILE) reinterpret_cast<uint32_t*>(s_sc_out)[tid] = 0u;
     __syncthreads();
@@ -4480,7 +4476,7 @@ w11_pf128_s1_k(
     }
 }
 
-template <bool QUEUE, bool STRIPS=false, int GROUP=4, bool COLD=false, bool PER_SLOT=false, bool TILED=false, bool PAIR_SUM=false>
+template <bool QUEUE, bool STRIPS=false, int GROUP=4, bool COLD=false, bool PER_SLOT=false, bool TILED=false, bool PAIR_SUM=false, bool F16_OUT=false>
 __global__ void __launch_bounds__(256, 2)
 w11_pf128_s2_k(
     const uint32_t* __restrict__ inter_q4,
@@ -4493,7 +4489,8 @@ w11_pf128_s2_k(
     const float* __restrict__ exp_wts,
     __nv_bfloat16* __restrict__ out_bf16,
     int* __restrict__ counter, int slots, int pitch=0,
-    const int32_t* __restrict__ exp_slots=nullptr, int first=0, int lg=0
+    const int32_t* __restrict__ exp_slots=nullptr, int first=0, int lg=0,
+    float f16_scale=1.0f
 ) {
     constexpr int N_BLKS = 32, S = 4;
     constexpr int M_TILE = 128;
@@ -4541,7 +4538,7 @@ w11_pf128_s2_k(
 
     const int h_blk = col * 4 + n_sub;
     const int64_t w_base = (static_cast<int64_t>(e) * 64 + h_blk) * W2_PAIRS * 32;
-    const float ws2 = W2_ws2[e] * SM120_INTER_S2;
+    const float ws2 = W2_ws2[e] * SM120_INTER_S2 * (F16_OUT ? f16_scale : 1.0f);
 
     __shared__ int32_t  s_toks[M_TILE];                  //   512 B
     __shared__ float    s_wts[M_TILE];                   //   512 B
@@ -4660,8 +4657,13 @@ w11_pf128_s2_k(
             const float w0 = s_wts[base + 2*t4];
             const float w1 = s_wts[base + 2*t4 + 1];
             auto pair = [&](float a, float b) {
-                const auto v = __floats2bfloat162_rn(a*w0, b*w1);
-                return *reinterpret_cast<const uint32_t*>(&v);
+                if constexpr (F16_OUT) {
+                    const auto v = __floats2half2_rn(a*w0, b*w1);
+                    return *reinterpret_cast<const uint32_t*>(&v);
+                } else {
+                    const auto v = __floats2bfloat162_rn(a*w0, b*w1);
+                    return *reinterpret_cast<const uint32_t*>(&v);
+                }
             };
             auto* slot = warp_scratch + (t & 1)*32;
             const unsigned dst = static_cast<unsigned>(__cvta_generic_to_shared(slot + put));
@@ -4685,6 +4687,9 @@ w11_pf128_s2_k(
                     }
                 } else if constexpr (PER_SLOT) {
                     *reinterpret_cast<uint4*>(out) = v;
+                } else if constexpr (F16_OUT) {
+                    asm volatile("red.global.L2::cache_hint.add.noftz.v4.f16x2 [%0], {%1, %2, %3, %4}, %5;"
+                                 :: "l"(out), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "l"(hot) : "memory");
                 } else if constexpr (KEEP_Y) {
                     asm volatile("red.global.L2::cache_hint.add.noftz.v4.bf16x2 [%0], {%1, %2, %3, %4}, %5;"
                                  :: "l"(out), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "l"(hot) : "memory");
@@ -4877,11 +4882,18 @@ inline void w11_s2_launch(const uint32_t* iq, const uint32_t* is, const uint4* w
 // words remain row-major. Both pipelines process a single token window.
 inline void w12_s2_launch(const uint32_t* iq, const uint32_t* is, const uint4* wq,
         const uint16_t* ws, const float* wt, int* hist, const int* counts, const int* tok,
-        const float* weights, __nv_bfloat16* out, int M, bool four, cudaStream_t stream, int stripe=0) {
+        const float* weights, __nv_bfloat16* out, int M, bool four, cudaStream_t stream, int stripe=0,
+        float f16_scale=0.0f) {
     const int slots=M/16+256;
     int4* plan=reinterpret_cast<int4*>(hist+((M+127)/128)*256);
     w10_s2_plan_k<<<1,256,0,stream>>>(hist,counts,plan,M,slots);
-    if (four && stripe==2)
+    if (f16_scale > 0.0f && four && stripe==4)
+        w11_pf128_s2_k<false,true,4,true,false,false,false,true><<<slots*16,256,0,stream>>>(
+            iq,is,wq,ws,wt,plan,tok,weights,out,nullptr,slots,8*M,nullptr,0,0,f16_scale);
+    else if (f16_scale > 0.0f && four)
+        w11_pf128_s2_k<false,true,4,false,false,false,false,true><<<slots*16,256,0,stream>>>(
+            iq,is,wq,ws,wt,plan,tok,weights,out,nullptr,slots,8*M,nullptr,0,0,f16_scale);
+    else if (four && stripe==2)
         w11_pf128_s2_k<false,true,2,true><<<slots*16,256,0,stream>>>(
             iq,is,wq,ws,wt,plan,tok,weights,out,nullptr,slots,8*M);
     else if (four && stripe==4)

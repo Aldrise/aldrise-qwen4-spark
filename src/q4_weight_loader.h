@@ -82,6 +82,9 @@ struct HyperConnWeights {
     uint4*         w_up_q   = nullptr;       // [256, 8, 32] uint4 (N=8192, K=256)
     uint16_t*      w_up_s   = nullptr;
     float          ws2_up   = 1.0f;
+    // W16_PF: Direct-from-BF16 cuBLASLt VEC16_UE4M3 NVFP4 weights (zero BF16->FP8->NVFP4 double quant)
+    uint8_t*       w_down_lt_q = nullptr;
+    uint8_t*       w_down_lt_s = nullptr;
     // Stage 3C: Offline Calibrated QTIP L=16 HYB-2048 + Had-64 HC weights (122.81 MiB, 29.95 dB = +2.60 dB over NVFP4!)
     uint4*         w_down_qtip_q  = nullptr; // [8, 512, 2*BITS_X2] uint4
     __half*        w_down_qtip_rs = nullptr; // [256] __half
@@ -122,10 +125,18 @@ struct PleWeights {
     // Stage 5.8: Fused FP8 [10240, 2048] (key_proj[8192] || value_proj[2048]) for fast FP8 decode (20.0 MiB, 28+ dB!)
     __nv_fp8_e4m3* kv_proj_fp8 = nullptr;
     float          kv_proj_fp8_ws[2] = {1.0f, 1.0f};
+    __nv_fp8_e4m3* kv_proj_pf_fp8 = nullptr;
+    float          kv_proj_pf_fp8_ws[2] = {1.0f, 1.0f};
     __nv_bfloat16* norm_key   = nullptr;     // [8192] BF16 (group-2048, 1+w)
     __nv_bfloat16* norm_query = nullptr;     // [8192] BF16 (group-2048, 1+w)
     __nv_bfloat16* norm_conv  = nullptr;     // [8192] BF16 (group-2048, 1+w)
     __nv_bfloat16* conv_w     = nullptr;     // [4, 8192] BF16 (transposed from [8192, 1, 4]!)
+};
+
+struct alignas(128) Q4W17K64Block {
+    uint4    wq0[32];
+    uint4    wq1[32];
+    uint32_t ws[32];
 };
 
 struct TargetLayerWeights {
@@ -150,8 +161,15 @@ struct TargetLayerWeights {
     uint4*         gdn_w_out_q     = nullptr; // [64, 128, 32] uint4 NVFP4
     uint16_t*      gdn_w_out_s     = nullptr;
     float          gdn_out_ws2     = 1.0f;
+    uint8_t*       gdn_w_qkvz_lt_q = nullptr;
+    uint8_t*       gdn_w_qkvz_lt_s = nullptr;
+    uint8_t*       gdn_w_out_lt_q  = nullptr;
+    uint8_t*       gdn_w_out_lt_s  = nullptr;
+    Q4W17K64Block* gdn_w_qkvz_w17  = nullptr;
 
     __nv_bfloat16* gdn_w_ba   = nullptr;      // [64, 2048] BF16 (0..31=b, 32..63=a)
+    __nv_fp8_e4m3* gdn_w_ba_fp8 = nullptr;    // [64, 2048] per-row FP8 E4M3
+    float*         gdn_w_ba_row_sc = nullptr; // [64] per-row FP32 scales
     __nv_bfloat16* gdn_conv_w = nullptr;      // [4, 8192] BF16 (transposed)
     float*         gdn_neg_A  = nullptr;      // [32] FP32 (-expf(A_log))
     __nv_bfloat16* gdn_dt_bias = nullptr;     // [32] BF16
@@ -174,17 +192,26 @@ struct TargetLayerWeights {
     uint4*         attn_w_o_q      = nullptr; // [64, 128, 32] uint4 NVFP4
     uint16_t*      attn_w_o_s      = nullptr;
     float          attn_o_ws2      = 1.0f;
+    uint8_t*       attn_w_qkv_lt_q = nullptr;
+    uint8_t*       attn_w_qkv_lt_s = nullptr;
+    uint8_t*       attn_w_o_lt_q   = nullptr;
+    uint8_t*       attn_w_o_lt_s   = nullptr;
+    Q4W17K64Block* attn_w_qkv_w17  = nullptr;
 
     __nv_bfloat16* attn_q_norm_w   = nullptr; // [256] (1+w)
     __nv_bfloat16* attn_k_norm_w   = nullptr; // [256] (1+w)
 
     // QSA Indexer (exact BF16: 640*2048 = 2.6 MB/layer = 26 MB total across 10 layers!)
     __nv_bfloat16* qsa_w_qk        = nullptr; // [640, 2048] BF16 (4*128 Q || 1*128 K)
+    __nv_fp8_e4m3* qsa_w_qk_fp8    = nullptr; // [640, 2048] FP8 E4M3 (fast prefill TC)
+    float          qsa_w_qk_fp8_s  = 1.0f;
     __nv_bfloat16* qsa_q_norm_w    = nullptr; // [128] (1+w)
     __nv_bfloat16* qsa_k_norm_w    = nullptr; // [128] (1+w)
 
     // ---- Fused Router [256, 2048] + Shared Expert Gate [1, 2048] padded to [272, 2048] ----
     __nv_bfloat16* w_router_shg     = nullptr; // [272, 2048] BF16
+    __nv_fp8_e4m3* w_router_fp8     = nullptr; // [264, 2048] per-row FP8 E4M3 (0..255 router, 256 shg, 257..263 zero)
+    float*         w_router_row_sc  = nullptr; // [264] per-row FP32 scales (amax / 448)
 
     // ---- Shared Expert (Exact BF16 in BF16 mode; Paired Half-Warp uint4 NVFP4 + Fast Large-M FP8!) ----
     __nv_bfloat16* sh_w13_bf16 = nullptr;     // [1024, 2048] BF16 (gate[512] || up[512])

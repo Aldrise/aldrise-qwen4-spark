@@ -1,14 +1,18 @@
 // ALDRISE Engine — Lock-Free Prompt-Bounded Dual-SAM v2.1 (0-TV Suffix Continuation Drafter)
 // Exact 32-byte DualSamQueryResult C ABI match with q4_core_kernels.cuh; supports all 64 batch slots
 // and uses an exact intrusive 4-gram reverse chain (zero 64-entry bucket eviction on 64K..1M repositories).
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <climits>
 #include <vector>
 #include <unordered_map>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
+#include <string>
 #include "zipf_pmi_intra.h"
 
 struct DualSamQueryResult {
@@ -40,6 +44,637 @@ static inline uint64_t hash4(int32_t a, int32_t b, int32_t c, int32_t d) {
     return h;
 }
 
+// ============================================================================
+// Opt-in Format-Aware Shadow-View Suffix Matching (Q4_SAM_JSON_SHADOW=0 default)
+//
+// When generating JSON-escaped tool-call arguments or unified diffs from raw
+// prompt code, exact token IDs diverge due to escape sequences (\n, \", \t, \\)
+// or line prefixes (+ / space). This shadow view lazily transforms the prompt
+// tail ONCE per request ONLY after the generated tail exhibits an active JSON
+// escape or diff trigger (0.00 ms overhead on prose/thinking/normal code).
+// All proposed continuations remain 100% 0-TV exact via the target verifier.
+// ============================================================================
+static constexpr int32_t kShadowMaxVocab = 248000; // ordinary BPE IDs (< chat controls)
+
+struct ShadowBpeVocab {
+    bool loaded = false;
+    std::vector<std::string> id_to_bytes;
+    std::vector<uint8_t>     tok_flags;
+    // tok_flags bits:
+    //   0x01: contains raw '\n'
+    //   0x02: contains in-token JSON escape (\n, \t, \r, \", \\)
+    //   0x04: ends with '\\'
+    //   0x08: starts with 'n', 't', 'r', '"', or '\\'
+    //   0x10: contains unified-diff marker ("\n+", "\n-", "@@ ", "+++ ", "--- ")
+    //   0x20: starts with '+' or '-'
+    //   0x40: ends with '\n'
+    std::unordered_map<std::string, int32_t> bytes_to_id;
+    int32_t byte_to_id[256];
+
+    ShadowBpeVocab() {
+        for (int i = 0; i < 256; ++i) byte_to_id[i] = -1;
+    }
+
+    static bool decode_b64(const std::string& in, std::string& out) {
+        static const int8_t T[256] = {
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+            52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-2,-1,-1,
+            -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+            15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+            -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+            41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+        };
+        out.clear();
+        uint32_t val = 0;
+        int bits = -8;
+        for (unsigned char ch : in) {
+            const int8_t d = T[ch];
+            if (d == -1) return false;
+            if (d == -2) break;
+            val = (val << 6) | static_cast<uint32_t>(d);
+            bits += 6;
+            if (bits >= 0) {
+                out.push_back(static_cast<char>((val >> bits) & 0xFFu));
+                bits -= 8;
+            }
+        }
+        return true;
+    }
+
+    static uint8_t classify_token_bytes(const std::string& s) {
+        if (s.empty()) return 0u;
+        uint8_t fl = 0u;
+        if (s.find('\n') != std::string::npos) fl |= 0x01u;
+        if (s.back() == '\\') fl |= 0x04u;
+        if (s.back() == '\n') fl |= 0x40u;
+        const char c0 = s.front();
+        if (c0 == 'n' || c0 == 't' || c0 == 'r' || c0 == '"' || c0 == '\\') fl |= 0x08u;
+        if (c0 == '+' || c0 == '-') fl |= 0x20u;
+        for (size_t i = 0; i + 1 < s.size(); ++i) {
+            if (s[i] == '\\') {
+                const char nx = s[i + 1];
+                if (nx == 'n' || nx == 't' || nx == 'r' || nx == '"' || nx == '\\') {
+                    fl |= 0x02u;
+                    break;
+                }
+            }
+        }
+        if (s.find("\n+") != std::string::npos || s.find("\n-") != std::string::npos ||
+            s.find("@@ ") != std::string::npos || s.find("+++ ") != std::string::npos ||
+            s.find("--- ") != std::string::npos) {
+            fl |= 0x10u;
+        }
+        return fl;
+    }
+
+    bool load_tiktoken(const char* path) {
+        if (!path || !*path) return false;
+        std::ifstream f(path);
+        if (!f.is_open()) return false;
+
+        std::vector<std::string> tmp_bytes(static_cast<size_t>(kShadowMaxVocab));
+        std::vector<uint8_t> tmp_flags(static_cast<size_t>(kShadowMaxVocab), 0u);
+        std::unordered_map<std::string, int32_t> tmp_b2i;
+        tmp_b2i.reserve(static_cast<size_t>(kShadowMaxVocab) * 2);
+        int32_t tmp_byte[256];
+        for (int i = 0; i < 256; ++i) tmp_byte[i] = -1;
+
+        std::string b64, tok;
+        int32_t id = -1, max_id = -1;
+        int32_t count = 0;
+        while (f >> b64 >> id) {
+            if (id < 0 || id >= kShadowMaxVocab) continue;
+            if (!decode_b64(b64, tok) || tok.empty() || tok.size() > 512) continue;
+            tmp_bytes[static_cast<size_t>(id)] = tok;
+            tmp_flags[static_cast<size_t>(id)] = classify_token_bytes(tok);
+            auto it = tmp_b2i.find(tok);
+            if (it == tmp_b2i.end() || id < it->second) tmp_b2i[tok] = id;
+            if (tok.size() == 1) {
+                const unsigned char b = static_cast<unsigned char>(tok[0]);
+                if (tmp_byte[b] < 0 || id < tmp_byte[b]) tmp_byte[b] = id;
+            }
+            if (id > max_id) max_id = id;
+            ++count;
+        }
+        if (count < 1000 || max_id < 0) return false;
+        tmp_bytes.resize(static_cast<size_t>(max_id + 1));
+        tmp_flags.resize(static_cast<size_t>(max_id + 1));
+        id_to_bytes = std::move(tmp_bytes);
+        tok_flags = std::move(tmp_flags);
+        bytes_to_id = std::move(tmp_b2i);
+        for (int i = 0; i < 256; ++i) byte_to_id[i] = tmp_byte[i];
+        loaded = true;
+        return true;
+    }
+
+    static inline size_t utf8_step(const char* s, size_t n, size_t i) {
+        const unsigned char b0 = static_cast<unsigned char>(s[i]);
+        if (b0 < 0x80) return 1;
+        if ((b0 & 0xE0) == 0xC0 && i + 1 < n) return 2;
+        if ((b0 & 0xF0) == 0xE0 && i + 2 < n) return 3;
+        if ((b0 & 0xF8) == 0xF0 && i + 3 < n) return 4;
+        return 1;
+    }
+
+    static inline bool is_letter_byte(unsigned char b) {
+        return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b >= 0x80;
+    }
+    static inline bool is_digit_byte(unsigned char b) {
+        return b >= '0' && b <= '9';
+    }
+    static inline bool is_space_byte(unsigned char b) {
+        return b == ' ' || (b >= 9 && b <= 13);
+    }
+    static inline bool is_punct_byte(unsigned char b) {
+        return b < 0x80 && !is_space_byte(b) && !is_letter_byte(b) && !is_digit_byte(b);
+    }
+
+    // Qwen4 tiktoken pre-tokenization pattern:
+    //   (?i:'s|'t|'re|'ve|'m|'ll|'d) | [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+ | \p{N}
+    //   |  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+
+    static size_t match_piece(const char* s, size_t n, size_t i) {
+        if (i >= n) return 0;
+        const unsigned char b0 = static_cast<unsigned char>(s[i]);
+        const size_t l0 = utf8_step(s, n, i);
+
+        // Alt 1: contractions
+        if (b0 == '\'' && i + 1 < n) {
+            const char c1 = s[i + 1];
+            if (c1 == 's' || c1 == 'S' || c1 == 't' || c1 == 'T' ||
+                c1 == 'm' || c1 == 'M' || c1 == 'd' || c1 == 'D') return 2;
+            if (i + 2 < n) {
+                const char c2 = s[i + 2];
+                if (((c1 == 'r' || c1 == 'R' || c1 == 'v' || c1 == 'V') && (c2 == 'e' || c2 == 'E')) ||
+                    ((c1 == 'l' || c1 == 'L') && (c2 == 'l' || c2 == 'L'))) return 3;
+            }
+        }
+
+        // Alt 2: [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
+        if (is_letter_byte(b0)) {
+            size_t j = i + l0;
+            while (j < n && is_letter_byte(static_cast<unsigned char>(s[j]))) {
+                j += utf8_step(s, n, j);
+            }
+            return j - i;
+        }
+        if (b0 != '\r' && b0 != '\n' && !is_digit_byte(b0) && i + l0 < n &&
+            is_letter_byte(static_cast<unsigned char>(s[i + l0]))) {
+            size_t j = i + l0 + utf8_step(s, n, i + l0);
+            while (j < n && is_letter_byte(static_cast<unsigned char>(s[j]))) {
+                j += utf8_step(s, n, j);
+            }
+            return j - i;
+        }
+
+        // Alt 3: \p{N} (single digit)
+        if (is_digit_byte(b0)) return 1;
+
+        // Alt 4:  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
+        {
+            size_t p = i;
+            bool ok = false;
+            if (b0 == ' ' && i + 1 < n && is_punct_byte(static_cast<unsigned char>(s[i + 1]))) {
+                p = i + 1;
+                ok = true;
+            } else if (is_punct_byte(b0)) {
+                ok = true;
+            }
+            if (ok) {
+                size_t j = p;
+                while (j < n && is_punct_byte(static_cast<unsigned char>(s[j]))) ++j;
+                while (j < n && (s[j] == '\r' || s[j] == '\n')) ++j;
+                return j - i;
+            }
+        }
+
+        // Alt 5..7: whitespace (\s*[\r\n]+ | \s+(?!\S) | \s+)
+        if (is_space_byte(b0)) {
+            size_t j = i;
+            size_t last_crlf = static_cast<size_t>(-1);
+            size_t last_sp = i;
+            while (j < n && is_space_byte(static_cast<unsigned char>(s[j]))) {
+                if (s[j] == '\r' || s[j] == '\n') last_crlf = j;
+                last_sp = j;
+                ++j;
+            }
+            if (last_crlf != static_cast<size_t>(-1)) {
+                size_t e = last_crlf;
+                while (e < n && (s[e] == '\r' || s[e] == '\n')) ++e;
+                return e - i;
+            }
+            if (j >= n) return j - i;
+            if (last_sp > i) return last_sp - i;
+            return j - i;
+        }
+        return l0;
+    }
+
+    void encode_piece(const char* p, size_t len, std::vector<int32_t>& out,
+                      std::unordered_map<std::string, std::vector<int32_t>>& memo) const {
+        if (len == 0) return;
+        std::string key(p, len);
+        auto it_v = bytes_to_id.find(key);
+        if (it_v != bytes_to_id.end()) {
+            out.push_back(it_v->second);
+            return;
+        }
+        if (len == 1) {
+            const int32_t b = byte_to_id[static_cast<unsigned char>(p[0])];
+            if (b >= 0) out.push_back(b);
+            return;
+        }
+        auto it_m = memo.find(key);
+        if (it_m != memo.end()) {
+            out.insert(out.end(), it_m->second.begin(), it_m->second.end());
+            return;
+        }
+        std::vector<int32_t> piece_ids;
+        size_t off = 0;
+        while (off < len) {
+            const size_t chunk = std::min<size_t>(len - off, 256);
+            const char* cp = p + off;
+            std::vector<std::pair<size_t, int32_t>> parts;
+            parts.reserve(chunk + 1);
+            auto pair_rank = [&](size_t a_start, size_t b_end) -> int32_t {
+                auto it = bytes_to_id.find(std::string(cp + a_start, b_end - a_start));
+                return (it != bytes_to_id.end()) ? it->second : INT32_MAX;
+            };
+            for (size_t i = 0; i < chunk; ++i) {
+                const int32_t r = (i + 1 < chunk) ? pair_rank(i, i + 2) : INT32_MAX;
+                parts.emplace_back(i, r);
+            }
+            parts.emplace_back(chunk, INT32_MAX);
+            while (parts.size() > 2) {
+                int32_t best_r = INT32_MAX;
+                size_t best_i = 0;
+                const size_t n_pairs = parts.size() - 2;
+                for (size_t i = 0; i < n_pairs; ++i) {
+                    if (parts[i].second < best_r) {
+                        best_r = parts[i].second;
+                        best_i = i;
+                    }
+                }
+                if (best_r == INT32_MAX) break;
+                parts.erase(parts.begin() + static_cast<std::ptrdiff_t>(best_i + 1));
+                if (best_i + 2 < parts.size()) {
+                    parts[best_i].second = pair_rank(parts[best_i].first, parts[best_i + 2].first);
+                } else {
+                    parts[best_i].second = INT32_MAX;
+                }
+                if (best_i > 0) {
+                    parts[best_i - 1].second = pair_rank(parts[best_i - 1].first, parts[best_i + 1].first);
+                }
+            }
+            for (size_t i = 0; i + 1 < parts.size(); ++i) {
+                const size_t s0 = parts[i].first;
+                const size_t s1 = parts[i + 1].first;
+                auto it = bytes_to_id.find(std::string(cp + s0, s1 - s0));
+                if (it != bytes_to_id.end()) {
+                    piece_ids.push_back(it->second);
+                } else {
+                    for (size_t b = s0; b < s1; ++b) {
+                        const int32_t bid = byte_to_id[static_cast<unsigned char>(cp[b])];
+                        if (bid >= 0) piece_ids.push_back(bid);
+                    }
+                }
+            }
+            off += chunk;
+        }
+        if (memo.size() < 32768) memo.emplace(std::move(key), piece_ids);
+        out.insert(out.end(), piece_ids.begin(), piece_ids.end());
+    }
+
+    void encode_text(const std::string& text, std::vector<int32_t>& out,
+                     std::unordered_map<std::string, std::vector<int32_t>>& memo) const {
+        const char* s = text.data();
+        const size_t n = text.size();
+        size_t i = 0;
+        while (i < n) {
+            size_t step = match_piece(s, n, i);
+            if (step == 0) step = 1;
+            encode_piece(s + i, step, out, memo);
+            i += step;
+        }
+    }
+};
+
+static ShadowBpeVocab g_shadow_vocab;
+
+static std::string shadow_json_escape_text(const std::string& raw) {
+    std::string out;
+    out.reserve(raw.size() + raw.size() / 8 + 16);
+    for (unsigned char c : raw) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n";  break;
+            case '\r': out += "\\r";  break;
+            case '\t': out += "\\t";  break;
+            case '\b': out += "\\b";  break;
+            case '\f': out += "\\f";  break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<int>(c));
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+static std::string shadow_prefix_lines_text(const std::string& raw, char prefix) {
+    std::string out;
+    out.reserve(raw.size() + raw.size() / 16 + 16);
+    bool at_line_start = true;
+    for (char c : raw) {
+        if (at_line_start) {
+            out.push_back(prefix);
+            at_line_start = false;
+        }
+        out.push_back(c);
+        if (c == '\n') at_line_start = true;
+    }
+    return out;
+}
+
+// Fast (<50 ns) generated-tail detector for JSON-escaped strings and unified diffs.
+static inline void detect_shadow_triggers(
+    const ShadowBpeVocab& vocab,
+    const int32_t* hist,
+    int32_t hist_len,
+    int32_t prompt_len,
+    int mode,
+    bool& want_json,
+    bool& want_diff
+) {
+    want_json = false;
+    want_diff = false;
+    if (!vocab.loaded || mode <= 0 || hist_len <= prompt_len) return;
+    const int32_t n_vocab = static_cast<int32_t>(vocab.tok_flags.size());
+    const int32_t lo = std::max<int32_t>(prompt_len, hist_len - 64);
+    const int32_t diff_lo = std::max<int32_t>(prompt_len, hist_len - 24);
+    bool json_stopped = false;
+    for (int32_t i = hist_len - 1; i >= lo; --i) {
+        const int32_t t = hist[i];
+        if (t < 0 || t >= n_vocab) {
+            json_stopped = true;
+            if (mode < 2 || want_diff || i < diff_lo) break;
+            continue;
+        }
+        const uint8_t fl = vocab.tok_flags[static_cast<size_t>(t)];
+        if (!json_stopped && !want_json) {
+            if (i + 1 < hist_len) {
+                const int32_t tn = hist[i + 1];
+                if (tn >= 0 && tn < n_vocab && (fl & 0x04u) &&
+                    (vocab.tok_flags[static_cast<size_t>(tn)] & 0x08u)) {
+                    want_json = true;
+                }
+            }
+            if (!want_json && (fl & 0x02u)) {
+                if (!(fl & 0x01u)) {
+                    want_json = true;
+                } else {
+                    const std::string& s = vocab.id_to_bytes[static_cast<size_t>(t)];
+                    const size_t nl = s.rfind('\n');
+                    size_t esc = std::string::npos;
+                    for (size_t k = 0; k + 1 < s.size(); ++k) {
+                        if (s[k] == '\\') {
+                            const char nx = s[k + 1];
+                            if (nx == 'n' || nx == 't' || nx == 'r' || nx == '"' || nx == '\\') esc = k;
+                        }
+                    }
+                    if (esc != std::string::npos && (nl == std::string::npos || esc > nl)) {
+                        want_json = true;
+                    } else {
+                        json_stopped = true;
+                    }
+                }
+            } else if (!want_json && (fl & 0x01u)) {
+                // Raw '\n' is illegal inside RFC 8259 JSON strings -> not in a JSON string value.
+                json_stopped = true;
+            }
+        }
+        if (mode >= 2 && !want_diff && i >= diff_lo) {
+            if (fl & 0x10u) {
+                want_diff = true;
+            } else if (i + 1 < hist_len && (fl & 0x40u)) {
+                const int32_t tn = hist[i + 1];
+                if (tn >= 0 && tn < n_vocab && (vocab.tok_flags[static_cast<size_t>(tn)] & 0x20u)) {
+                    want_diff = true;
+                }
+            }
+        }
+        if ((want_json || json_stopped) && (mode < 2 || want_diff || i <= diff_lo)) break;
+    }
+}
+
+struct ShadowSamView {
+    std::vector<int32_t> toks; // transformed prompt views separated by -1 sentinels
+    std::vector<int32_t> prev4;
+    std::unordered_map<uint64_t, int32_t> head4;
+    int32_t built_plen = 0;
+    uint64_t built_sig = 0;
+    bool built = false;
+
+    void clear() {
+        toks.clear();
+        prev4.clear();
+        head4.clear();
+        built_plen = 0;
+        built_sig = 0;
+        built = false;
+    }
+
+    void index_tokens() {
+        const int32_t n = static_cast<int32_t>(toks.size());
+        prev4.assign(static_cast<size_t>(n), -1);
+        head4.clear();
+        if (n < 5) return;
+        head4.reserve(static_cast<size_t>(n));
+        for (int32_t i = 3; i < n; ++i) {
+            if (toks[i] < 0 || toks[i - 1] < 0 || toks[i - 2] < 0 || toks[i - 3] < 0) continue;
+            const uint64_t k = hash4(toks[i - 3], toks[i - 2], toks[i - 1], toks[i]);
+            auto it = head4.find(k);
+            if (it == head4.end()) {
+                prev4[i] = -1;
+                head4.emplace(k, i);
+            } else {
+                prev4[i] = it->second;
+                it->second = i;
+            }
+        }
+    }
+
+    void ensure_built(const ShadowBpeVocab& vocab, const int32_t* hist, int32_t plen,
+                      uint64_t sig, int32_t limit_toks, bool is_diff, int trace) {
+        if (built && built_plen == plen && built_sig == sig) return;
+        clear();
+        built = true;
+        built_plen = plen;
+        built_sig = sig;
+        if (!vocab.loaded || plen < 8) return;
+
+        const int32_t n_vocab = static_cast<int32_t>(vocab.id_to_bytes.size());
+        const int32_t start = (plen > limit_toks) ? (plen - limit_toks) : 0;
+        std::unordered_map<std::string, std::vector<int32_t>> memo;
+        memo.reserve(4096);
+        toks.reserve(static_cast<size_t>(plen - start) * (is_diff ? 3ull : 2ull));
+
+        // Decode contiguous ordinary-BPE segments split at control tokens (>= 248000).
+        std::vector<std::string> segs;
+        std::string cur;
+        cur.reserve(4096);
+        for (int32_t i = start; i < plen; ++i) {
+            const int32_t t = hist[i];
+            if (t < 0 || t >= n_vocab || vocab.id_to_bytes[static_cast<size_t>(t)].empty()) {
+                if (cur.size() >= 16) segs.push_back(std::move(cur));
+                cur.clear();
+            } else {
+                cur.append(vocab.id_to_bytes[static_cast<size_t>(t)]);
+            }
+        }
+        if (cur.size() >= 16) segs.push_back(std::move(cur));
+
+        for (const std::string& seg : segs) {
+            if (!is_diff) {
+                const std::string esc = shadow_json_escape_text(seg);
+                vocab.encode_text(esc, toks, memo);
+                toks.push_back(-1);
+            } else {
+                const std::string plus_v = shadow_prefix_lines_text(seg, '+');
+                vocab.encode_text(plus_v, toks, memo);
+                toks.push_back(-1);
+                const std::string sp_v = shadow_prefix_lines_text(seg, ' ');
+                vocab.encode_text(sp_v, toks, memo);
+                toks.push_back(-1);
+            }
+        }
+        index_tokens();
+        if (trace > 0) {
+            std::fprintf(stderr, "[dual-sam-shadow] built %s plen=%d slice=%d..%d segs=%zu shadow_toks=%zu\n",
+                         is_diff ? "diff" : "json", plen, start, plen, segs.size(), toks.size());
+        }
+    }
+
+    int32_t query(
+        const int32_t* hist,
+        int32_t hist_len,
+        int32_t min_match,
+        int32_t cap_match,
+        int32_t req_k,
+        bool check_disagree,
+        int32_t* out_draft,
+        float* out_conf,
+        DualSamQueryResult* out_res,
+        int32_t* out_div
+    ) const {
+        if (!built || toks.size() < 5 || hist_len < 4 || req_k <= 0) return 0;
+        const int32_t end_i = hist_len - 1;
+        const uint64_t qk = hash4(hist[end_i - 3], hist[end_i - 2], hist[end_i - 1], hist[end_i]);
+        auto it = head4.find(qk);
+        if (it == head4.end()) return 0;
+
+        const int32_t n = static_cast<int32_t>(toks.size());
+        const int32_t min_req = std::max<int32_t>(4, min_match);
+        int32_t best_ml = 0;
+        int32_t best_pos = -1;
+        int32_t best_avail = 0;
+        int32_t match_cnt = 0;
+
+        auto forward_avail = [&](int32_t p) -> int32_t {
+            int32_t av = 0;
+            const int32_t lim = std::min<int32_t>(n - 1 - p, std::max<int32_t>(req_k, 160));
+            while (av < lim) {
+                const int32_t tk = toks[p + 1 + av];
+                if (tk < 0 || tk >= kShadowMaxVocab) break;
+                ++av;
+            }
+            return av;
+        };
+
+        int32_t scanned = 0;
+        for (int32_t p = it->second; p >= 3 && scanned < 512; p = prev4[p]) {
+            ++scanned;
+            if (toks[p] != hist[end_i] || toks[p - 1] != hist[end_i - 1] ||
+                toks[p - 2] != hist[end_i - 2] || toks[p - 3] != hist[end_i - 3]) continue;
+            int32_t ml = 4;
+            while (ml < cap_match && (p - ml) >= 0 && (end_i - ml) >= 0 &&
+                   toks[p - ml] >= 0 && toks[p - ml] == hist[end_i - ml]) {
+                ++ml;
+            }
+            const int32_t avail = forward_avail(p);
+            if (avail < 1) continue;
+            ++match_cnt;
+            if (ml < min_req) continue;
+            if (ml > best_ml || (ml == best_ml && ((avail >= req_k && best_avail < req_k) || (avail >= req_k && p > best_pos)))) {
+                best_ml = ml;
+                best_pos = p;
+                best_avail = avail;
+            }
+        }
+        if (best_ml < min_req || best_pos < 0) return 0;
+
+        int32_t div = 0;
+        if (check_disagree && match_cnt > 1 && best_avail >= 2) {
+            const int32_t lim = std::min({best_ml, 31, req_k, best_avail});
+            int32_t scan2 = 0;
+            for (int32_t p = it->second; p >= 3 && scan2 < 512; p = prev4[p]) {
+                ++scan2;
+                if (toks[p] != hist[end_i] || toks[p - 1] != hist[end_i - 1] ||
+                    toks[p - 2] != hist[end_i - 2] || toks[p - 3] != hist[end_i - 3]) continue;
+                int32_t ml = 4;
+                while (ml < cap_match && (p - ml) >= 0 && (end_i - ml) >= 0 &&
+                       toks[p - ml] >= 0 && toks[p - ml] == hist[end_i - ml]) {
+                    ++ml;
+                }
+                if (ml < best_ml) continue;
+                const int32_t p_avail = forward_avail(p);
+                if (p_avail < 1) continue;
+                const int32_t cmplim = std::min(lim, p_avail);
+                for (int32_t i = 0; i < cmplim; ++i) {
+                    if (toks[best_pos + 1 + i] != toks[p + 1 + i]) {
+                        if (div == 0 || (i + 1) < div) div = i + 1;
+                        break;
+                    }
+                }
+            }
+        }
+
+        const int32_t copy_n = std::min(req_k, best_avail);
+        if (out_draft) {
+            for (int32_t i = 0; i < copy_n; ++i) {
+                out_draft[i] = toks[best_pos + 1 + i];
+                if (out_conf) out_conf[i] = 1.0f;
+            }
+        }
+        if (out_res) {
+            out_res->match_len = best_ml;
+            out_res->match_cnt = std::max(1, match_cnt);
+            out_res->source = 0; // prompt-derived shadow view
+            out_res->avail_len = best_avail;
+            out_res->recommended_k = copy_n;
+            out_res->est_accept = static_cast<float>(copy_n);
+            out_res->p0_conf = 1.0f;
+        }
+        if (out_div) *out_div = div;
+        return best_ml;
+    }
+};
+
 struct SlotSam {
     int gram = 4;
     uint64_t key(const int32_t* h, int32_t i) const {
@@ -64,6 +699,10 @@ struct SlotSam {
     // 0 = no known disagreement; k > 0 = first differing continuation token.
     int32_t last_divergence = 0;
 
+    // Opt-in format-aware prompt shadow views (lazy, built only when triggered).
+    ShadowSamView json_shadow;
+    ShadowSamView diff_shadow;
+
     void clear() {
         toks.clear();
         prev_same.clear();
@@ -72,6 +711,8 @@ struct SlotSam {
         prompt_sig = 0;
         prompt_indexed = false;
         last_divergence = 0;
+        json_shadow.clear();
+        diff_shadow.clear();
     }
 
     // O(1) sampled content fingerprint: catches slot reuse, same-length prompt
@@ -164,6 +805,14 @@ void dual_sam_clear(int64_t /*handle_or_unused*/, int32_t slot) {
     if (slot >= 0 && slot < kMaxSamSlots) g_slots[slot].clear();
 }
 
+int32_t dual_sam_load_vocab(const char* tiktoken_path) {
+    if (!tiktoken_path || !*tiktoken_path) return -1;
+    if (!g_shadow_vocab.load_tiktoken(tiktoken_path)) return -1;
+    std::fprintf(stderr, "[dual-sam-shadow] loaded BPE vocab (%zu tokens) from %s\n",
+                 g_shadow_vocab.id_to_bytes.size(), tiktoken_path);
+    return 0;
+}
+
 // Astra 6.3 Patch 2B: out-of-band disagreement hint for the last query on a slot.
 // Returns 0 when no equally-good match diverged inside the first 31 copy tokens.
 int32_t dual_sam_last_divergence(int64_t slot64) {
@@ -210,7 +859,6 @@ int32_t dual_sam_query_and_update(
     const int32_t end_i = hist_len - 1;
     const uint64_t qk = s.key(hist,end_i);
     auto it = s.head4.find(qk);
-    if (it == s.head4.end()) return 0;
 
     const int32_t cap_match = std::max(max_match, 64);
     int32_t best_ml = 0;
@@ -218,30 +866,119 @@ int32_t dual_sam_query_and_update(
     int32_t best_avail = 0;
     int32_t match_cnt = 0;
 
-    // Walk reverse chain from newest occurrence backward (cap scan at 512 hits for bounded <20 us worst-case latency;
-    // cap skipped generated positions when flags > 1 prompt-only so pathological repeats stay O(1)).
-    int32_t scanned = 0, skipped = 0;
-    for (int32_t p = it->second; p >= gram-1 && scanned < 512 && skipped < 65536; p = s.prev_same[p]) {
-        if (p >= limit_pos) { ++skipped; continue; }
-        ++scanned;
-        if (!s.equal(hist,p,end_i)) {
-            continue;
+    if (it != s.head4.end()) {
+        // Walk reverse chain from newest occurrence backward (cap scan at 512 hits for bounded <20 us worst-case latency;
+        // cap skipped generated positions when flags > 1 prompt-only so pathological repeats stay O(1)).
+        int32_t scanned = 0, skipped = 0;
+        for (int32_t p = it->second; p >= gram-1 && scanned < 512 && skipped < 65536; p = s.prev_same[p]) {
+            if (p >= limit_pos) { ++skipped; continue; }
+            ++scanned;
+            if (!s.equal(hist,p,end_i)) {
+                continue;
+            }
+            int32_t ml = gram;
+            while (ml < cap_match && (p - ml) >= 0 && (end_i - ml) >= 0 && hist[p - ml] == hist[end_i - ml]) {
+                ++ml;
+            }
+            const int32_t avail = limit_pos - p - 1;
+            if (avail < 1) continue;
+            ++match_cnt;
+            // Newest eligible short continuation wins. A strong literal still
+            // takes precedence, with the old wide-copy tie break for edits.
+            if (ml < std::max(min_match, gram)) continue;
+            if (auto_mode && min_match>=3 && ml<8 && best_pos>=0) continue;
+            if (ml > best_ml || (ml == best_ml && ((avail >= req_k && best_avail < req_k) || (avail >= req_k && p > best_pos)))) {
+                best_ml = ml;
+                best_pos = p;
+                best_avail = avail;
+            }
         }
-        int32_t ml = gram;
-        while (ml < cap_match && (p - ml) >= 0 && (end_i - ml) >= 0 && hist[p - ml] == hist[end_i - ml]) {
-            ++ml;
+    }
+
+    static const int s_disagree_cap = []() {
+        const char* e = getenv("Q4_SAM_DISAGREE_CAP");
+        return e ? atoi(e) : 1;
+    }();
+    static const int s_shadow_mode = []() {
+        const char* e = getenv("Q4_SAM_JSON_SHADOW");
+        return e ? atoi(e) : 0; // 0 = OFF (default), 1 = JSON-escaped, 2 = JSON + unified diff
+    }();
+    static const int s_shadow_min_match = []() {
+        const char* e = getenv("Q4_SAM_SHADOW_MIN_MATCH");
+        const int v = e ? atoi(e) : 6;
+        return std::max(4, std::min(32, v));
+    }();
+    static const int s_shadow_limit = []() {
+        const char* e = getenv("Q4_SAM_SHADOW_LIMIT");
+        const int v = e ? atoi(e) : 16384;
+        return std::max(1024, std::min(32768, v));
+    }();
+    static const int s_shadow_trace = []() {
+        const char* e = getenv("Q4_SAM_SHADOW_TRACE");
+        return e ? atoi(e) : 0;
+    }();
+
+    // Opt-in Format-Aware JSON-Escaped / Unified-Diff Shadow-View fallback.
+    // Fires ONLY when Q4_SAM_JSON_SHADOW > 0 and the generated tail exhibits an active
+    // JSON escape or diff line-prefix trigger (<50 ns L1 flag scan; zero build on prose/code).
+    // Allowed to override a shorter single-line exact match (or one whose continuation would
+    // emit a raw '\n' inside a JSON string) whenever the shadow view finds a strictly stronger match.
+    if (s_shadow_mode > 0) {
+        if (!g_shadow_vocab.loaded) {
+            static bool s_env_vocab_tried = false;
+            if (!s_env_vocab_tried) {
+                s_env_vocab_tried = true;
+                const char* vp = getenv("Q4_SAM_SHADOW_VOCAB");
+                if (vp && *vp) dual_sam_load_vocab(vp);
+            }
         }
-        const int32_t avail = limit_pos - p - 1;
-        if (avail < 1) continue;
-        ++match_cnt;
-        // Newest eligible short continuation wins. A strong literal still
-        // takes precedence, with the old wide-copy tie break for edits.
-        if (ml < std::max(min_match, gram)) continue;
-        if (auto_mode && min_match>=3 && ml<8 && best_pos>=0) continue;
-        if (ml > best_ml || (ml == best_ml && ((avail >= req_k && best_avail < req_k) || (avail >= req_k && p > best_pos)))) {
-            best_ml = ml;
-            best_pos = p;
-            best_avail = avail;
+        const int32_t plen_eff = auto_mode ? std::min(hist_len, prompt_len_auto)
+                                           : ((flags > 1) ? std::min(hist_len, flags) : 0);
+        if (g_shadow_vocab.loaded && plen_eff >= 16 && hist_len > plen_eff) {
+            bool want_json = false, want_diff = false;
+            detect_shadow_triggers(g_shadow_vocab, hist, hist_len, plen_eff, s_shadow_mode, want_json, want_diff);
+            if (want_json || want_diff) {
+                const uint64_t psig = SlotSam::fingerprint(hist, plen_eff);
+                bool exact_has_raw_nl = false;
+                if (want_json && best_pos >= 0 && best_avail > 0) {
+                    const int32_t n_vocab = static_cast<int32_t>(g_shadow_vocab.tok_flags.size());
+                    const int32_t chk = std::min<int32_t>(best_avail, std::min<int32_t>(req_k, 16));
+                    for (int32_t i = 0; i < chk; ++i) {
+                        const int32_t tk = hist[best_pos + 1 + i];
+                        if (tk >= 0 && tk < n_vocab && (g_shadow_vocab.tok_flags[static_cast<size_t>(tk)] & 0x01u)) {
+                            exact_has_raw_nl = true;
+                            break;
+                        }
+                    }
+                }
+                const int32_t base_min = std::max(min_match, s_shadow_min_match);
+                const int32_t json_req = exact_has_raw_nl ? base_min : std::max(base_min, best_ml + 1);
+                const int32_t diff_req = std::max(base_min, best_ml + 1);
+                int32_t sh_ml = 0;
+                int32_t sh_div = 0;
+                const char* sh_kind = nullptr;
+                if (want_json) {
+                    s.json_shadow.ensure_built(g_shadow_vocab, hist, plen_eff, psig, s_shadow_limit, false, s_shadow_trace);
+                    sh_ml = s.json_shadow.query(hist, hist_len, json_req, cap_match, req_k,
+                                                s_disagree_cap > 0, out_draft, out_conf, out_res, &sh_div);
+                    if (sh_ml >= json_req) sh_kind = "json";
+                }
+                if (!sh_kind && want_diff) {
+                    s.diff_shadow.ensure_built(g_shadow_vocab, hist, plen_eff, psig, s_shadow_limit, true, s_shadow_trace);
+                    sh_ml = s.diff_shadow.query(hist, hist_len, diff_req, cap_match, req_k,
+                                                s_disagree_cap > 0, out_draft, out_conf, out_res, &sh_div);
+                    if (sh_ml >= diff_req) sh_kind = "diff";
+                }
+                if (sh_kind) {
+                    s.last_divergence = sh_div;
+                    if (s_shadow_trace > 0) {
+                        std::fprintf(stderr, "[dual-sam-shadow] HIT kind=%s ctx=%d ml=%d exact_ml=%d avail=%d div=%d\n",
+                                     sh_kind, hist_len, sh_ml, best_ml,
+                                     out_res ? out_res->avail_len : 0, sh_div);
+                    }
+                    return sh_ml;
+                }
+            }
         }
     }
 
@@ -253,10 +990,6 @@ int32_t dual_sam_query_and_update(
     // d+1 rows instead of spending a full 32/64-row bucket past the divergence.
     // This is an out-of-band hint only: the 32-byte ABI/result stays identical.
     s.last_divergence = 0;
-    static const int s_disagree_cap = []() {
-        const char* e = getenv("Q4_SAM_DISAGREE_CAP");
-        return e ? atoi(e) : 1;
-    }();
     if (s_disagree_cap > 0 && match_cnt > 1 && best_avail >= 2) {
         const int32_t lim = std::min({best_ml, 31, req_k, best_avail});
         int32_t scan2 = 0;
@@ -829,6 +1562,10 @@ int32_t template_sam_load_corpus(const char* path) {
     if (path && std::strlen(path) >= 14 && !std::strcmp(path + std::strlen(path) - 14, "tiktoken.model")) {
         if (!g_slot_corpus.init_from_tiktoken(path)) return -1;
         for (auto& s : g_slot_sessions) s = slot_sam::Session{};
+        if (!g_shadow_vocab.loaded) {
+            const char* se = getenv("Q4_SAM_JSON_SHADOW");
+            if (se && atoi(se) > 0) dual_sam_load_vocab(path);
+        }
         fprintf(stderr, "[slot-sam] initialized live zero-corpus BPE vocab (%zu tokens) from %s\n",
                 g_slot_corpus.vocab.text.size(), path);
         return 0;

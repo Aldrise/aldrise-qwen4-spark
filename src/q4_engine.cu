@@ -125,6 +125,7 @@ __global__ void w18_compact_draft_kv_k(__nv_bfloat16* qkv, const int32_t* path, 
 }
 
 // V7 WT1 De-Bruijn Template-SAM + Universal Corpus SAM dynamic ABI.
+using fn_sam_load_vocab_t     = int32_t(*)(const char*);
 using fn_template_sam_load_t  = int32_t(*)(const char*);
 using fn_template_sam_query_t = int32_t(*)(int64_t, const int32_t*, int32_t,
                                            int32_t, int32_t, int32_t,
@@ -767,6 +768,7 @@ struct Q4PrefixCache {
     uint64_t active_salt_tag = 0;
     int  active_dspark_slot_tag = 0;
     int  active_slot_id = 0;
+    int  active_saved_pos = 0;
     std::chrono::steady_clock::time_point last_disk_snap_time{};
     bool last_disk_snap_time_valid = false;
     std::vector<int32_t>             cached_tokens;
@@ -801,6 +803,7 @@ struct Q4PrefixCache {
     void clear_active() {
         active_salt_tag = 0;
         active_dspark_slot_tag = 0;
+        active_saved_pos = 0;
         last_disk_snap_pos = 0;
         cached_tokens.clear();
         snaps.clear();
@@ -1181,6 +1184,7 @@ struct ConfTune {
 struct Nvfp4WeightCacheEntry {
     uint8_t* q = nullptr;  // packed e2m1 [rows, K/2]
     uint8_t* s = nullptr;  // swizzled UE4M3 128x4 block scales
+    bool owned = true;     // false when borrowed from TargetLayerWeights Direct-BF16 NVFP4
 };
 
 #include <array>
@@ -1716,6 +1720,7 @@ struct Q4Engine {
     fn_sam_clear_t      sam_clear      = nullptr;
     fn_sam_divergence_t sam_divergence = nullptr;
     fn_sam_decide_t     sam_decide     = nullptr;
+    fn_sam_load_vocab_t sam_load_vocab = nullptr;
     fn_zipf_pmi_clear_t zipf_clear     = nullptr; // AS-1 Gen-2 (AS1-exp4): draft-prefix probe slot reset
     fn_zipf_pmi_probe_t zipf_probe     = nullptr; // AS-1 Gen-2 (AS1-exp4): whole-draft extension probe
     bool zipf_intra = false;                      // AS-1 Gen-2: compiled default OFF (Q4_ZIPF_INTRA=1 opt-in)
@@ -1928,9 +1933,11 @@ struct Q4Engine {
     __half*        h_pf_h   = nullptr;         // [MP, 8192] prefill FP16 residual (quality-safe)
     __nv_bfloat16* h_pf_sc = nullptr;          // [MP, 512] BF16 residual block scales
     bool h_pf_active = false;                  // prefill residual currently compressed
+    bool h_pf_i6_live = false;                 // prefill residual currently packed in W17 INT6 layout
     bool h_pf_use_fp8 = false;                 // true = compressed residual + BF16 scales
     int  h_pf_mode = 0;                        // 1=FP16, 2=E4M3/32, 3=I8/16, 4=I8/16-dither, 5=I8/32, 6=I8/32-dither
     bool x_nvfp4_ready = false;                // current x_buf already packed into nvfp4_act_q/s
+    bool x_nvfp4_w17_ready = false;            // current x_buf packed into W17 K-major X_q4_k/X_s4_k
     bool x_mxf4_ready  = false;                // current x_buf already packed into x_mxf4_q/s (fused HC epilogue)
     __half2*       hn_h2 = nullptr;            // [24, 4096]
     float*         hn_sc = nullptr;            // [24]
@@ -2181,7 +2188,7 @@ struct Q4Engine {
     // Require the entire 3-bit path so projection never calls cublasLt on aux.
     bool w18_can_project(int m) const {
         return w18_lm_overlap && w16_overlap && span17.state && w17_active(m) &&
-            tp_size==1 && max_batch==1 && use_cuda_graph && enable_c1_lazy_gdn &&
+            tp_size==1 && (max_batch==1 || fixed_tree_ipc()) && use_cuda_graph && enable_c1_lazy_gdn &&
             w11_keep>=2 && w11_keep<=24 && aux_stream && unsigned(active_dspark_slot)<4095u &&
             drafter.loaded && drafter.is_dspark16 && drafter.weights_3bit &&
             drafter.fc_w_q3 && drafter.fc_w_s3 && drafter.all_kv_q3 &&
@@ -3809,6 +3816,7 @@ struct Q4Engine {
 
     void save_prefix_snapshot(int pos, bool allow_disk = true, int slot_id = 0, const __nv_bfloat16* d_last_x_src = nullptr) {
         if (!prefix_cache.enabled || !debug_dump_dir.empty() || pos <= 0) return;
+        if (slot_id == prefix_cache.active_slot_id) prefix_cache.active_saved_pos = pos;
         flush_c1_pending_gdn();
         const size_t sid = static_cast<size_t>(slot_id);
         auto disk_due = [&]() -> bool {
@@ -3997,7 +4005,7 @@ struct Q4Engine {
             std::memcpy(&b,&x,sizeof b);
             mix(b);
         }
-        for (auto name : {"Q4_W13_PLE","Q4_BF16_QSA_U16","Q4_W14_INDEX","Q4_W14_GDN","Q4_W12_HC","Q4_W12_GDN","Q4_W13_TAIL","Q4_W12_QSA","Q4_W12_BA","Q4_WY_CHUNKS","Q4_HC_RING_TILE","Q4_W11_QSA","Q4_W11_HC","Q4_PF_I8_H","Q4_PF_MOE_EQ4","Q4_PF_MOE_KMIN","Q4_W8_S2","Q4_W7_RTE","Q4_W14_STRIPE","Q4_W12_MOE","Q4_W10_S1","Q4_W11_S1","Q4_W11_S2","Q4_W11_SHARED","Q4_W8_WUP","Q4_W9_UP","Q4_W8_COMB","Q4_W9_HC","Q4_W10_HC","Q4_W13_RTE","Q4_W13_WY","Q4_W8_I8","Q4_W8_RTR","Q4_W9_DROP_HN","Q4_W8_BA_FP8","Q4_PF_PRUNE_XBUF","Q4_W8_WY","Q4_W7_S2","Q4_W10_S2","Q4_PF_NVFP4_MASK","Q4_PF_NVFP4_SKIP_EARLY","Q4_PF_NVFP4_SKIP_LATE","Q4_W9_INTERIOR","Q4_W14_ROPE","Q4_W11_ROPE","Q4_W9_GDN","Q4_W9_MOE","Q4_W10_GDN","Q4_W10_INDEX","Q4_W11_INDEX","Q4_W6_QSA"}) {
+        for (auto name : {"Q4_W17_QKV","Q4_W17_H6","Q4_W17_Y_L2","Q4_W17_QSA","Q4_W17_WY","Q4_W17_GDN_SLAB","Q4_W17_SH_GATE","Q4_W17_PLE","Q4_W17_RTE","Q4_W17_BA_FP8","Q4_W17_QSA_FP8","Q4_W17_SEL512","Q4_W17_WY_SKIP","Q4_W17_S2_F16","Q4_W17_PF18_OPT","Q4_W17_S2_F32","Q4_W13_PLE","Q4_BF16_QSA_U16","Q4_W14_INDEX","Q4_W14_GDN","Q4_W12_HC","Q4_W12_GDN","Q4_W13_TAIL","Q4_W12_QSA","Q4_W12_BA","Q4_WY_CHUNKS","Q4_HC_RING_TILE","Q4_W11_QSA","Q4_W11_HC","Q4_PF_I8_H","Q4_PF_MOE_EQ4","Q4_PF_MOE_KMIN","Q4_W8_S2","Q4_W7_RTE","Q4_W14_STRIPE","Q4_W12_MOE","Q4_W10_S1","Q4_W11_S1","Q4_W11_S2","Q4_W11_SHARED","Q4_W8_WUP","Q4_W9_UP","Q4_W8_COMB","Q4_W9_HC","Q4_W10_HC","Q4_W13_RTE","Q4_W13_WY","Q4_W8_I8","Q4_W8_RTR","Q4_W9_DROP_HN","Q4_W8_BA_FP8","Q4_PF_PRUNE_XBUF","Q4_W8_WY","Q4_W7_S2","Q4_W10_S2","Q4_PF_NVFP4_MASK","Q4_PF_NVFP4_SKIP_EARLY","Q4_PF_NVFP4_SKIP_LATE","Q4_W9_INTERIOR","Q4_W14_ROPE","Q4_W11_ROPE","Q4_W9_GDN","Q4_W9_MOE","Q4_W10_GDN","Q4_W10_INDEX","Q4_W11_INDEX","Q4_W6_QSA"}) {
             const char* p=std::getenv(name);
             if (p) while (*p) mix(uint8_t(*p++));
             mix(255);
@@ -4547,7 +4555,8 @@ struct Q4Engine {
         const int sid_i = prefix_cache.active_slot_id;
         const size_t sid = static_cast<size_t>(sid_i);
         flush_c1_pending_gdn();
-        const int pos = std::min(cur_pos, static_cast<int>(prefix_cache.cached_tokens.size()));
+        const int active_pos = (prefix_cache.active_saved_pos > 0) ? prefix_cache.active_saved_pos : cur_pos;
+        const int pos = std::min(active_pos, static_cast<int>(prefix_cache.cached_tokens.size()));
         if (prefix_cache.snaps.empty() || pos < Q4PrefixCache::ARCHIVE_MIN_POS) return;
         if (!prefix_cache.snap_dir.empty() && prefix_cache.last_disk_snap_pos >= prefix_cache.snaps.back()->pos) return;
         const size_t arch_cap = Q4PrefixCache::max_archive_bytes();
@@ -5234,6 +5243,62 @@ struct Q4Engine {
         static const float t = []() { const char* v = getenv("Q4_HC_MXF4_TOK"); return v ? std::stof(v) : 8.0f; }();
         return (t > 0.0f) ? t : 8.0f;
     }
+    static int w17_qkv_mode() {
+        static const int s = []() { const char* e = getenv("Q4_W17_QKV"); return e ? atoi(e) : 0; }();
+        return (dyn_env_enabled() && getenv("Q4_W17_QKV")) ? atoi(getenv("Q4_W17_QKV")) : s;
+    }
+    static int w17_h6_mode() {
+        static const int s = []() { const char* e = getenv("Q4_W17_H6"); return e ? atoi(e) : 0; }();
+        return (dyn_env_enabled() && getenv("Q4_W17_H6")) ? atoi(getenv("Q4_W17_H6")) : s;
+    }
+    static int w17_y_l2_tile() {
+        static const int s = []() { const char* e = getenv("Q4_W17_Y_L2"); return e ? atoi(e) : 0; }();
+        return (dyn_env_enabled() && getenv("Q4_W17_Y_L2")) ? atoi(getenv("Q4_W17_Y_L2")) : s;
+    }
+    static int w17_qsa_mode() {
+        static const int s = []() { const char* e = getenv("Q4_W17_QSA"); return e ? atoi(e) : 0; }();
+        return (dyn_env_enabled() && getenv("Q4_W17_QSA")) ? atoi(getenv("Q4_W17_QSA")) : s;
+    }
+    static int w17_gdn_slab() {
+        static const int s = []() { const char* e = getenv("Q4_W17_GDN_SLAB"); return e ? atoi(e) : 0; }();
+        return (dyn_env_enabled() && getenv("Q4_W17_GDN_SLAB")) ? atoi(getenv("Q4_W17_GDN_SLAB")) : s;
+    }
+    static bool w17_ple_fp8() {
+        static const int s = []() { const char* e = getenv("Q4_W17_PLE"); return e ? atoi(e) : 1; }();
+        return ((dyn_env_enabled() && getenv("Q4_W17_PLE")) ? atoi(getenv("Q4_W17_PLE")) : s) > 0;
+    }
+    static bool w17_rte_fp8() {
+        static const int s = []() { const char* e = getenv("Q4_W17_RTE"); return e ? atoi(e) : 0; }();
+        return ((dyn_env_enabled() && getenv("Q4_W17_RTE")) ? atoi(getenv("Q4_W17_RTE")) : s) > 0;
+    }
+    static bool w17_ba_fp8() {
+        static const int s = []() { const char* e = getenv("Q4_W17_BA_FP8"); return e ? atoi(e) : 1; }();
+        return ((dyn_env_enabled() && getenv("Q4_W17_BA_FP8")) ? atoi(getenv("Q4_W17_BA_FP8")) : s) > 0;
+    }
+    static bool w17_qsa_qk_fp8() {
+        static const int s = []() { const char* e = getenv("Q4_W17_QSA_FP8"); return e ? atoi(e) : 0; }();
+        return ((dyn_env_enabled() && getenv("Q4_W17_QSA_FP8")) ? atoi(getenv("Q4_W17_QSA_FP8")) : s) > 0;
+    }
+    static int w17_s2_f16() {
+        static const int s = []() { const char* e = getenv("Q4_W17_S2_F16"); return e ? atoi(e) : 0; }();
+        return (dyn_env_enabled() && getenv("Q4_W17_S2_F16")) ? atoi(getenv("Q4_W17_S2_F16")) : s;
+    }
+    static bool w17_pf18_opt() {
+        static const int s = []() { const char* e = getenv("Q4_W17_PF18_OPT"); return e ? atoi(e) : 0; }();
+        return ((dyn_env_enabled() && getenv("Q4_W17_PF18_OPT")) ? atoi(getenv("Q4_W17_PF18_OPT")) : s) > 0;
+    }
+    static int w17_s2_f32() {
+        static const int s = []() { const char* e = getenv("Q4_W17_S2_F32"); return e ? atoi(e) : 1; }();
+        return (dyn_env_enabled() && getenv("Q4_W17_S2_F32")) ? atoi(getenv("Q4_W17_S2_F32")) : s;
+    }
+    static bool w17_select512() {
+        static const int s = []() { const char* e = getenv("Q4_W17_SEL512"); return e ? atoi(e) : 1; }();
+        return ((dyn_env_enabled() && getenv("Q4_W17_SEL512")) ? atoi(getenv("Q4_W17_SEL512")) : s) > 0;
+    }
+    static int w17_wy_skip() {
+        static const int s = []() { const char* e = getenv("Q4_W17_WY_SKIP"); return e ? std::max(0, atoi(e)) : 0; }();
+        return (dyn_env_enabled() && getenv("Q4_W17_WY_SKIP")) ? std::max(0, atoi(getenv("Q4_W17_WY_SKIP"))) : s;
+    }
     static bool hc_prepack_qkv_enabled() {
         static const int s = []() { const char* e = getenv("Q4_HC_PREPACK_QKV"); return e ? atoi(e) : 1; }();
         return s > 0;
@@ -5386,6 +5451,21 @@ struct Q4Engine {
     void warm_nvfp4_prefill() {
         if (!nvfp4_prefill_enabled()) return;
         const Q4RankDims d = dims();
+        auto seed_direct = [&](const void* fp8_key, uint8_t* lt_q, uint8_t* lt_s) {
+            if (fp8_key && lt_q && lt_s && !nvfp4_w_cache.count(fp8_key)) {
+                nvfp4_w_cache.emplace(fp8_key, Nvfp4WeightCacheEntry{lt_q, lt_s, false});
+            }
+        };
+        for (int i = 0; i < Q4Plan::NUM_LAYERS; ++i) {
+            auto& ly = target.layers[i];
+            seed_direct(ly.gdn_w_qkvz_fp8, ly.gdn_w_qkvz_lt_q, ly.gdn_w_qkvz_lt_s);
+            seed_direct(ly.gdn_w_out_fp8,  ly.gdn_w_out_lt_q,  ly.gdn_w_out_lt_s);
+            seed_direct(ly.attn_w_qkv_fp8, ly.attn_w_qkv_lt_q, ly.attn_w_qkv_lt_s);
+            seed_direct(ly.attn_w_o_fp8,   ly.attn_w_o_lt_q,   ly.attn_w_o_lt_s);
+            seed_direct(ly.attn_hc.w_down_fp8, ly.attn_hc.w_down_lt_q, ly.attn_hc.w_down_lt_s);
+            seed_direct(ly.mlp_hc.w_down_fp8,  ly.mlp_hc.w_down_lt_q,  ly.mlp_hc.w_down_lt_s);
+        }
+        seed_direct(target.final_hc.w_down_fp8, target.final_hc.w_down_lt_q, target.final_hc.w_down_lt_s);
         struct WarmShape { int N, K; const void* w; float ws; };
         std::vector<WarmShape> shapes;
         auto add = [&](const void* w, float ws, int N, int K) {
@@ -5396,9 +5476,11 @@ struct Q4Engine {
         };
         for (int i = 0; i < Q4Plan::NUM_LAYERS; ++i) {
             auto& ly = target.layers[i];
-            if (ly.gdn_w_qkvz_fp8 && nvfp4_family(1)) add(ly.gdn_w_qkvz_fp8, ly.gdn_ws_qkv, d.gdn_qkvz_dim, 2048);
+            if (ly.gdn_w_qkvz_fp8 && nvfp4_family(1) && !((w17_qkv_mode() & 1) && ly.gdn_w_qkvz_w17))
+                add(ly.gdn_w_qkvz_fp8, ly.gdn_ws_qkv, d.gdn_qkvz_dim, 2048);
             if (ly.gdn_w_out_fp8  && nvfp4_family(2)) add(ly.gdn_w_out_fp8, ly.gdn_ws_out, 2048, d.gdn_z_dim);
-            if (ly.attn_w_qkv_fp8 && nvfp4_family(4)) add(ly.attn_w_qkv_fp8, ly.attn_ws_q, d.attn_qkv_dim, 2048);
+            if (ly.attn_w_qkv_fp8 && nvfp4_family(4) && !((w17_qkv_mode() & 1) && ly.attn_w_qkv_w17))
+                add(ly.attn_w_qkv_fp8, ly.attn_ws_q, d.attn_qkv_dim, 2048);
             if (ly.sh_w13_fp8     && nvfp4_family(8)) add(ly.sh_w13_fp8, ly.sh_w13_fp8_s, 2 * d.shared_inter, 2048);
             if (ly.sh_w2_fp8      && nvfp4_family(8)) add(ly.sh_w2_fp8, ly.sh_w2_fp8_s, 2048, d.shared_inter);
             if (ly.attn_w_o_fp8   && nvfp4_family(16)) add(ly.attn_w_o_fp8, ly.attn_ws_o, 2048, d.attn_o_in_dim);
@@ -5418,7 +5500,7 @@ struct Q4Engine {
         }
         if (shapes.empty() || !nvfp4_act_q || !moe_slot_out) return;
         // SQUAD-26 WIN 3: pre-warm the exact cold-prefill chunk sizes (MASK=31 + rebalanced chunks + HC ring tiles 1024/1536).
-        const int warm_ms[] = {1024, 1536, 2048, 3968, 4096, 4128, 4160, 4192, 4224, 4256, 4288, 4320, 4352, 8064, 8192, 16256, 16384};
+        const int warm_ms[] = {768, 1024, 1536, 2048, 3968, 4096, 4128, 4160, 4192, 4224, 4256, 4288, 4320, 4352, 8064, 8192, 16256, 16384};
         for (int M : warm_ms) {
             if (M > runtime_mp_cap || (M & 127) != 0) continue;
             ENG_CUDA_CHECK(cudaMemsetAsync(nvfp4_act_q, 0, size_t(M) * 4096, stream));
@@ -5844,6 +5926,7 @@ struct Q4Engine {
         const bool use_hc_qtip = (M <= qtip_m_cap() && hc.has_qtip());
         const bool use_nvfp4 = (dm == DenseMode::NVFP4 && M <= 32 && !use_hc_qtip);
         x_nvfp4_ready = false;
+        x_nvfp4_w17_ready = false;
 
         if (use_hc_qtip) {
             if (!already_normed) {
@@ -6340,7 +6423,9 @@ struct Q4Engine {
         bool want_nvfp4_swz = true, bool want_mxf4 = false,
         float* prof_comb_ms = nullptr, float* prof_wdown_ms = nullptr, float* prof_wup_ms = nullptr,
         bool need_x_bf16 = true, bool src4 = false, bool dst4 = false, bool plain11 = false, bool tail_only13 = false,
-        bool ragged = false
+        bool ragged = false, bool want_nvfp4_w17 = false,
+        int row_start = 0, int row_end = -1, bool y_at_zero = false, bool discard_y = false,
+        bool src_i6 = false, bool dst_i6 = false, float y_f16_inv = 0.0f
     ) {
         const int s_hc_ring_tile = hc_ring_tile_rows();
         static const int s_hc_wdown_tc  = []() { const char* e = getenv("Q4_HC_WDOWN_TC");  return e ? atoi(e) : 0; }();
@@ -6353,8 +6438,11 @@ struct Q4Engine {
         const int tap_sink_rows = window.sink_rows;
         const __nv_bfloat16* winj = next_hc.has_combine ? next_hc.w_inj : nullptr;
         x_nvfp4_ready = false;
+        x_nvfp4_w17_ready = false;
         const bool emit_nvq = want_nvfp4_swz && nvfp4_prefill_enabled() && nvfp4_act_q && nvfp4_act_s && M >= nvfp4_prefill_min_m() && hc_emit_nvfp4_enabled();
-        bool ring_all_emit = emit_nvq;
+        const bool emit_w17 = emit_nvq && want_nvfp4_w17 && (M & 127) == 0 && (M <= runtime_mp_cap);
+        bool ring_all_emit = emit_nvq && !want_nvfp4_w17;
+        bool ring_all_w17  = emit_w17;
         bool ring_all_mxf4 = want_mxf4;
         const bool do_hc_sub = (prof_comb_ms != nullptr || prof_wdown_ms != nullptr || prof_wup_ms != nullptr);
         constexpr int W7_HC_EV_MAX = 6*((ENG_MAX_PREFILL_CHUNK+255)/256);
@@ -6405,15 +6493,18 @@ struct Q4Engine {
         const int hc12=hc12_env?atoi(hc12_env):0;
         const bool use12=hc12==1 || hc12==2;
         auto launch_i8 = [&](int off, int rows, const uint4* planes,
-                             __nv_fp8_e4m3* dst, cudaStream_t st) {
+                             __nv_fp8_e4m3* dst, cudaStream_t st,
+                             uint8_t* dst_nv4_q = nullptr, uint8_t* dst_nv4_s = nullptr) {
             auto q=h_pf_fp8+size_t(off)*8192;
             auto sc=h_pf_sc+size_t(off)*256;
             auto yy=y_buf+size_t(off)*2048;
             auto gi=hc_inj+size_t(off)*4;
-            if (use12) {
+            if (dst_nv4_q && dst_nv4_s && use11 && !use12) {
+                w11_hc_i8_k<true><<<rows,128,0,st>>>(q,sc,yy,gi,dst,planes,rows,Q4Plan::RMS_NORM_EPS,dst_nv4_q,dst_nv4_s);
+            } else if (use12) {
                 w12_launch_hc(hc12,q,sc,yy,gi,dst,planes,rows,Q4Plan::RMS_NORM_EPS,st);
             } else if (use11) {
-                w11_hc_i8_k<<<rows,128,0,st>>>(q,sc,yy,gi,dst,planes,rows,Q4Plan::RMS_NORM_EPS);
+                w11_hc_i8_k<false><<<rows,128,0,st>>>(q,sc,yy,gi,dst,planes,rows,Q4Plan::RMS_NORM_EPS);
             } else {
                 w6_i8_k<true,true><<<rows,128,0,st>>>(nullptr,q,sc,yy,gi,next_hc.hc_norm_w,
                     dst,winj,rows,Q4Plan::RMS_NORM_EPS,M,planes);
@@ -6536,7 +6627,9 @@ struct Q4Engine {
 
         // Only the normal, both-sides-compressed ring uses this path.
         // Transition layers, H4, BF16 taps and non-aligned tails keep W9.
-        if (w7flag("Q4_W10_HC") && src_fp8 && dst_fp8 && !src4 && !dst4 &&
+        const bool is_subrange = (row_start > 0) || (row_end > 0 && row_end < M);
+        const bool any_i6 = (src_i6 || dst_i6);
+        if (!is_subrange && !any_i6 && !discard_y && w7flag("Q4_W10_HC") && src_fp8 && dst_fp8 && !src4 && !dst4 &&
             h_pf_use_fp8 && h_pf_mode==5 && !need_x_had64 &&
             s_pf_hc_nvfp4<=0 && s_hc_wdown_tc<=0 && (M&15)==0 &&
             y_buf && winj && w5_hc_mode(true)==2) {
@@ -6564,7 +6657,23 @@ struct Q4Engine {
         const char* up11=getenv("Q4_W8_WUP");
         const char* pf11=getenv("Q4_HC_WUP_PF64");
         const auto table11=hc_u4_planes.find(&next_hc);
-        const bool overlap11=(hc11&2) && plain11 && tp_size==1 &&
+        const bool hc_nv4_fused = (s_pf_hc_nvfp4 >= 2 && nvfp4_prefill_enabled() &&
+            nvfp4_sh_q != nullptr && nvfp4_sh_s != nullptr &&
+            s_hc_ring_tile >= 512 && (s_hc_ring_tile & 127) == 0 && (M & 127) == 0 &&
+            use11 && !use12 && src_fp8 && dst_fp8 && !src4 && !dst4 &&
+            h_pf_use_fp8 && h_pf_mode == 5 && s_hc_comb_mr == 1 && s_hc_comb_sp > 0 &&
+            s_hc_comb_u4 > 0 && s_hc_comb_par4 <= 0 && s_hc_stream_ho > 0 && w7flag("Q4_W6_I8") &&
+            s_hc_wdown_tc <= 0 && table11 != hc_u4_planes.end() && table11->second != nullptr &&
+            static_cast<size_t>(s_hc_ring_tile) * 2 <= static_cast<size_t>(runtime_mp_cap));
+        const bool overlap11_i6=(hc11&2) && plain11 && !tail_only13 && !is_subrange && any_i6 && !discard_y &&
+            y_f16_inv <= 0.0f && tp_size==1 && stream && aux_stream && stream!=aux_stream &&
+            ev_hc11_free && ev_hc11_ready && !src4 && !dst4 && h_pf_use_fp8 && h_pf_mode==5 &&
+            M>=2048 && M<=runtime_mp_cap && s_hc_ring_tile<=M/2 && !(M&63) && !(s_hc_ring_tile&63) &&
+            up11 && atoi(up11)==2 && (!pf11 || atoi(pf11)>0) && w5_pack_up && w5_hc_mode(true)==2 &&
+            w5_up.count(&next_hc) && !need_x_had64 && s_pf_hc_nvfp4<=0 && s_hc_wdown_tc<=0 &&
+            next_hc.hc_norm_w && next_hc.w_down_fp8 && winj && table11!=hc_u4_planes.end() &&
+            table11->second && h_pf_fp8 && h_pf_sc && hc_inj && y_buf && hn_fp8;
+        const bool overlap11=overlap11_i6 || ((hc11&2) && plain11 && !tail_only13 && !is_subrange && !any_i6 && !discard_y && tp_size==1 &&
             stream && aux_stream && stream!=aux_stream && ev_hc11_free && ev_hc11_ready &&
             src_fp8 && dst_fp8 && !src4 && !dst4 && h_pf_use_fp8 && h_pf_mode==5 &&
             M>=2048 && M<=runtime_mp_cap && s_hc_ring_tile<=M/2 &&
@@ -6574,23 +6683,66 @@ struct Q4Engine {
             !w7flag("Q4_W9_HC") && !w7flag("Q4_W9_UP") &&
             up11 && atoi(up11)==2 && (!pf11 || atoi(pf11)>0) &&
             w5_pack_up && w5_hc_mode(true)==2 && w5_up.count(&next_hc) &&
-            !need_x_had64 && s_pf_hc_nvfp4<=0 && s_hc_wdown_tc<=0 &&
+            !need_x_had64 && (s_pf_hc_nvfp4<=0 || hc_nv4_fused) && s_hc_wdown_tc<=0 &&
             next_hc.hc_norm_w && next_hc.w_down_fp8 && winj &&
             table11!=hc_u4_planes.end() && table11->second &&
-            h_pf_fp8 && h_pf_sc && hc_inj && y_buf && hn_fp8;
+            h_pf_fp8 && h_pf_sc && hc_inj && y_buf && hn_fp8);
         const size_t pitch11=overlap11 ? size_t(s_hc_ring_tile)*8192 : 0;
+        const size_t pitch11_nv4_q = (overlap11 && hc_nv4_fused) ? size_t(s_hc_ring_tile) * 4096 : 0;
+        const size_t pitch11_nv4_s = (overlap11 && hc_nv4_fused) ? size_t(s_hc_ring_tile) * 512 : 0;
 
-        set_l2_persist_window(hn_fp8, std::min<size_t>(16ull * 1024 * 1024, static_cast<size_t>(s_hc_ring_tile) * 8192), stream);
+        set_l2_persist_window(hn_fp8, std::min<size_t>(16ull * 1024 * 1024, static_cast<size_t>(s_hc_ring_tile) * (overlap11 ? 16384ull : 8192ull)), stream);
         // Keep exactly the final slab's W_down shape, pitch and W_up
         // specialization. A terminal transition never uses the second HN slot.
         const int first13 = tail_only13 && !overlap11 ? (M-1)/s_hc_ring_tile*s_hc_ring_tile : 0;
-        for (int m0 = first13; m0 < M; m0 += s_hc_ring_tile) {
-            const int ms = std::min(s_hc_ring_tile, M - m0);
+        const int m_begin = (row_start > 0) ? row_start : first13;
+        const int m_limit = (row_end > 0) ? std::min(row_end, M) : M;
+        const bool use_w17_comb_path = (any_i6 || discard_y || y_f16_inv > 0.0f) && !src4 && !dst4 &&
+            h_pf_use_fp8 && h_pf_mode == 5 &&
+            table11 != hc_u4_planes.end() && table11->second != nullptr &&
+            y_buf != nullptr && next_hc.hc_norm_w != nullptr && hn_fp8 != nullptr && winj != nullptr;
+        if (y_f16_inv > 0.0f && !use_w17_comb_path) throw std::logic_error("W17_S2_F16 requires w17_hc_i6_k consumer");
+        auto launch_w17_hc = [&](int m0_cur, int ms_cur, __nv_fp8_e4m3* dst_hn, cudaStream_t st) {
+            const int sm = src_fp8 ? (src_i6 ? 1 : 2) : 0;
+            const int dm = dst_fp8 ? (dst_i6 ? 1 : 2) : 0;
+            auto* h_p = h_buf + static_cast<size_t>(m0_cur) * 8192;
+            auto* r_p = reinterpret_cast<uint8_t*>(h_pf_fp8);
+            auto* s_p = h_pf_sc + static_cast<size_t>(m0_cur) * 256;
+            const auto* y_p = y_buf + static_cast<size_t>(y_at_zero ? (m0_cur - row_start) : m0_cur) * 2048;
+            auto* i_p = hc_inj + static_cast<size_t>(m0_cur) * 4;
+            auto disp_sd = [&](auto stag, auto dtag) {
+                constexpr int SM = decltype(stag)::value;
+                constexpr int DM = decltype(dtag)::value;
+                if (y_f16_inv > 0.0f) {
+                    w17_hc_i6_k<SM, DM, false, true><<<ms_cur, 128, 0, st>>>(
+                        h_p, r_p, s_p, y_p, i_p, dst_hn, table11->second, ms_cur, m0_cur, M, Q4Plan::RMS_NORM_EPS, y_f16_inv);
+                } else if (discard_y) {
+                    w17_hc_i6_k<SM, DM, true, false><<<ms_cur, 128, 0, st>>>(
+                        h_p, r_p, s_p, y_p, i_p, dst_hn, table11->second, ms_cur, m0_cur, M, Q4Plan::RMS_NORM_EPS);
+                } else {
+                    w17_hc_i6_k<SM, DM, false, false><<<ms_cur, 128, 0, st>>>(
+                        h_p, r_p, s_p, y_p, i_p, dst_hn, table11->second, ms_cur, m0_cur, M, Q4Plan::RMS_NORM_EPS);
+                }
+            };
+            if      (sm == 1 && dm == 1) disp_sd(EngIntTag<1>{}, EngIntTag<1>{});
+            else if (sm == 0 && dm == 1) disp_sd(EngIntTag<0>{}, EngIntTag<1>{});
+            else if (sm == 1 && dm == 0) disp_sd(EngIntTag<1>{}, EngIntTag<0>{});
+            else if (sm == 2 && dm == 2) disp_sd(EngIntTag<2>{}, EngIntTag<2>{});
+            else if (sm == 0 && dm == 2) disp_sd(EngIntTag<0>{}, EngIntTag<2>{});
+            else if (sm == 2 && dm == 0) disp_sd(EngIntTag<2>{}, EngIntTag<0>{});
+            else                         disp_sd(EngIntTag<0>{}, EngIntTag<0>{});
+        };
+        for (int m0 = m_begin; m0 < m_limit; m0 += s_hc_ring_tile) {
+            const int ms = std::min(s_hc_ring_tile, m_limit - m0);
             const bool can_mr = ((s_hc_comb_mr >= 2 || (s_hc_comb_mr == 1 && s_hc_comb_sp > 0)) && ms >= 1 && y_buf != nullptr &&
                                  next_hc.hc_norm_w != nullptr && hn_fp8 != nullptr && winj != nullptr);
             h_tic();
             if (overlap11 && m0) {
                 ENG_CUDA_CHECK(cudaStreamWaitEvent(stream,ev_hc11_ready,0));
+            } else if (use_w17_comb_path) {
+                launch_w17_hc(m0, ms, hn_fp8, stream);
+            } else if (hc_nv4_fused) {
+                launch_i8(m0, ms, table11->second, hn_fp8, stream, nvfp4_sh_q, nvfp4_sh_s);
             } else if (src4 || dst4) {
                 auto it=hc_u4_planes.find(&next_hc);
                 hc_wave4(m0,ms,s_hc_stream_ho > 0 ? M : 0,
@@ -6660,8 +6812,14 @@ struct Q4Engine {
                 const int next=m0+s_hc_ring_tile;
                 ENG_CUDA_CHECK(cudaEventRecord(ev_hc11_free,stream));
                 ENG_CUDA_CHECK(cudaStreamWaitEvent(aux_stream,ev_hc11_free,0));
-                launch_i8(next,std::min(s_hc_ring_tile,M-next),table11->second,
-                          hn_fp8+(1-slot11)*pitch11,aux_stream);
+                if (overlap11_i6) {
+                    launch_w17_hc(next, std::min(s_hc_ring_tile, M-next), hn_fp8+(1-slot11)*pitch11, aux_stream);
+                } else {
+                    launch_i8(next,std::min(s_hc_ring_tile,M-next),table11->second,
+                              hn_fp8+(1-slot11)*pitch11,aux_stream,
+                              hc_nv4_fused ? (nvfp4_sh_q + (1 - slot11) * pitch11_nv4_q) : nullptr,
+                              hc_nv4_fused ? (nvfp4_sh_s + (1 - slot11) * pitch11_nv4_s) : nullptr);
+                }
                 ENG_CUDA_CHECK(cudaEventRecord(ev_hc11_ready,aux_stream));
                 ++forks11;
             }
@@ -6684,7 +6842,13 @@ struct Q4Engine {
                     next_hc.w_down_fp8, active_hn, hc_low_fp8, next_hc.ws_down, ms);
             } else {
                 bool did_hc_nvfp4 = false;
-                if (s_pf_hc_nvfp4 > 0 && nvfp4_prefill_enabled() && ms >= 512 && (ms & 127) == 0 && nvfp4_sh_q && nvfp4_sh_s) {
+                if (hc_nv4_fused && ms >= 512 && (ms & 127) == 0) {
+                    did_hc_nvfp4 = nvfp4_dense_gemm_fp8act_buf(
+                        next_hc.w_down_fp8, next_hc.ws_down, active_hn, hc_low,
+                        ms, 256, 8192, stream,
+                        nvfp4_sh_q + slot11 * pitch11_nv4_q,
+                        nvfp4_sh_s + slot11 * pitch11_nv4_s, 1.0f, /*prepacked=*/true);
+                } else if (s_pf_hc_nvfp4 == 1 && nvfp4_prefill_enabled() && ms >= 512 && (ms & 127) == 0 && nvfp4_sh_q && nvfp4_sh_s) {
                     did_hc_nvfp4 = nvfp4_dense_gemm_fp8act_buf(
                         next_hc.w_down_fp8, next_hc.ws_down, active_hn, hc_low,
                         ms, 256, 8192, stream, nvfp4_sh_q, nvfp4_sh_s, 1.0f, false);
@@ -6705,6 +6869,7 @@ struct Q4Engine {
                 auto run = [&](auto tag, auto mode) {
                     constexpr bool emit = decltype(tag)::value != 0;
                     if (fused8 && w7flag("Q4_W9_UP")) {
+                        ring_all_w17 = false;
                         w9_hc_up256_k<emit><<<dim3(8,ms/64),512,0,stream>>>(
                         w5_w, hc_low_fp8, active_hn,
                         need_x_bf16 ? (x_buf + size_t(m0)*2048) : nullptr,
@@ -6721,7 +6886,21 @@ struct Q4Engine {
                     if (fused8 && w7flag("Q4_W9_DROP_HN") && !w7flag("Q4_W9_UP") &&
                         !(reinterpret_cast<uintptr_t>(active_hn) & 127u)) {
                         if (hc11&4) {
-                            w11_hc_up_k<emit><<<dim3(16,ms/64),256,0,stream>>>(
+                            if (emit_w17) {
+                                w11_hc_up_k<2><<<dim3(16,ms/64),256,0,stream>>>(
+                                    w5_w, hc_low_fp8, active_hn,
+                                    need_x_bf16 ? (x_buf + size_t(m0)*2048) : nullptr,
+                                    need_x_fp8 ? (x_fp8 + size_t(m0)*2048) : nullptr,
+                                    tap_sub, tap_idx, next_hc.ws_up, ms, std::max(0,tap_min_row-m0),
+                                    std::max(0,tap_sink_rows-m0),
+                                    nvfp4_act_q, nvfp4_act_s, m0,
+                                    want_mxf4 ? x_mxf4_q : nullptr,
+                                    want_mxf4 ? x_mxf4_s : nullptr,
+                                    want_mxf4 ? x_mxf4_sc : nullptr,
+                                    want_mxf4 ? hc_mxf4_tok_scale() : 1.0f, fused8 ? hc_low : nullptr, M);
+                                return;
+                            }
+                            w11_hc_up_k<emit ? 1 : 0><<<dim3(16,ms/64),256,0,stream>>>(
                                 w5_w, hc_low_fp8, active_hn,
                                 need_x_bf16 ? (x_buf + size_t(m0)*2048) : nullptr,
                                 need_x_fp8 ? (x_fp8 + size_t(m0)*2048) : nullptr,
@@ -6734,6 +6913,7 @@ struct Q4Engine {
                                 want_mxf4 ? hc_mxf4_tok_scale() : 1.0f, fused8 ? hc_low : nullptr);
                             return;
                         }
+                        ring_all_w17 = false;
                         w9_hc_drop_k<emit><<<dim3(16,ms/64),256,0,stream>>>(
                             w5_w, hc_low_fp8, active_hn,
                             need_x_bf16 ? (x_buf + size_t(m0)*2048) : nullptr,
@@ -6747,6 +6927,7 @@ struct Q4Engine {
                             want_mxf4 ? hc_mxf4_tok_scale() : 1.0f, fused8 ? hc_low : nullptr);
                         return;
                     }
+                    ring_all_w17 = false;
                     q4_w5_hc_wup_k<emit, decltype(mode)::value><<<dim3(16,ms/64),256,0,stream>>>(
                         w5_w, hc_low_fp8, active_hn,
                         need_x_bf16 ? (x_buf + size_t(m0)*2048) : nullptr,
@@ -6767,6 +6948,7 @@ struct Q4Engine {
                 else if (mode8 == 1) dispatch(EngIntTag<1>{});
                 else dispatch(EngIntTag<0>{});
             } else if (use_pf64_ring) {
+                ring_all_w17 = false;
                 if (!s_hc_wup_pf64_ring_carve) {
                     cudaFuncSetAttribute(q4_hc_wup_pf64_128ch_fp8_tc_k<true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
                         cudaFuncSetAttribute(q4_hc_wup_pf64_128ch_fp8_tc_k<false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
@@ -6799,6 +6981,7 @@ struct Q4Engine {
                 }
             } else {
                 ring_all_emit = false;
+                ring_all_w17 = false;
                 ring_all_mxf4 = false;
                 q4_hc_wup_sigmoid_mean_had64_fp8_tc_k<<<dim3(32, (ms + 31) / 32), 128, 0, stream>>>(
                     next_hc.w_up_fp8, hc_low_fp8, active_hn,
@@ -6819,7 +7002,8 @@ struct Q4Engine {
                 if (w7_ev_dst[i + 1]) *w7_ev_dst[i + 1] += ms;
             }
         }
-        x_nvfp4_ready = ring_all_emit;
+        x_nvfp4_ready = ring_all_emit || ring_all_w17;
+        x_nvfp4_w17_ready = ring_all_w17;
         x_mxf4_ready  = ring_all_mxf4;
         set_l2_persist_window(nullptr, 0, stream);
     }
@@ -8068,11 +8252,12 @@ struct Q4Engine {
         if (M <= 0 || M > runtime_mp_cap || (rpf && M > batch_prefill_limit()))
             throw std::runtime_error("target forward exceeds activation scratch or ragged prefill budget");
         const bool decode_step = !commit_direct || (moe_prof & kDirect);
-        const bool decode12 = decode_step && moe_decode_topk==12 &&
+        const bool decode12_req = decode_step && moe_decode_topk==12 &&
                               (!moe_decode_thinking_only || (moe_prof & kThinking));
-        const bool mixed12 = decode12 && bmeta_dev && moe_decode_thinking_only;
+        static const int s_topk12_outer = []() { const char* e = getenv("Q4_TOPK12_OUTER"); return e ? std::max(0, atoi(e)) : 0; }();
+        const bool mixed12 = decode12_req && bmeta_dev && moe_decode_thinking_only;
         moe_prof &= ~(kDirect|kThinking);
-        if (decode12 && (M>ENG_MAX_SPEC_M || 12*M>8*runtime_mp_cap || rpf))
+        if (decode12_req && (M>ENG_MAX_SPEC_M || 12*M>8*runtime_mp_cap || rpf))
             throw std::logic_error("Top-12 decode exceeds the verification workspace");
         forks11=0;
         update_phase_l2_pin(commit_direct && M >= 1024);
@@ -8146,7 +8331,7 @@ struct Q4Engine {
         const bool use_nvfp4 = (dm == DenseMode::NVFP4 && M <= 32);
         const bool pf_nvfp4_prefill = (nvfp4_prefill_enabled() && commit_direct && !is_tree &&
                                        batch_B <= 1 && bmeta_dev == nullptr && rpf == nullptr &&
-                                       M >= nvfp4_prefill_min_m());
+                                       !kv_is_bf16 && M >= nvfp4_prefill_min_m());
         static const int s_v58_fp8_dec = []() { const char* e = getenv("Q4_V58_FP8_DEC"); return e ? atoi(e) : 1; }();
         static const int s_fp8_legacy_sh_ple = []() { const char* e = getenv("Q4_FP8_LEGACY_SH_PLE"); return e ? atoi(e) : 0; }();
         // Both scalar decode and verification must use this arithmetic contract.
@@ -8214,7 +8399,7 @@ struct Q4Engine {
         bool next_hc_mixed = false;
         bool next_xfp8_suppressed = false;
         bool next_xbuf_suppressed = false;
-        auto allow_nvfp4_gdn_qkvz_layer = [](int li) -> bool {
+        auto allow_nvfp4_gdn_qkvz_layer = [&](int li) -> bool {
             static const int s_skip_e = []() {
                 const char* e = getenv("Q4_PF_NVFP4_SKIP_EARLY");
                 return e ? std::max(0, atoi(e)) : 0;
@@ -8223,8 +8408,9 @@ struct Q4Engine {
                 const char* e = getenv("Q4_PF_NVFP4_SKIP_LATE");
                 return e ? std::max(0, atoi(e)) : 0;
             }();
-            const int se = (dyn_env_enabled() && getenv("Q4_PF_NVFP4_SKIP_EARLY")) ? std::max(0, atoi(getenv("Q4_PF_NVFP4_SKIP_EARLY"))) : s_skip_e;
-            const int sl = (dyn_env_enabled() && getenv("Q4_PF_NVFP4_SKIP_LATE"))  ? std::max(0, atoi(getenv("Q4_PF_NVFP4_SKIP_LATE")))  : s_skip_l;
+            int se = (dyn_env_enabled() && getenv("Q4_PF_NVFP4_SKIP_EARLY")) ? std::max(0, atoi(getenv("Q4_PF_NVFP4_SKIP_EARLY"))) : s_skip_e;
+            int sl = (dyn_env_enabled() && getenv("Q4_PF_NVFP4_SKIP_LATE"))  ? std::max(0, atoi(getenv("Q4_PF_NVFP4_SKIP_LATE")))  : s_skip_l;
+            if (kv_is_bf16) { se = std::max(se, 8); sl = std::max(sl, 8); }
             return (li >= se) && (li < Q4Plan::NUM_LAYERS - sl);
         };
         auto can_nvfp4_qkv_prefill = [&](const TargetLayerWeights& tly, int li) -> bool {
@@ -8236,7 +8422,7 @@ struct Q4Engine {
             const bool qt_in  = (!fp8_in) && (M <= ENG_MAX_SPEC_M) && (tly.is_full_attn ? tly.has_attn_qkv_qtip() : tly.has_gdn_qkvz_qtip());
             if (qt_in || (use_nvfp4 && !fp8_in)) return false;
             return tly.is_full_attn
-                ? (nvfp4_family(4) && tly.attn_w_qkv_fp8 != nullptr && (d.attn_qkv_dim & 7) == 0)
+                ? (!kv_is_bf16 && nvfp4_family(4) && tly.attn_w_qkv_fp8 != nullptr && (d.attn_qkv_dim & 7) == 0)
                 : (nvfp4_family(1) && allow_nvfp4_gdn_qkvz_layer(li) && tly.gdn_w_qkvz_fp8 != nullptr && (d.gdn_qkvz_dim & 7) == 0);
         };
         const int T_loop = eff_loop_passes();
@@ -8302,9 +8488,10 @@ struct Q4Engine {
         const bool pf_i8_residual = (s_pf_i8_h > 0 && M >= 2048 && T_loop == 1 && !is_tree);
         h_pf_use_fp8 = (s_pf_i8_h > 0);
         h_pf_mode = (s_pf_i8_h == 1) ? 5 : ((s_pf_i8_h == 2) ? 3 : 6);
-        if (commit_direct) h_pf_active = false;
+        if (commit_direct) { h_pf_active = false; h_pf_i6_live = false; }
         bool h4_live = false;
         x_nvfp4_ready = false;
+        x_nvfp4_w17_ready = false;
         auto decode_exec_step = [T_loop](int st, int& out_layer, int& out_pass) {
             if (T_loop <= 1) {
                 out_layer = st;
@@ -8325,6 +8512,8 @@ struct Q4Engine {
         for (int exec_step = 0; exec_step < total_exec_steps; ++exec_step) {
             int layer = 0, cur_pass = 0;
             decode_exec_step(exec_step, layer, cur_pass);
+            const bool decode12 = decode12_req &&
+                (s_topk12_outer <= 0 || layer < s_topk12_outer || layer >= Q4Plan::NUM_LAYERS - s_topk12_outer);
             auto fingerprint=[&](int stage,const void* ptr,int words) {
                 if(diag18>0) {
                     const int stride=stage==2 && !target.layers[layer].is_full_attn ? 6144 : words;
@@ -8441,6 +8630,14 @@ struct Q4Engine {
                     } else if(strict18) {
                         launch_qsa_bf16_gemm_tc(ple_emb,ple.key_proj,ple_key,M,8192,stream);
                         launch_qsa_bf16_gemm_tc(ple_emb,ple.value_proj,ple_val,M,2048,stream);
+                    } else if (!kv_is_bf16 && M >= 2048 && commit_direct && w17_ple_fp8() && (ple.kv_proj_pf_fp8 || ple.kv_proj_fp8)) {
+                        const __nv_fp8_e4m3* pkv = ple.kv_proj_pf_fp8 ? ple.kv_proj_pf_fp8 : ple.kv_proj_fp8;
+                        const float pws0 = ple.kv_proj_pf_fp8 ? ple.kv_proj_pf_fp8_ws[0] : ple.kv_proj_fp8_ws[0];
+                        const float pws1 = ple.kv_proj_pf_fp8 ? ple.kv_proj_pf_fp8_ws[1] : ple.kv_proj_fp8_ws[1];
+                        const size_t n_ple = static_cast<size_t>(M) * 2048;
+                        q4_bf16_to_fp8_e4m3_k<<<static_cast<int>((n_ple / 8 + 255) / 256), 256, 0, stream>>>(ple_emb, x_fp8, n_ple);
+                        lt.run(pkv, x_fp8, ple_key, M, 8192, 2048, pws0, stream);
+                        lt.run(pkv + 8192ull * 2048ull, x_fp8, ple_val, M, 2048, 2048, pws1, stream);
                     } else {
                         lt.run_bf16(ple.key_proj,   ple_emb, ple_key, M, 8192, 2048, stream);
                         lt.run_bf16(ple.value_proj, ple_emb, ple_val, M, 2048, 2048, stream);
@@ -8567,7 +8764,19 @@ struct Q4Engine {
             bool attn_gdn_used_sk3 = false;
             const __half* attn_gdn_sk2_rs = nullptr;
             int attn_gdn_sk_ways = 0;
+            const __nv_fp8_e4m3* deferred_y_w = nullptr;
+            const __nv_fp8_e4m3* deferred_y_a = nullptr;
+            int deferred_y_k = 0;
+            float deferred_y_ws = 1.0f;
+            float* deferred_y_prof = nullptr;
+            const int w17_ytile = w17_y_l2_tile();
+            const bool can_defer_y_l2 = (w17_ytile >= 1024 && (w17_ytile & 1023) == 0 &&
+                M > w17_ytile && (M % w17_ytile) == 0 && tp_size == 1 && commit_direct &&
+                !is_tree && !bmeta_dev && !rpf && batch_B == 1 && T_loop == 1 && !do_debug_dump &&
+                w17_ytile >= hc_ring_tile_rows() && (w17_ytile % hc_ring_tile_rows()) == 0);
             if (!ly.is_full_attn) {
+                const int w17_slab_cfg = w17_gdn_slab();
+                bool defer_w17_gdn_slab = false;
                 p_start();
                 // ---- GDN (linear_attn) with Qwen4 sigmoid output gate (Symmetric TP=1 & TP=2!) ----
                 const int64_t gdn_conv_stride = static_cast<int64_t>(num_gdn_slots()) * ENG_MAX_SPEC_M * d.gdn_qkv_dim;
@@ -8623,6 +8832,12 @@ struct Q4Engine {
                         x_fp8, ly.gdn_w_ba, gdn_ba, M, d.gdn_ba_stride);
                 }
                 bool ran_gdn_hg_pf = false;
+                bool gdn_qkvz_is_fp8 = false;
+                bool w17_ba_done = false;
+                const int w17m_gdn = w17_qkv_mode();
+                const bool use_w17_gdn_qkvz = (pf_nvfp4_gdn_qkvz && (w17m_gdn & 1) && ly.gdn_w_qkvz_w17 != nullptr &&
+                                               tp_size == 1 && d.gdn_qkvz_dim == 12288 && nvfp4_act_q && nvfp4_act_s &&
+                                               (((M + 127) & ~127) <= runtime_mp_cap));
                 if(w10_in) {
                     const bool lazy=slot_id==0 && enable_c1_lazy_gdn;
                     W10Conv c{ly.gdn_conv_w,
@@ -8671,6 +8886,50 @@ struct Q4Engine {
                         M, d.gdn_qkvz_dim, 2048, d.gdn_qkv_dim, d.gdn_qkvz_dim,
                         ly.gdn_qkvz_ws2[0], ly.gdn_qkvz_ws2[1], ly.gdn_qkvz_ws2[1],
                         stream, x_h2, x_sc);
+                } else if (use_w17_gdn_qkvz) {
+                    const int M_pad = (M + 127) & ~127;
+                    static const int s_wy_pf_w17 = []() { const char* e = getenv("Q4_WY_PREFILL");    return e ? atoi(e) : 1; }();
+                    static const int s_wy_fc_w17 = []() { const char* e = getenv("Q4_WY_FUSED_CONV"); return e ? atoi(e) : 1; }();
+                    static const int s_wy_rn_w17 = []() { const char* e = getenv("Q4_WY_RING_NORM");  return e ? atoi(e) : 1; }();
+                    static const int s_wy_oz_w17 = []() { const char* e = getenv("Q4_WY_OZAKI");      return e ? atoi(e) : 0; }();
+                    static const int s_wy_gq_w17 = []() { const char* e = getenv("Q4_WY_PREP_GQA2");  return e ? atoi(e) : 1; }();
+                    const bool can_wy_rn_w17 = (s_wy_rn_w17 > 0 && !use_bf16_gdn_out && (use_fp8 || use_fp8_gdn_out) &&
+                                                !use_qtip_out && !(use_nvfp4 && !use_fp8_gdn_out));
+                    gdn_qkvz_is_fp8 = ((w17m_gdn & 2) != 0) && commit_direct && !bmeta_dev && !rpf && !is_tree &&
+                                      !gdn_state_fp16 && !gdn_state_int8 && M >= 64 && (M & 63) == 0 &&
+                                      s_wy_pf_w17 >= 1 && s_wy_fc_w17 > 0 && can_wy_rn_w17 && !pf_nvfp4_gdn_out &&
+                                      s_wy_oz_w17 == 0 && s_wy_gq_w17 > 0 && gdn_ssm_state != nullptr &&
+                                      d.gdn_hk == 16 && d.gdn_hv == 32 && d.gdn_ba_stride == 64 && !do_debug_dump;
+                    if (!(x_nvfp4_w17_ready && hc_prepack_qkv_enabled() && M_pad == M)) {
+                        w17_quant_bf16_to_k64_k<<<dim3(16, M_pad / 64), 256, 0, stream>>>(
+                            x_buf, nvfp4_act_q, nvfp4_act_s, M, M_pad);
+                    }
+                    if (((w17m_gdn & 8) != 0) && commit_direct && tp_size == 1 && !rpf && !bmeta_dev &&
+                        !is_tree && !do_debug_dump && !w10_in && !w8c_fuse_ba && !async_gdn_ba && !early_ba12 &&
+                        (M & 127) == 0 && d.gdn_ba_stride == 64 && ly.gdn_w_ba != nullptr) {
+                        w17_xnvf4_wbf16_k<64, false><<<dim3(1, M / 64), 256, 0, stream>>>(
+                            reinterpret_cast<const uint32_t*>(nvfp4_act_q),
+                            reinterpret_cast<const uint32_t*>(nvfp4_act_s),
+                            ly.gdn_w_ba, gdn_ba, M, M_pad);
+                        w17_ba_done = true;
+                    }
+                    const int n_blks = d.gdn_qkvz_dim >> 5;
+                    const int num_tiles = (n_blks >> 2) * (M_pad >> 7);
+                    defer_w17_gdn_slab = (gdn_qkvz_is_fp8 && w17_slab_cfg >= 512 && (w17_slab_cfg & 127) == 0 &&
+                                          M > w17_slab_cfg && (M & 127) == 0 && tp_size == 1 && !w10_in && !w8c_fuse_ba);
+                    if (!defer_w17_gdn_slab) {
+                        if (gdn_qkvz_is_fp8) {
+                            w17_nvf4_k128_k<4, true, false><<<num_tiles, 256, 0, stream>>>(
+                                reinterpret_cast<const uint32_t*>(nvfp4_act_q),
+                                reinterpret_cast<const uint32_t*>(nvfp4_act_s),
+                                ly.gdn_w_qkvz_w17, gdn_qkvz, M, M_pad, n_blks, 2048);
+                        } else {
+                            w17_nvf4_k128_k<4, false, false><<<num_tiles, 256, 0, stream>>>(
+                                reinterpret_cast<const uint32_t*>(nvfp4_act_q),
+                                reinterpret_cast<const uint32_t*>(nvfp4_act_s),
+                                ly.gdn_w_qkvz_w17, gdn_qkvz, M, M_pad, n_blks, 2048);
+                        }
+                    }
                 } else if (pf_nvfp4_gdn_qkvz &&
                            nvfp4_dense_gemm(ly.gdn_w_qkvz_fp8, ly.gdn_ws_qkv, x_buf, gdn_qkvz,
                                             M, d.gdn_qkvz_dim, 2048, stream,
@@ -8707,10 +8966,13 @@ struct Q4Engine {
                 }
 
                 // W_ba [gdn_ba_stride, 2048] BF16 -> gdn_ba [M, gdn_ba_stride] FP32 (overlapped on aux_stream when async_gdn_ba!)
-                if (!w10_in && !w8c_fuse_ba && !async_gdn_ba && !early_ba12) {
+                if (!w10_in && !w8c_fuse_ba && !async_gdn_ba && !early_ba12 && !w17_ba_done) {
                     w10_mark(0);
                     if (cur_xbuf_suppressed) {
-                        if (commit_direct && tp_size==1 && M>=2048 && !(M&63) && d.gdn_ba_stride==64 &&
+                        if (!kv_is_bf16 && commit_direct && tp_size==1 && M>=2048 && !(M&63) && d.gdn_ba_stride==64 &&
+                            w17_ba_fp8() && ly.gdn_w_ba_fp8 != nullptr && ly.gdn_w_ba_row_sc != nullptr) {
+                            w17_ba64_fp8_k<<<M/64, 128, 0, stream>>>(x_fp8, ly.gdn_w_ba_fp8, ly.gdn_w_ba_row_sc, gdn_ba, M);
+                        } else if (commit_direct && tp_size==1 && M>=2048 && !(M&63) && d.gdn_ba_stride==64 &&
                             w7flag("Q4_W8_RTR") && (w13_rte_mode()&4)) {
                             w13_rte_gemm_k<64><<<dim3(1,M/64),256,0,stream>>>(x_fp8,ly.gdn_w_ba,gdn_ba);
                         } else if (w7flag("Q4_W8_RTR")) {
@@ -9101,6 +9363,43 @@ struct Q4Engine {
                                                             nvfp4_act_q != nullptr && nvfp4_act_s != nullptr &&
                                                             ((d.gdn_z_dim & 31) == 0) && (((M + 127) & ~127) <= runtime_mp_cap) &&
                                                             ensure_nvfp4_weight(ly.gdn_w_out_fp8, ly.gdn_ws_out, 2048, d.gdn_z_dim) != nullptr);
+                            if (defer_w17_gdn_slab && use_wy_fused_conv && can_wy_ring_norm && !skip_gdn_norm_fp8) {
+                                const int n_blks = d.gdn_qkvz_dim >> 5;
+                                const int qkv_dim4 = d.gdn_qkv_dim >> 2;
+                                for (int t0 = 0; t0 < M; t0 += w17_slab_cfg) {
+                                    const int ms = std::min(w17_slab_cfg, M - t0);
+                                    const int num_tiles = (n_blks >> 2) * (ms >> 7);
+                                    w17_nvf4_k128_k<4, true, true><<<num_tiles, 256, 0, stream>>>(
+                                        reinterpret_cast<const uint32_t*>(nvfp4_act_q),
+                                        reinterpret_cast<const uint32_t*>(nvfp4_act_s),
+                                        ly.gdn_w_qkvz_w17, gdn_qkvz, ms, ms, n_blks, 2048, M, t0);
+                                    launch_gdn_wy64_prefill_tc(
+                                        gdn_conv_out, gdn_ba + static_cast<size_t>(t0) * d.gdn_ba_stride,
+                                        ly.gdn_neg_A, ly.gdn_dt_bias,
+                                        s_st, gdn_out, gdn_sum_sq, wy64_scr,
+                                        ms, d.gdn_hk, d.gdn_hv, d.gdn_ba_stride, stream,
+                                        gdn_qkvz, ly.gdn_conv_w, c_st, d.gdn_qkvz_dim,
+                                        gdn_qkvz, ly.gdn_norm_w,
+                                        gdn_norm_fp8 + static_cast<size_t>(t0) * d.gdn_z_dim,
+                                        d.gdn_qkv_dim, z_ratio_pf, Q4Plan::RMS_NORM_EPS,
+                                        nullptr, nullptr,
+                                        sp_out ? &sp_out->gdn_prep_ms : nullptr,
+                                        sp_out ? &sp_out->gdn_scan_ms : nullptr,
+                                        sp_out ? &sp_out->gdn_norm_ms : nullptr,
+                                        0, 0, 0, t0, true, true);
+                                    gdn_conv1d_commit_state_k<true><<<(qkv_dim4 + 127) / 128, 128, 0, stream>>>(
+                                        gdn_qkvz, c_st, ms, d.gdn_qkv_dim, d.gdn_qkvz_dim);
+                                }
+                                gdn_wy_ring_norm_done = true;
+                                gdn_norm_nvfp4_prepacked = false;
+                            } else {
+                            if (defer_w17_gdn_slab) {
+                                const int n_blks = d.gdn_qkvz_dim >> 5;
+                                w17_nvf4_k128_k<4, true, false><<<(n_blks >> 2) * (M >> 7), 256, 0, stream>>>(
+                                    reinterpret_cast<const uint32_t*>(nvfp4_act_q),
+                                    reinterpret_cast<const uint32_t*>(nvfp4_act_s),
+                                    ly.gdn_w_qkvz_w17, gdn_qkvz, M, M, n_blks, 2048);
+                            }
                             launch_gdn_wy64_prefill_tc(
                                 gdn_conv_out, gdn_ba, ly.gdn_neg_A, ly.gdn_dt_bias,
                                 s_st, gdn_out, gdn_sum_sq, wy64_scr,
@@ -9117,13 +9416,21 @@ struct Q4Engine {
                                 (can_wy_ring_norm && pf_nvfp4_gdn_out) ? nvfp4_act_s : nullptr,
                                 sp_out ? &sp_out->gdn_prep_ms : nullptr,
                                 sp_out ? &sp_out->gdn_scan_ms : nullptr,
-                                sp_out ? &sp_out->gdn_norm_ms : nullptr);
+                                sp_out ? &sp_out->gdn_norm_ms : nullptr,
+                                0, 0, 0, 0, gdn_qkvz_is_fp8, ((w17m_gdn & 16) != 0) && gdn_qkvz_is_fp8,
+                                !kv_is_bf16 && (w17_wy_skip() <= 0 || (layer >= w17_wy_skip() && layer < Q4Plan::NUM_LAYERS - w17_wy_skip())));
                             gdn_wy_ring_norm_done = can_wy_ring_norm;
                             gdn_norm_nvfp4_prepacked = (can_wy_ring_norm && pf_nvfp4_gdn_out);
                             if (use_wy_fused_conv) {
                                 const int qkv_dim4 = d.gdn_qkv_dim >> 2;
-                                gdn_conv1d_commit_state_k<<<(qkv_dim4 + 127) / 128, 128, 0, stream>>>(
-                                    gdn_qkvz, c_st, M, d.gdn_qkv_dim, d.gdn_qkvz_dim);
+                                if (gdn_qkvz_is_fp8) {
+                                    gdn_conv1d_commit_state_k<true><<<(qkv_dim4 + 127) / 128, 128, 0, stream>>>(
+                                        gdn_qkvz, c_st, M, d.gdn_qkv_dim, d.gdn_qkvz_dim);
+                                } else {
+                                    gdn_conv1d_commit_state_k<false><<<(qkv_dim4 + 127) / 128, 128, 0, stream>>>(
+                                        gdn_qkvz, c_st, M, d.gdn_qkv_dim, d.gdn_qkvz_dim);
+                                }
+                            }
                             }
                             if (s_wy_l2p > 0) set_l2_persist_window(nullptr, 0, stream);
                         } else {
@@ -9288,6 +9595,12 @@ struct Q4Engine {
                             ly.gdn_ws_out, ly.gdn_ws_out, ly.gdn_ws_out,
                             stream, nullptr, use_sk3_gdn_fp8 ? dense_sk3_part : nullptr);
                         attn_gdn_used_sk3 = use_sk3_gdn_fp8;
+                    } else if (can_defer_y_l2) {
+                        deferred_y_w = ly.gdn_w_out_fp8;
+                        deferred_y_a = gdn_norm_fp8;
+                        deferred_y_k = d.gdn_z_dim;
+                        deferred_y_ws = ly.gdn_ws_out;
+                        deferred_y_prof = sp_out ? &sp_out->gdn_gemm_ms : nullptr;
                     } else {
                         lt.run(ly.gdn_w_out_fp8, gdn_norm_fp8, y_buf, M, 2048, d.gdn_z_dim, ly.gdn_ws_out, stream);
                     }
@@ -9379,6 +9692,11 @@ struct Q4Engine {
                 const bool fp8_small_m_qkv = (s_v58_fp8_dec && (use_fp8 || use_fp8_attn_qkv) && !use_qtip_qkv && !(use_nvfp4 && !use_fp8_attn_qkv) && M <= 32);
                 const bool fp8_qsa_aux = (fp8_small_m_qkv && s_qtip_aux_qsa && !sp_out && !bmeta_dev && !(do_debug_dump && layer == 3));
                 const bool fp8_qsa_defer_join = (fp8_qsa_aux && !rpf && !is_qsa_active);
+                bool attn_qkv_is_fp8 = false;
+                const int w17m_attn = w17_qkv_mode();
+                const bool use_w17_attn_qkv = (!kv_is_bf16 && pf_nvfp4_prefill && nvfp4_family(4) && (w17m_attn & 1) &&
+                                               ly.attn_w_qkv_w17 != nullptr && tp_size == 1 && d.attn_qkv_dim == 9216 &&
+                                               nvfp4_act_q && nvfp4_act_s && (((M + 127) & ~127) <= runtime_mp_cap));
                 if (use_qtip_qkv) {
                     if (qtip_qsa_aux) {
                         ENG_CUDA_CHECK(cudaEventRecord(ev_moe_fork, stream));
@@ -9445,10 +9763,124 @@ struct Q4Engine {
                     } else if (sp_out) {
                         lt.run_bf16(ly.qsa_w_qk, x_buf, qsa_qk_raw, M, 640, 2048, stream);
                     }
-                } else if (pf_nvfp4_prefill && nvfp4_family(4) && ly.attn_w_qkv_fp8 != nullptr &&
+                } else if (use_w17_attn_qkv) {
+                    const int M_pad = (M + 127) & ~127;
+                    const bool end_kv = skip_l39_post_kv && exec_step + 1 == total_exec_steps;
+                    const int tile14 = w14_r_mode & ~127;
+                    const bool w14_valid = w14_r_mode == 1 || w14_r_mode == 2 ||
+                        (tile14 >= 128 && tile14 <= 16384 && (w14_r_mode & 127) <= 1);
+                    const bool can_w14_rope = w14_valid && (end_kv || use_qsa_blk16_pool) && M >= 2048 && !(M & 15) &&
+                        M <= 131072 && max_ctx <= 1048576 && tp_size == 1 && d.attn_hq == 16 &&
+                        d.attn_hkv == 2 && d.attn_qkv_dim == 9216 && !bmeta_dev && !rpf &&
+                        !is_tree && commit_direct && !do_debug_dump;
+                    const bool can_qsa_fp8_gate = is_qsa_active && use_qsa_blk16_pool && (kv_is_bf16
+                        ? (can_bf16_u16_pool && (bf14 || mirror20))
+                        : (split_pv && s_qsa_pool_direct > 0 && use6 == 2 && use11 == 2));
+                    attn_qkv_is_fp8 = ((w17m_attn & 4) != 0) && !kv_is_bf16 && can_w14_rope && (end_kv || can_qsa_fp8_gate);
+                    if (!(x_nvfp4_w17_ready && hc_prepack_qkv_enabled() && M_pad == M)) {
+                        w17_quant_bf16_to_k64_k<<<dim3(16, M_pad / 64), 256, 0, stream>>>(
+                            x_buf, nvfp4_act_q, nvfp4_act_s, M, M_pad);
+                    }
+                    const bool use_w17_qsa_qk = ((w17m_attn & 8) != 0) && commit_direct && tp_size == 1 &&
+                        !rpf && !bmeta_dev && !is_tree && !do_debug_dump && (M & 127) == 0 && ly.qsa_w_qk != nullptr;
+                    if (use_w17_qsa_qk) {
+                        w17_xnvf4_wbf16_k<640, true><<<dim3(5, M / 64), 256, 0, stream>>>(
+                            reinterpret_cast<const uint32_t*>(nvfp4_act_q),
+                            reinterpret_cast<const uint32_t*>(nvfp4_act_s),
+                            ly.qsa_w_qk, qsa_qk_raw, M, M_pad);
+                    }
+                    const int n_blks = d.attn_qkv_dim >> 5;
+                    const int num_tiles = (n_blks >> 2) * (M_pad >> 7);
+                    if (attn_qkv_is_fp8) {
+                        w17_nvf4_k128_k<4, true><<<num_tiles, 256, 0, stream>>>(
+                            reinterpret_cast<const uint32_t*>(nvfp4_act_q),
+                            reinterpret_cast<const uint32_t*>(nvfp4_act_s),
+                            ly.attn_w_qkv_w17, attn_qkv, M, M_pad, n_blks, 2048);
+                    } else {
+                        w17_nvf4_k128_k<4, false><<<num_tiles, 256, 0, stream>>>(
+                            reinterpret_cast<const uint32_t*>(nvfp4_act_q),
+                            reinterpret_cast<const uint32_t*>(nvfp4_act_s),
+                            ly.attn_w_qkv_w17, attn_qkv, M, M_pad, n_blks, 2048);
+                    }
+                    if (can_w14_rope) {
+                        const int64_t off = int64_t(slot_id) * slot_attn_kv_elems() + int64_t(attn_idx) * max_ctx * 512;
+                        packed_q14 = !kv_is_bf16 && !end_kv && use6 == 2 && use11 == 2 && split_pv &&
+                            s_qsa_pool_direct > 0 && (w14_r_mode == 2 || (tile14 && (w14_r_mode & 1)));
+                        const int first = end_kv ? M : first_pool13 * 16;
+                        const int dead  = std::min(M, std::max(0, first));
+                        if (q10_plain) { q10_end(); q10_begin(&sp_out->q10_rope); }
+                        auto prep14_w17 = [&](int delta, int count, int nt) {
+                            const __nv_bfloat16* raw_ptr = attn_qkv_is_fp8
+                                ? reinterpret_cast<const __nv_bfloat16*>(reinterpret_cast<const uint8_t*>(attn_qkv) + size_t(delta) * 9216)
+                                : (attn_qkv + size_t(delta) * 9216);
+                            auto run = [&](auto* key, auto* value, auto pack) {
+                                using KV = std::remove_pointer_t<decltype(key)>;
+                                if (attn_qkv_is_fp8) {
+                                    w14_rope_k<KV, decltype(pack)::value, true><<<2 * count, nt, 0, stream>>>(
+                                        raw_ptr, ly.attn_q_norm_w, ly.attn_k_norm_w, attn_q,
+                                        key + off, value + off, d_pos_base, delta, 9216, M, max_ctx,
+                                        ly.attn_ws_k / ly.attn_ws_q, ly.attn_ws_v / ly.attn_ws_q,
+                                        Q4Plan::RMS_NORM_EPS);
+                                } else {
+                                    w14_rope_k<KV, decltype(pack)::value, false><<<2 * count, nt, 0, stream>>>(
+                                        raw_ptr, ly.attn_q_norm_w, ly.attn_k_norm_w, attn_q,
+                                        key + off, value + off, d_pos_base, delta, 9216, M, max_ctx,
+                                        ly.attn_ws_k / ly.attn_ws_q, ly.attn_ws_v / ly.attn_ws_q,
+                                        Q4Plan::RMS_NORM_EPS);
+                                }
+                            };
+                            if (kv_is_bf16) run(attn_k_bf16, attn_v_bf16, std::false_type{});
+                            else if (packed_q14) run(attn_k_fp8, attn_v_fp8, std::true_type{});
+                            else run(attn_k_fp8, attn_v_fp8, std::false_type{});
+                        };
+                        if (dead) prep14_w17(0, dead, 32);
+                        if (dead < M) prep14_w17(dead, M - dead, 288);
+                        if (q10_plain) { q10_end(); q10_begin(&sp_out->q10_proj); }
+                        w11_r_done = true;
+                    }
+                    if (!use_w17_qsa_qk) {
+                        if (w17_qsa_qk_fp8() && !cur_xfp8_suppressed && ly.qsa_w_qk_fp8 != nullptr && commit_direct && M >= 2048) {
+                            lt.run(ly.qsa_w_qk_fp8, x_fp8, qsa_qk_raw, M, 640, 2048, ly.qsa_w_qk_fp8_s, stream);
+                        } else {
+                            lt.run_bf16(ly.qsa_w_qk, x_buf, qsa_qk_raw, M, 640, 2048, stream);
+                        }
+                    }
+                } else if (!kv_is_bf16 && pf_nvfp4_prefill && nvfp4_family(4) && ly.attn_w_qkv_fp8 != nullptr &&
                            nvfp4_dense_gemm(ly.attn_w_qkv_fp8, ly.attn_ws_q, x_buf, attn_qkv,
                                             M, d.attn_qkv_dim, 2048, stream,
                                             nvfp4_act_q, nvfp4_act_s, x_nvfp4_ready && hc_prepack_qkv_enabled())) {
+                    const bool end_kv = skip_l39_post_kv && exec_step + 1 == total_exec_steps;
+                    const int tile14 = w14_r_mode & ~127;
+                    const bool w14_valid = w14_r_mode == 1 || w14_r_mode == 2 ||
+                        (tile14 >= 128 && tile14 <= 16384 && (w14_r_mode & 127) <= 1);
+                    if (w14_valid && (end_kv || use_qsa_blk16_pool) && M >= 2048 && !(M & 15) &&
+                        M <= 131072 && max_ctx <= 1048576 && tp_size == 1 && d.attn_hq == 16 &&
+                        d.attn_hkv == 2 && d.attn_qkv_dim == 9216 && !bmeta_dev && !rpf &&
+                        !is_tree && commit_direct && !do_debug_dump) {
+                        const int64_t off = int64_t(slot_id) * slot_attn_kv_elems() + int64_t(attn_idx) * max_ctx * 512;
+                        packed_q14 = !kv_is_bf16 && !end_kv && use6 == 2 && use11 == 2 && split_pv &&
+                            s_qsa_pool_direct > 0 && (w14_r_mode == 2 || (tile14 && (w14_r_mode & 1)));
+                        const int first = end_kv ? M : first_pool13 * 16;
+                        const int dead  = std::min(M, std::max(0, first));
+                        if (q10_plain) { q10_end(); q10_begin(&sp_out->q10_rope); }
+                        auto prep14_nv = [&](int delta, int count, int nt) {
+                            auto run = [&](auto* key, auto* value, auto pack) {
+                                using KV = std::remove_pointer_t<decltype(key)>;
+                                w14_rope_k<KV, decltype(pack)::value><<<2 * count, nt, 0, stream>>>(
+                                    attn_qkv + size_t(delta) * 9216, ly.attn_q_norm_w, ly.attn_k_norm_w, attn_q,
+                                    key + off, value + off, d_pos_base, delta, 9216, M, max_ctx,
+                                    ly.attn_ws_k / ly.attn_ws_q, ly.attn_ws_v / ly.attn_ws_q,
+                                    Q4Plan::RMS_NORM_EPS);
+                            };
+                            if (kv_is_bf16) run(attn_k_bf16, attn_v_bf16, std::false_type{});
+                            else if (packed_q14) run(attn_k_fp8, attn_v_fp8, std::true_type{});
+                            else run(attn_k_fp8, attn_v_fp8, std::false_type{});
+                        };
+                        if (dead) prep14_nv(0, dead, 32);
+                        if (dead < M) prep14_nv(dead, M - dead, 288);
+                        if (q10_plain) { q10_end(); q10_begin(&sp_out->q10_proj); }
+                        w11_r_done = true;
+                    }
                     lt.run_bf16(ly.qsa_w_qk, x_buf, qsa_qk_raw, M, 640, 2048, stream);
                 } else if (use_fp8 || use_fp8_attn_qkv) {
                     if (cur_xfp8_suppressed) {
@@ -9541,7 +9973,11 @@ struct Q4Engine {
                         } else {
                             lt.run(ly.attn_w_qkv_fp8, x_fp8, attn_qkv, M, d.attn_qkv_dim, 2048, ly.attn_ws_q, stream);
                         }
-                        lt.run_bf16(ly.qsa_w_qk, x_buf, qsa_qk_raw, M, 640, 2048, stream);
+                        if (w17_qsa_qk_fp8() && ly.qsa_w_qk_fp8 != nullptr && commit_direct && M >= 2048) {
+                            lt.run(ly.qsa_w_qk_fp8, x_fp8, qsa_qk_raw, M, 640, 2048, ly.qsa_w_qk_fp8_s, stream);
+                        } else {
+                            lt.run_bf16(ly.qsa_w_qk, x_buf, qsa_qk_raw, M, 640, 2048, stream);
+                        }
                     }
                 } else {
                     lt.run_bf16(ly.attn_w_qkv_bf16, x_buf, attn_qkv, M, d.attn_qkv_dim, 2048, stream);
@@ -9726,7 +10162,17 @@ struct Q4Engine {
                             if (sp_out) q10_begin(&sp_out->q10_score);
                             // The previous GDN layer has finished using this allocation.
                             // Its allocation is prefill_chunk*12288 BF16 elements on all TP ranks!
-                            if ((!qsa_k_bf16 || index14) && commit_direct && w7flag("Q4_W10_INDEX") &&
+                            if (!qsa_k_bf16 && commit_direct && w17_qsa_mode() > 0 && qk_q4 && qk_s8) {
+                                w17_score_nvf4_k<<<dim3(qsa13 ? 96 : 1, nb), 128, 0, stream>>>(
+                                    qsa_q, qk_q4, qk_s8, qsa_scores, d_pos_base, b0, nb, M, max_groups);
+                                if (sp_out) { q10_end(); q10_begin(&sp_out->q10_radix); }
+                                if (w17_select512())
+                                    w17_select_512_k<<<nb, 512, 0, stream>>>(qsa_scores, qsa_sel_groups, qsa_n_sel,
+                                        d_pos_base, b0, max_groups);
+                                else
+                                    w10_select_k<<<nb, 256, 0, stream>>>(qsa_scores, qsa_sel_groups, qsa_n_sel,
+                                        d_pos_base, b0, max_groups);
+                            } else if ((!qsa_k_bf16 || index14) && commit_direct && w7flag("Q4_W10_INDEX") &&
                                 size_t(std::max(M, prefill_chunk))*12288 >= size_t((max_groups+15)/16)*16*128) {
                                 auto* pre=reinterpret_cast<uint4*>(gdn_qkvz);
                                 if (b0==first_pool13) {
@@ -9740,8 +10186,12 @@ struct Q4Engine {
                                     w10_score_k<<<dim3(4,nb),128,0,stream>>>(qsa_q,pre,qsa_scores,
                                     d_pos_base,b0,nb,M,max_groups);
                                 if (sp_out) { q10_end(); q10_begin(&sp_out->q10_radix); }
-                                w10_select_k<<<nb,256,0,stream>>>(qsa_scores,qsa_sel_groups,qsa_n_sel,
-                                    d_pos_base,b0,max_groups);
+                                if (w17_select512())
+                                    w17_select_512_k<<<nb, 512, 0, stream>>>(qsa_scores, qsa_sel_groups, qsa_n_sel,
+                                        d_pos_base, b0, max_groups);
+                                else
+                                    w10_select_k<<<nb,256,0,stream>>>(qsa_scores,qsa_sel_groups,qsa_n_sel,
+                                        d_pos_base,b0,max_groups);
                             } else {
                             q4_qsa_zero_hist_k<<<nb, 256, 0, stream>>>(d_qsa_hist256, nb, (b0 == 0) ? d_qsa_ulen : nullptr);
                             const int n_gx_sc = (nb >= 128) ? 4 : ((nb >= 32) ? 8 : 48);
@@ -9927,6 +10377,7 @@ struct Q4Engine {
                     p_end(sp_out->attn_core_ms);
                     if (sp_out) q10_collect();
                     h_pf_active = false;
+                    h_pf_i6_live = false;
                     next_hc_mixed = false;
                     if (sp_out) { cudaEventDestroy(pe0); cudaEventDestroy(pe1); }
                     return;
@@ -10071,18 +10522,35 @@ struct Q4Engine {
                                 const int n_pf_blk16 = (M + 15) / 16;
                                 if (sp_out) { q10_begin(&sp_out->q10_sparse); ++sp_out->q10_tiles; }
                                 if (mirror20) {
-                                    w11_qsa_k<1,4,false><<<dim3(n_pf_blk16-first_pool13,2,2),128,36864,stream>>>(
-                                        attn_q, static_cast<const __nv_fp8_e4m3*>(qsa_mirror.k_ptr()) + mirror_off,
-                                        static_cast<const __nv_fp8_e4m3*>(qsa_mirror.v_ptr()) + mirror_off,
-                                        gate_in_qkv ? attn_qkv : attn_gate, qsa_sel_groups, qsa_n_sel,
-                                        out_fp8_qsa ? attn_out_fp8 : nullptr, out_fp8_qsa ? nullptr : attn_out_bf16,
-                                        d_pos_base, M, 1.0f, d.attn_hq, d.attn_hkv, gate_in_qkv, first_pool13);
+                                    if (attn_qkv_is_fp8 && gate_in_qkv) {
+                                        w11_qsa_k<1,4,false,false,true><<<dim3(n_pf_blk16-first_pool13,2,2),128,36864,stream>>>(
+                                            attn_q, static_cast<const __nv_fp8_e4m3*>(qsa_mirror.k_ptr()) + mirror_off,
+                                            static_cast<const __nv_fp8_e4m3*>(qsa_mirror.v_ptr()) + mirror_off,
+                                            attn_qkv, qsa_sel_groups, qsa_n_sel,
+                                            out_fp8_qsa ? attn_out_fp8 : nullptr, out_fp8_qsa ? nullptr : attn_out_bf16,
+                                            d_pos_base, M, 1.0f, d.attn_hq, d.attn_hkv, gate_in_qkv, first_pool13);
+                                    } else {
+                                        w11_qsa_k<1,4,false><<<dim3(n_pf_blk16-first_pool13,2,2),128,36864,stream>>>(
+                                            attn_q, static_cast<const __nv_fp8_e4m3*>(qsa_mirror.k_ptr()) + mirror_off,
+                                            static_cast<const __nv_fp8_e4m3*>(qsa_mirror.v_ptr()) + mirror_off,
+                                            gate_in_qkv ? attn_qkv : attn_gate, qsa_sel_groups, qsa_n_sel,
+                                            out_fp8_qsa ? attn_out_fp8 : nullptr, out_fp8_qsa ? nullptr : attn_out_bf16,
+                                            d_pos_base, M, 1.0f, d.attn_hq, d.attn_hkv, gate_in_qkv, first_pool13);
+                                    }
                                 } else if (bf14) {
-                                    w14_qsa_bf16_k<4><<<dim3(2*(n_pf_blk16-first_pool13),d.attn_hkv),128,0,stream>>>(
-                                        attn_q, attn_k_bf16 + kv_off, attn_v_bf16 + kv_off, gate_in_qkv ? attn_qkv : attn_gate,
-                                        qsa_sel_groups, qsa_n_sel,
-                                        out_fp8_qsa ? attn_out_fp8 : nullptr, out_fp8_qsa ? nullptr : attn_out_bf16,
-                                        d_pos_base, M, 1.0f, gate_in_qkv, first_pool13);
+                                    if (attn_qkv_is_fp8 && gate_in_qkv) {
+                                        w14_qsa_bf16_k<4,true><<<dim3(2*(n_pf_blk16-first_pool13),d.attn_hkv),128,0,stream>>>(
+                                            attn_q, attn_k_bf16 + kv_off, attn_v_bf16 + kv_off, attn_qkv,
+                                            qsa_sel_groups, qsa_n_sel,
+                                            out_fp8_qsa ? attn_out_fp8 : nullptr, out_fp8_qsa ? nullptr : attn_out_bf16,
+                                            d_pos_base, M, 1.0f, gate_in_qkv, first_pool13);
+                                    } else {
+                                        w14_qsa_bf16_k<4><<<dim3(2*(n_pf_blk16-first_pool13),d.attn_hkv),128,0,stream>>>(
+                                            attn_q, attn_k_bf16 + kv_off, attn_v_bf16 + kv_off, gate_in_qkv ? attn_qkv : attn_gate,
+                                            qsa_sel_groups, qsa_n_sel,
+                                            out_fp8_qsa ? attn_out_fp8 : nullptr, out_fp8_qsa ? nullptr : attn_out_bf16,
+                                            d_pos_base, M, 1.0f, gate_in_qkv, first_pool13);
+                                    }
                                 } else {
                                     q4_attn_qsa_prefill_union16_bf16_tc_k<true><<<dim3(n_pf_blk16, d.attn_hkv), 512, 0, stream>>>(
                                         attn_q, attn_k_bf16 + kv_off, attn_v_bf16 + kv_off, gate_in_qkv ? attn_qkv : attn_gate,
@@ -10150,18 +10618,33 @@ struct Q4Engine {
                                         const bool pair12=w7flag("Q4_W12_QSA");
                                         const dim3 grid12=pair12 ? dim3(2*(n_pf_blk16-first_pool13),d.attn_hkv,1)
                                                                  : dim3((n_pf_blk16-first_pool13),d.attn_hkv,2);
-                                        if (packed_q14)
-                                            w11_qsa_k<1,4,false,true><<<grid12,128,36864,stream>>>(
-                                        attn_q, attn_k_fp8 + kv_off, attn_v_fp8 + kv_off, gate_in_qkv ? attn_qkv : attn_gate,
-                                        qsa_sel_groups, qsa_n_sel,
-                                        out_fp8_qsa ? attn_out_fp8 : nullptr, out_fp8_qsa ? nullptr : attn_out_bf16,
-                                        d_pos_base, M, 1.0f, d.attn_hq, d.attn_hkv, gate_in_qkv, first_pool13);
-                                        else
-                                            w11_qsa_k<1,4,false><<<grid12,128,36864,stream>>>(
-                                        attn_q, attn_k_fp8 + kv_off, attn_v_fp8 + kv_off, gate_in_qkv ? attn_qkv : attn_gate,
-                                        qsa_sel_groups, qsa_n_sel,
-                                        out_fp8_qsa ? attn_out_fp8 : nullptr, out_fp8_qsa ? nullptr : attn_out_bf16,
-                                        d_pos_base, M, 1.0f, d.attn_hq, d.attn_hkv, gate_in_qkv, first_pool13);
+                                        if (packed_q14) {
+                                            if (attn_qkv_is_fp8 && gate_in_qkv)
+                                                w11_qsa_k<1,4,false,true,true><<<grid12,128,36864,stream>>>(
+                                            attn_q, attn_k_fp8 + kv_off, attn_v_fp8 + kv_off, attn_qkv,
+                                            qsa_sel_groups, qsa_n_sel,
+                                            out_fp8_qsa ? attn_out_fp8 : nullptr, out_fp8_qsa ? nullptr : attn_out_bf16,
+                                            d_pos_base, M, 1.0f, d.attn_hq, d.attn_hkv, gate_in_qkv, first_pool13);
+                                            else
+                                                w11_qsa_k<1,4,false,true><<<grid12,128,36864,stream>>>(
+                                            attn_q, attn_k_fp8 + kv_off, attn_v_fp8 + kv_off, gate_in_qkv ? attn_qkv : attn_gate,
+                                            qsa_sel_groups, qsa_n_sel,
+                                            out_fp8_qsa ? attn_out_fp8 : nullptr, out_fp8_qsa ? nullptr : attn_out_bf16,
+                                            d_pos_base, M, 1.0f, d.attn_hq, d.attn_hkv, gate_in_qkv, first_pool13);
+                                        } else {
+                                            if (attn_qkv_is_fp8 && gate_in_qkv)
+                                                w11_qsa_k<1,4,false,false,true><<<grid12,128,36864,stream>>>(
+                                            attn_q, attn_k_fp8 + kv_off, attn_v_fp8 + kv_off, attn_qkv,
+                                            qsa_sel_groups, qsa_n_sel,
+                                            out_fp8_qsa ? attn_out_fp8 : nullptr, out_fp8_qsa ? nullptr : attn_out_bf16,
+                                            d_pos_base, M, 1.0f, d.attn_hq, d.attn_hkv, gate_in_qkv, first_pool13);
+                                            else
+                                                w11_qsa_k<1,4,false><<<grid12,128,36864,stream>>>(
+                                            attn_q, attn_k_fp8 + kv_off, attn_v_fp8 + kv_off, gate_in_qkv ? attn_qkv : attn_gate,
+                                            qsa_sel_groups, qsa_n_sel,
+                                            out_fp8_qsa ? attn_out_fp8 : nullptr, out_fp8_qsa ? nullptr : attn_out_bf16,
+                                            d_pos_base, M, 1.0f, d.attn_hq, d.attn_hkv, gate_in_qkv, first_pool13);
+                                        }
                                     } else if (use6 == 2 && use11 == 3 && max_ctx <= 1048576 && M <= 131072 && d.attn_hq <= 16) {
                                         w11_qsa_k<2,4,false><<<dim3((n_pf_blk16+1)/2,d.attn_hkv,2),256,94208,stream>>>(
                                         attn_q, attn_k_fp8 + kv_off, attn_v_fp8 + kv_off, gate_in_qkv ? attn_qkv : attn_gate,
@@ -10438,6 +10921,12 @@ struct Q4Engine {
                             ly.attn_ws_o, ly.attn_ws_o, ly.attn_ws_o,
                             stream, nullptr, use_sk3_attn_fp8 ? dense_sk3_part : nullptr);
                         attn_gdn_used_sk3 = use_sk3_attn_fp8;
+                    } else if (can_defer_y_l2) {
+                        deferred_y_w = ly.attn_w_o_fp8;
+                        deferred_y_a = attn_out_fp8;
+                        deferred_y_k = d.attn_o_in_dim;
+                        deferred_y_ws = ly.attn_ws_o;
+                        deferred_y_prof = sp_out ? &sp_out->attn_gemm_ms : nullptr;
                     } else {
                         lt.run(ly.attn_w_o_fp8, attn_out_fp8, y_buf, M, 2048, d.attn_o_in_dim, ly.attn_ws_o, stream);
                     }
@@ -10483,10 +10972,12 @@ struct Q4Engine {
                 !rpf && commit_direct && !do_debug_dump && d.shared_inter==512 &&
                 !(127u & (reinterpret_cast<uintptr_t>(sh_gu_bf16)|reinterpret_cast<uintptr_t>(sh_down_bf16)));
             bool compact13=false, defer_gate20=false;
+            float moe_y_f16_scale = 0.0f;
+            float moe_y_f16_inv   = 0.0f;
             auto run_shared11=[&](cudaStream_t st) {
                 const int row=compact13 ? (M-1)/slab11*slab11 : 0;
                 w11_shared(lt,ly.sh_w13_fp8,ly.sh_w2_fp8,x_fp8+2048*row,sh_gate_sig+row,sh_gu_bf16,
-                    sh_act_fp8,sh_down_bf16,y_buf+2048*row,M-row,slab11,ly.sh_w13_fp8_s,ly.sh_w2_fp8_s,st,defer_gate20);
+                    sh_act_fp8,sh_down_bf16,y_buf+2048*row,M-row,slab11,ly.sh_w13_fp8_s,ly.sh_w2_fp8_s,st,defer_gate20,moe_y_f16_scale);
             };
             // WT-11 Lever 2 experiment: opt-in native NVFP4 shared-expert prefill.
             static const int s_pf_sh_nvfp4 = []() { const char* e = getenv("Q4_PF_SH_NVFP4"); return e ? atoi(e) : 0; }();
@@ -10517,8 +11008,34 @@ struct Q4Engine {
                                              use_sh_fp8_fast && !is_disagg_outer_qtip);
             // 1 folds all ranks in FP32. 2 folds four disjoint pairs in
             // rank order for the striped PF128 layout, as in RC20.
-            static const int pf_order = w8c::env("Q4_W22_ORDERED_PF");
-            const bool ordered_pf = use_disagg_mxf4_pf && pf_order && tp_size==1 && d.moe_n_blks==32;
+            static const int pf_order_init = w8c::env("Q4_W22_ORDERED_PF");
+            const int pf_order = (dyn_env_enabled() && getenv("Q4_W22_ORDERED_PF")) ? atoi(getenv("Q4_W22_ORDERED_PF")) : pf_order_init;
+            // W17_S2_F16: 10-bit FP16 scaled atomic y_buf on eligible M>=4096 layers whose
+            // post-MoE HC combine runs w17_hc_i6_k (keeps M<4096 100% deterministic ORDERED_PF=2!).
+            const int s2_f16_mode = w17_s2_f16();
+            bool can_s2_f16_layer = false;
+            if (s2_f16_mode > 0 && !kv_is_bf16 && use_disagg_mxf4_pf && shared11 && tp_size == 1 &&
+                d.moe_n_blks == 32 && M >= 4096 && M <= runtime_mp_cap && T_loop == 1 && !do_debug_dump &&
+                fp8_only_hn_step && !use_hc_fus_c && h_pf_use_fp8 && h_pf_mode == 5 &&
+                (getenv("Q4_HC_L2_RING") ? atoi(getenv("Q4_HC_L2_RING")) : 1) > 0 && M > hc_ring_tile_rows() && !((wave4.mask >> layer)&1u) &&
+                w7flag("Q4_W17_SH_GATE") && w7flag("Q4_W12_MOE") &&
+                exec_step + 1 < total_exec_steps) {
+                int nl_chk = Q4Plan::NUM_LAYERS, np_chk = cur_pass;
+                decode_exec_step(exec_step + 1, nl_chk, np_chk);
+                const bool has_ple_chk = (nl_chk == Q4Plan::PLE_LAYER_IDX && np_chk == 0 && target.ple.loaded);
+                if (!has_ple_chk && nl_chk < Q4Plan::NUM_LAYERS) {
+                    const auto& nly_chk = target.layers[nl_chk];
+                    const bool n_sam_chk = (!commit_direct && M > 48 && (!target.has_dense_qtip || s_sam_fp8_dense > 0));
+                    const bool n_fp8_chk = n_sam_chk && (nly_chk.is_full_attn ? (nly_chk.attn_w_qkv_fp8 != nullptr) : (nly_chk.gdn_w_qkvz_fp8 != nullptr));
+                    const bool n_qt_chk  = (!n_fp8_chk) && (M <= qtip_cap) && (nly_chk.is_full_attn ? nly_chk.has_attn_qkv_qtip() : nly_chk.has_gdn_qkvz_qtip());
+                    const bool n_h2_chk  = use_nvfp4 && !n_qt_chk && !n_fp8_chk;
+                    can_s2_f16_layer = !n_h2_chk && nly_chk.attn_hc.w_down_fp8 != nullptr &&
+                                       nly_chk.attn_hc.w_up_fp8 != nullptr && nly_chk.attn_hc.hc_norm_w != nullptr &&
+                                       nly_chk.attn_hc.has_combine && hc_u4_planes.count(&nly_chk.attn_hc) > 0 &&
+                                       y_buf != nullptr && hn_fp8 != nullptr;
+                }
+            }
+            const bool ordered_pf = use_disagg_mxf4_pf && pf_order && tp_size==1 && d.moe_n_blks==32 && !can_s2_f16_layer;
             compact13 = tail_policy13==1 && use_disagg_mxf4_pf && shared11 &&
                 w7flag("Q4_W7_RTE") && !force_sh_nvfp4_pf;
             const bool use_had64_s1 = (!ly.skip_routed_moe) && !use_disagg_mxf4_pf && (ly.use_w13_qtip || ly.use_moe_2bit);
@@ -10548,7 +11065,16 @@ struct Q4Engine {
                 throw std::logic_error("unhandled H4 reader");
             bool mlp_xfp8_suppressed = false;
             bool mlp_xbuf_suppressed = false;
+            const bool src_i6_c1 = h_pf_i6_live;
+            bool dst_i6_c1 = false;
+            auto flush_deferred_y = [&]() {
+                if (deferred_y_w != nullptr) {
+                    lt.run(deferred_y_w, deferred_y_a, y_buf, M, 2048, deferred_y_k, deferred_y_ws, stream);
+                    deferred_y_w = nullptr;
+                }
+            };
             if (w9_eligible(ly.mlp_hc) && !pf_c1_src) {
+                flush_deferred_y();
                 W9Hc a{};
                 a.y=y_buf;
                 a.sk=attn_gdn_used_sk3 ? dense_sk3_part : nullptr;
@@ -10574,15 +11100,55 @@ struct Q4Engine {
                 mlp_xbuf_suppressed = ((s_prune_xbuf_mlp & 1) != 0 && mlp_need_xfp8 && !ly.skip_routed_moe &&
                                        use_disagg_mxf4_pf && hc_mxf4_fuse_enabled() && !use_had64_s1 &&
                                        M >= nvfp4_prefill_min_m() && M > ENG_MAX_TREE_M);
-                enqueue_combine_and_hc_l2_pf(ly.mlp_hc, M, -1, false, mlp_need_xfp8, use_had64_s1,
-                                             pf_c1_src, pf_c1_dst, mlp_want_nvfp4,
-                                             use_disagg_mxf4_pf && hc_mxf4_fuse_enabled(),
-                                             sp_out ? &sp_out->hc_comb_ms : nullptr,
-                                             sp_out ? &sp_out->hc_wdown_ms : nullptr,
-                                             sp_out ? &sp_out->hc_wup_ms : nullptr,
-                                             !mlp_xbuf_suppressed, src4, dst4,
-                            commit_direct && !is_tree && !bmeta_dev && !rpf && batch_B==1 && T_loop==1 && !do_debug_dump, compact13);
+                dst_i6_c1 = pf_c1_dst && ((w17_h6_mode() & 1) != 0) && !dst4 && h_pf_use_fp8 && h_pf_mode == 5 &&
+                            M <= runtime_mp_cap && hc_u4_planes.count(&ly.mlp_hc) > 0;
+                const bool disc_y_c1 = ((w17_h6_mode() & 2) != 0) && !compact13 && hc_u4_planes.count(&ly.mlp_hc) > 0;
+                const bool plain11_mlp = commit_direct && !is_tree && !bmeta_dev && !rpf && batch_B==1 && T_loop==1 && !do_debug_dump;
+                if (deferred_y_w != nullptr && !compact13) {
+                    bool all_nv4 = true, all_w17 = true, all_mxf4 = true;
+                    for (int r0 = 0; r0 < M; r0 += w17_ytile) {
+                        if (deferred_y_prof) {
+                            cudaEventRecord(pe0, stream);
+                        }
+                        lt.run(deferred_y_w, deferred_y_a + static_cast<size_t>(r0) * deferred_y_k,
+                               y_buf, w17_ytile, 2048, deferred_y_k, deferred_y_ws, stream);
+                        if (deferred_y_prof) {
+                            cudaEventRecord(pe1, stream); cudaEventSynchronize(pe1);
+                            float dt_ms = 0.0f; cudaEventElapsedTime(&dt_ms, pe0, pe1);
+                            *deferred_y_prof += dt_ms;
+                        }
+                        enqueue_combine_and_hc_l2_pf(ly.mlp_hc, M, -1, false, mlp_need_xfp8, use_had64_s1,
+                                                     pf_c1_src, pf_c1_dst, mlp_want_nvfp4,
+                                                     use_disagg_mxf4_pf && hc_mxf4_fuse_enabled(),
+                                                     sp_out ? &sp_out->hc_comb_ms : nullptr,
+                                                     sp_out ? &sp_out->hc_wdown_ms : nullptr,
+                                                     sp_out ? &sp_out->hc_wup_ms : nullptr,
+                                                     !mlp_xbuf_suppressed, src4, dst4,
+                                                     plain11_mlp, false, false, false,
+                                                     r0, r0 + w17_ytile, true, true, src_i6_c1, dst_i6_c1);
+                        all_nv4 &= x_nvfp4_ready;
+                        all_w17 &= x_nvfp4_w17_ready;
+                        all_mxf4 &= x_mxf4_ready;
+                    }
+                    deferred_y_w = nullptr;
+                    x_nvfp4_ready = all_nv4;
+                    x_nvfp4_w17_ready = all_w17;
+                    x_mxf4_ready = all_mxf4;
+                } else {
+                    flush_deferred_y();
+                    enqueue_combine_and_hc_l2_pf(ly.mlp_hc, M, -1, false, mlp_need_xfp8, use_had64_s1,
+                                                 pf_c1_src, pf_c1_dst, mlp_want_nvfp4,
+                                                 use_disagg_mxf4_pf && hc_mxf4_fuse_enabled(),
+                                                 sp_out ? &sp_out->hc_comb_ms : nullptr,
+                                                 sp_out ? &sp_out->hc_wdown_ms : nullptr,
+                                                 sp_out ? &sp_out->hc_wup_ms : nullptr,
+                                                 !mlp_xbuf_suppressed, src4, dst4,
+                                                 plain11_mlp, compact13, false, false,
+                                                 0, -1, false, disc_y_c1, src_i6_c1, dst_i6_c1);
+                }
             } else {
+                flush_deferred_y();
+                if (src_i6_c1) throw std::logic_error("unhandled W17 H6 reader at mlp_hc");
                 if (fp8_only_hn_step && !use_hc_fus_c && !attn_gdn_used_sk3) {
                     const __nv_bfloat16* mlp_winj = ly.mlp_hc.has_combine ? ly.mlp_hc.w_inj : nullptr;
                     if (pf_c1_src || pf_c1_dst) {
@@ -10630,6 +11196,7 @@ struct Q4Engine {
                                !commit_direct && !is_tree && !w11_reference && !bmeta_dev && !rpf && batch_B==1 && tp_size==1);
             }
             h_pf_active = pf_c1_dst;
+            h_pf_i6_live = dst_i6_c1;
 
             // ---- Router + Routed 256E MoE (SKIPPED completely when ly.skip_routed_moe == true for Depth-LOD Half-MoE!) ----
             p_end(sp_out->hc_ms);
@@ -10761,7 +11328,17 @@ struct Q4Engine {
                 p_end(sp_out->moe_s1_ms);
                 p_start();
             } else {
-            if (mlp_xbuf_suppressed && x_mxf4_ready) {
+            const bool use_w17_rte = (w17_rte_fp8() && mlp_xbuf_suppressed && x_mxf4_ready &&
+                commit_direct && !is_tree && tp_size == 1 && M >= 2048 && !(M & 63) &&
+                Q4Plan::TOP_K == 8 && !bmeta_dev && !rpf && !vl1_step_active &&
+                !decode12 && !(routed_decode.enabled() && is_dec && (!commit_direct || M == 1)) &&
+                !(is_dec && (!commit_direct || M == 1)) &&
+                astra::layer_tau<Q4Plan::NUM_LAYERS>(layer) <= 0.0f && wave4.cap[layer] < 0.0f &&
+                ly.w_router_fp8 != nullptr && ly.w_router_row_sc != nullptr);
+            if (use_w17_rte) {
+                w17_rte64_fp8_topk_k<<<M / 64, 256, 0, stream>>>(
+                    x_fp8, ly.w_router_fp8, ly.w_router_row_sc, topk_ids, topk_wts, sh_gate_sig, M);
+            } else if (mlp_xbuf_suppressed && x_mxf4_ready) {
                 if (commit_direct && tp_size==1 && M>=2048 && !(M&63) &&
                     w7flag("Q4_W8_RTR") && (w13_rte_mode()&1)) {
                     w13_rte_gemm_k<272><<<dim3(2,M/64),256,0,stream>>>(
@@ -10964,7 +11541,18 @@ struct Q4Engine {
                 const bool use_fast_par_rt = (!strict18 && !use_fast_sam_rt && M >= 32 && eff_ecap <= 0 && eff_sticky == 0.0f
                     && eff_d_start == 0 && eff_hero_k == 0 && eff_topk == Q4Plan::TOP_K && eff_topp >= 0.99999f
                     && eff_wmin == 0.0f && !is_tree);
-                if (use_fast_sam_rt) {
+                const bool is_b_outer_dec = (batch_ecap_outer > 0) &&
+                    (layer < batch_ecap_outer || layer >= Q4Plan::NUM_LAYERS - batch_ecap_outer);
+                const int eff_becap_dec = (bmeta_dev && batch_B >= 2 && moe_ecap == 0 && batch_ecap >= 8 && batch_ecap < 256 && !is_b_outer_dec) ? batch_ecap : 0;
+                if (eff_becap_dec > 0) {
+                    moe_batch_ecap_mass_k<<<M, 32, 0, stream>>>(router_out, sh_gate_sig, d_batch_exp_mass, M);
+                    moe_batch_ecap_select_k<<<1, 256, 0, stream>>>(d_batch_exp_mass, d_batch_exp_keep, eff_becap_dec);
+                    moe_router_topk_warp_masked_k<<<M, 32, 0, stream>>>(router_out, d_batch_exp_keep, topk_ids, topk_wts, M, Q4Plan::TOP_K);
+                    moe_build_buckets_dyn_k<<<1, 256, 0, stream>>>(
+                        topk_ids, topk_wts, moe_active_exps, moe_active_offs, moe_num_active,
+                        moe_exp_counts, moe_exp_toks, moe_exp_slots, moe_exp_wts, M);
+                    eff_ecap = eff_becap_dec;
+                } else if (use_fast_sam_rt) {
                     // Engine V5.4 Multi-CTA Parallel SAM Router (48-SM parallel, -3.6 ms/step @ M=160, 100% bit-exact!)
                     router_zeroed_amax = true;
                     moe_sam_route_pass1_k<<<M, 32, 0, stream>>>(
@@ -11068,7 +11656,9 @@ struct Q4Engine {
                     const int s_pf_moe_kmin = tau_counts ? 2 : w8_prefill_kmin(getenv("Q4_PF_MOE_KMIN"));
                     static const int s_pf_moe_eq4 = []() { const char* e = getenv("Q4_PF_MOE_EQ4"); return e ? (atoi(e) != 0) : 1; }();
                     const bool pf_wmin_on = (commit_direct && M >= 2048 && s_pf_moe_min_w > 0.0f);
-                    if (commit_direct && !is_tree && M>=2048 && tp_size==1 && Q4Plan::TOP_K==8 &&
+                    if (use_w17_rte) {
+                        // Fused in w17_rte64_fp8_topk_k above!
+                    } else if (commit_direct && !is_tree && M>=2048 && tp_size==1 && Q4Plan::TOP_K==8 &&
                         !pf_wmin_on && wave4.cap[layer]<0.f && (w13_rte_mode()&2)) {
                         w13_rte_topk_k<<<(M+7)/8,256,0,stream>>>(router_out,topk_ids,topk_wts,sh_gate_sig,M);
                     } else moe_router_topk_warp_k<<<(M + 7) / 8, 256, 0, stream>>>(router_out, topk_ids, topk_wts, sh_gate_sig, M, Q4Plan::TOP_K, 1.0f,
@@ -11813,6 +12403,10 @@ struct Q4Engine {
                 const int auto_mxf4_tile_s2 = (M <= 2048) ? 64 : ((M >= 12288) ? 640 : ((M >= 6144) ? 320 : 160));
                 const int s_mxf4_pf_tile_s2 = (eff_mxf4_tile_s2_env > 0) ? eff_mxf4_tile_s2_env : auto_mxf4_tile_s2;
                 const bool do_async_pf_sh_s2 = (s_async_pf_sh_s2 > 0 && !sp_out);
+                if (can_s2_f16_layer && !do_async_pf_sh_s2 && !pf_nvfp4_sh && !compact13 && !defer_gate20 && w12_s2_stages && !ordered_pf) {
+                    moe_y_f16_scale = (s2_f16_mode == 2) ? 1.0f : ((s2_f16_mode == 3) ? 0.5f : 0.25f);
+                    moe_y_f16_inv   = (s2_f16_mode == 2) ? 1.0f : ((s2_f16_mode == 3) ? 2.0f : 4.0f);
+                }
                 if (do_async_pf_sh_s2) {
                     ENG_CUDA_CHECK(cudaEventRecord(ev_moe_join, aux_stream));
                     ENG_CUDA_CHECK(cudaStreamWaitEvent(stream, ev_moe_join, 0));
@@ -11844,11 +12438,26 @@ struct Q4Engine {
                 if (defer_gate20 && !w12_s2_stages)
                     throw std::logic_error("Deferred shared gate requires striped PF128");
                 if (ordered_pf && w10_hist_valid && w12_s2_stages && pf_order==2 && !compact13) {
-                    pf18_pairs<1>(moe_inter_mxf4_q,moe_inter_mxf4_s,ly.moe_w2_q4,ly.moe_w2_s4,
-                        ly.moe_w2_ws2,reinterpret_cast<int*>(moe_inter_amax),moe_exp_counts,
-                        moe_exp_toks,moe_exp_slots,moe_exp_wts,moe_slot_out,M,
-                        y_buf,stream,M>=8192,18*1024,M>=8192 ? 1 : 0,
-                        defer_gate20 ? sh_gate_sig : nullptr);
+                    const int s2_f32 = w17_s2_f32();
+                    if (s2_f32 == 1 && M >= 4096 && M <= 8192) {
+                        pf18_f32_pairs<1>(moe_inter_mxf4_q,moe_inter_mxf4_s,ly.moe_w2_q4,ly.moe_w2_s4,
+                            ly.moe_w2_ws2,reinterpret_cast<int*>(moe_inter_amax),moe_exp_counts,
+                            moe_exp_toks,moe_exp_wts,reinterpret_cast<float*>(moe_slot_out),M,
+                            y_buf,stream,18*1024,1,defer_gate20 ? sh_gate_sig : nullptr);
+                    } else if (s2_f32 == 2 && M >= 4096 && M <= 8192) {
+                        pf18_f32_pairs<2>(moe_inter_mxf4_q,moe_inter_mxf4_s,ly.moe_w2_q4,ly.moe_w2_s4,
+                            ly.moe_w2_ws2,reinterpret_cast<int*>(moe_inter_amax),moe_exp_counts,
+                            moe_exp_toks,moe_exp_wts,reinterpret_cast<float*>(moe_slot_out),M,
+                            y_buf,stream,16*1024,1,defer_gate20 ? sh_gate_sig : nullptr);
+                    } else {
+                        const bool pf18_opt = w17_pf18_opt();
+                        pf18_pairs<1>(moe_inter_mxf4_q,moe_inter_mxf4_s,ly.moe_w2_q4,ly.moe_w2_s4,
+                            ly.moe_w2_ws2,reinterpret_cast<int*>(moe_inter_amax),moe_exp_counts,
+                            moe_exp_toks,moe_exp_slots,moe_exp_wts,moe_slot_out,M,
+                            y_buf,stream,pf18_opt ? false : (M>=8192),pf18_opt ? (14*1024) : (18*1024),
+                            pf18_opt ? 0 : (M>=8192 ? 1 : 0),
+                            defer_gate20 ? sh_gate_sig : nullptr);
+                    }
                 } else if (ordered_pf && w10_hist_valid && w12_s2_stages && !compact13) {
                     rc17_s2_striped(moe_inter_mxf4_q,moe_inter_mxf4_s,ly.moe_w2_q4,ly.moe_w2_s4,
                         ly.moe_w2_ws2,reinterpret_cast<int*>(moe_inter_amax),moe_exp_counts,
@@ -11874,7 +12483,7 @@ struct Q4Engine {
                     w12_s2_launch(moe_inter_mxf4_q,moe_inter_mxf4_s,ly.moe_w2_q4,ly.moe_w2_s4,
                         ly.moe_w2_ws2,reinterpret_cast<int*>(moe_inter_amax),moe_exp_counts,
                         moe_exp_toks,moe_exp_wts,y_buf,M,w12_s2_stages==4,stream,
-                        getenv("Q4_W14_STRIPE") ? atoi(getenv("Q4_W14_STRIPE")) : 0);
+                        getenv("Q4_W14_STRIPE") ? atoi(getenv("Q4_W14_STRIPE")) : 0, moe_y_f16_scale);
                 } else if (s_mxf4_persist_s2 > 0) {
                     static bool s_pers2_carve = false;
                     if (!s_pers2_carve) {
@@ -12593,15 +13202,37 @@ struct Q4Engine {
                         const bool n_want_nvfp4 = (s_prune_hc_act > 0 && commit_direct && M >= nvfp4_prefill_min_m())
                             ? n_pf_nvfp4_qkv : true;
                         const bool n_base_need_xfp8 = ((use_fp8 || n_fp8_in) && !n_qtip_in);
-                        const bool n_ba_fp8_on_nvfp4 = (w7flag("Q4_W8_BA_FP8") && !nly.is_full_attn &&
+                        const bool n_want_w17 = ((w17_qkv_mode() & 1) != 0) && n_pf_nvfp4_qkv &&
+                            (nly.is_full_attn ? (nly.attn_w_qkv_w17 != nullptr) : (nly.gdn_w_qkvz_w17 != nullptr));
+                        const bool n_w17_xnvf4_aux = n_want_w17 && ((w17_qkv_mode() & 8) != 0) &&
+                            commit_direct && tp_size == 1 && !rpf && !bmeta_dev && !is_tree && !do_debug_dump &&
+                            !n_qtip_in && (M & 127) == 0 && M >= nvfp4_prefill_min_m() && M > ENG_MAX_TREE_M &&
+                            M <= runtime_mp_cap && hc_prepack_qkv_enabled() && hc_emit_nvfp4_enabled() &&
+                            nvfp4_prefill_enabled() && nvfp4_act_q != nullptr && nvfp4_act_s != nullptr &&
+                            (nly.is_full_attn
+                                ? (d.attn_qkv_dim == 9216 && nly.qsa_w_qk != nullptr)
+                                : (d.gdn_qkvz_dim == 12288 && d.gdn_ba_stride == 64 && nly.gdn_w_ba != nullptr));
+                        const bool n_qsa_fp8_on_nvfp4 = (!n_w17_xnvf4_aux && nly.is_full_attn && w17_qsa_qk_fp8() &&
+                                                         nly.qsa_w_qk_fp8 != nullptr && (s_prune_xbuf_nxt & 2) != 0 &&
+                                                         n_pf_nvfp4_qkv && hc_prepack_qkv_enabled() && hc_emit_nvfp4_enabled() &&
+                                                         nvfp4_prefill_enabled() && nvfp4_act_q != nullptr && nvfp4_act_s != nullptr &&
+                                                         commit_direct && M >= nvfp4_prefill_min_m() && M > ENG_MAX_TREE_M);
+                        const bool n_ba_fp8_on_nvfp4 = n_qsa_fp8_on_nvfp4 || (!n_w17_xnvf4_aux && w7flag("Q4_W8_BA_FP8") && !nly.is_full_attn &&
                                                         (s_prune_xbuf_nxt & 2) != 0 && n_pf_nvfp4_qkv &&
                                                         hc_prepack_qkv_enabled() && hc_emit_nvfp4_enabled() &&
                                                         nvfp4_prefill_enabled() && nvfp4_act_q != nullptr && nvfp4_act_s != nullptr &&
                                                         M >= nvfp4_prefill_min_m() && M > ENG_MAX_TREE_M);
                         const bool n_need_xfp8_final = (n_base_need_xfp8 && (!n_pf_nvfp4_qkv || n_ba_fp8_on_nvfp4));
-                        const bool n_suppress_xbuf = ((s_prune_xbuf_nxt & 2) != 0 && !nly.is_full_attn &&
+                        const bool n_suppress_xbuf = n_w17_xnvf4_aux || ((s_prune_xbuf_nxt & 2) != 0 &&
+                                                      (!nly.is_full_attn || n_qsa_fp8_on_nvfp4) &&
                                                       n_need_xfp8_final && !n_qtip_in &&
+                                                      (!n_want_w17 || (M & 127) == 0) &&
                                                       M >= nvfp4_prefill_min_m() && M > ENG_MAX_TREE_M);
+                        const bool src_i6_c2 = h_pf_i6_live;
+                        const bool dst_i6_c2 = pf_c2_dst && ((w17_h6_mode() & 1) != 0) && !(dst4 && pf_c2_dst) &&
+                                               h_pf_use_fp8 && h_pf_mode == 5 && M <= runtime_mp_cap &&
+                                               hc_u4_planes.count(&nly.attn_hc) > 0;
+                        const bool disc_y_c2 = ((w17_h6_mode() & 2) != 0) && hc_u4_planes.count(&nly.attn_hc) > 0;
                         enqueue_combine_and_hc_l2_pf(
                             nly.attn_hc, M, n_tap_idx, capture_taps,
                             n_need_xfp8_final, n_qtip_in,
@@ -12612,7 +13243,10 @@ struct Q4Engine {
                             sp_out ? &sp_out->hc_wup_ms : nullptr,
                             !n_suppress_xbuf, dst4, dst4 && pf_c2_dst,
                             commit_direct && !is_tree && !bmeta_dev && !rpf && batch_B==1 && T_loop==1 && !do_debug_dump,
-                            false, rpf != nullptr);
+                            false, rpf != nullptr, n_want_w17,
+                            0, -1, false, disc_y_c2, src_i6_c2, dst_i6_c2, moe_y_f16_inv);
+                        moe_y_f16_inv = 0.0f;
+                        h_pf_i6_live = dst_i6_c2;
                         next_hc_mixed = true;
                         next_xfp8_suppressed = (n_base_need_xfp8 && n_pf_nvfp4_qkv && !n_ba_fp8_on_nvfp4);
                         next_xbuf_suppressed = (n_suppress_xbuf && (!n_pf_nvfp4_qkv || x_nvfp4_ready));
@@ -12624,7 +13258,10 @@ struct Q4Engine {
                                                  s_prune_hc_fin <= 0, false,
                                                  sp_out ? &sp_out->hc_comb_ms : nullptr,
                                                  sp_out ? &sp_out->hc_wdown_ms : nullptr,
-                                                 sp_out ? &sp_out->hc_wup_ms : nullptr);
+                                                 sp_out ? &sp_out->hc_wup_ms : nullptr,
+                                                 true, false, false, false, false, false, false,
+                                                 0, -1, false, false, h_pf_i6_live, false);
+                    h_pf_i6_live = false;
                     next_hc_mixed = true;
                 }
             }
@@ -12655,6 +13292,8 @@ struct Q4Engine {
                 }
             }
             if (!next_hc_mixed) {
+                if (moe_y_f16_inv > 0.0f) throw std::logic_error("unconsumed W17_S2_F16 moe y_buf");
+                if (h_pf_i6_live) throw std::logic_error("unhandled W17 H6 reader at attn_hc/final_hc");
                 if (pf_c2_final && pf_single_x_mode && !need_final_hn_bf16 && !pf_c2_src &&
                     !(async_nvfp4_shared || async_qtip_sh_full || async_fp8_shared)) {
                     // Only row M - 1 of h_buf will ever be consumed by enqueue_last_row_final_hc!
@@ -13305,7 +13944,7 @@ struct Q4Engine {
         const SessionTageSlot* tage_ptr = (allow_tage && slot_id == 0 && enable_session_tage && d_tage_tbl && session_tage_scale > 0.0f) ? d_tage_tbl : nullptr;
 
         if (drafter.is_dspark16) {
-            const int V_sub  = (vsub_cap >= 32768 && vsub_cap < drafter.draft_vocab_size && temperature <= 0.0f)
+            const int V_sub  = (vsub_cap >= 16384 && vsub_cap < drafter.draft_vocab_size && (vsub_cap % 256) == 0 && temperature <= 0.0f)
                              ? vsub_cap
                              : drafter.draft_vocab_size;  // 32768 (or 98304 w/ dynamic BPE prose extension!)
             const int V_mk   = drafter.markov_vocab_size; // 32768 trained INT8 Markov rows
@@ -13338,11 +13977,11 @@ struct Q4Engine {
             // when M is small, so keep its K reduction for every suffix.
             const bool w9_condition = w9_chain2 && ubtree_m >= 16 && drafter.layer_causal[0];
             if (d_w9_slots && (w9_draft_fast || w9_condition) &&
-                bs == 24 && V_sub >= 32768 && V_sub <= 131072 && V_sub % 256 == 0 &&
+                bs == 24 && V_sub >= 16384 && V_sub <= 131072 && V_sub % 256 == 0 &&
                 (tree_kind == 1 || tree_kind == 2) && ubtree_m >= 8 && ubtree_m <= 32 &&
                 slot_id == 0 && !dr_tok_ptr && !dr_pos_ptr && !hm_ptr && !w4_run &&
                 !cascade_from && !do_2pass && !chain_k1 && temperature <= 0.f) {
-                if (span17.state && (!w15_pc || V_sub!=98304 || K_depth!=23))
+                if (span17.state && (!w15_pc || V_sub < 16384 || V_sub > 98304 || K_depth!=23))
                     throw std::invalid_argument("Spancast requires v20's complete 23 prediction slots");
                 const int depth = span17.state ? w22_depth : std::min(K_depth, ubtree_m - 1);
                 if (w8c::env("Q4_W9_PROFILE_GREEDY") == 1) {
@@ -14127,7 +14766,7 @@ struct Q4Engine {
         int chain_k1 = 0, bool head_only = false
     ) {
         const int eff_2p = (step_2pass >= 0) ? step_2pass : dspark_2pass;
-        const int eff_vsub = (vsub_cap >= 32768 && vsub_cap < drafter.draft_vocab_size && temperature <= 0.0f) ? vsub_cap : drafter.draft_vocab_size;
+        const int eff_vsub = (vsub_cap >= 16384 && vsub_cap < drafter.draft_vocab_size && (vsub_cap % 256) == 0 && temperature <= 0.0f) ? vsub_cap : drafter.draft_vocab_size;
         w4_active_head = (active_dspark_slot>=0 && active_dspark_slot<6)
             ? (eff_vsub==32768 ? w4[active_dspark_slot].h32 : (eff_vsub==98304 ? w4[active_dspark_slot].h98 : nullptr))
             : nullptr;
@@ -14155,7 +14794,7 @@ struct Q4Engine {
                             ^ (w7_chain_active_ ? 0x9E3779B97F4A7C15ull : 0ull)) & 0xFFFFFFFFFull;
         // WT-29: specialist slot & effective V_sub own distinct weight/grid parameters in the captured graph.
         h36 ^= (static_cast<uint64_t>(active_dspark_slot & 0xF) * 0xD1B54A32D192ED03ull) & 0xFFFFFFFFFull;
-        h36 ^= (static_cast<uint64_t>((eff_vsub >> 14) & 0x3F) * 0x94D049BB133111EBull) & 0xFFFFFFFFFull;
+        h36 ^= (static_cast<uint64_t>((eff_vsub >> 8) & 0xFFF) * 0x94D049BB133111EBull) & 0xFFFFFFFFFull;
         uint64_t key = (static_cast<uint64_t>(eff_2p > 0 ? 1 : 0) << 63)
                      | (static_cast<uint64_t>(slot_id & 0x7F) << 56)
                      | (static_cast<uint64_t>(use_batch_ptrs ? 1 : 0) << 55)
@@ -14650,7 +15289,9 @@ struct Q4Engine {
 
         if (drafter.is_dspark16 && drafter.lm32k_fp8 != nullptr) {
             // Ultra-Fast Zero-Loop Batched ALDRISE Q4-DSpark-16 + WideEngram-56 + 8x L2-Broadcast INT8 DP4A Markov!
-            const int V_sub = drafter.markov_vocab_size;
+            static const int s_batch_vsub = []() { const char* e = getenv("Q4_BATCH_DSPARK_VSUB"); return e ? atoi(e) : 0; }();
+            const int V_sub = (s_batch_vsub >= 16384 && s_batch_vsub < drafter.markov_vocab_size && (s_batch_vsub % 256) == 0)
+                            ? s_batch_vsub : drafter.markov_vocab_size;
             const int ntiles = (V_sub + 255) / 256;
             const float temp0 = temps[0];
             const float inv_t = (temp0 > 0.0f) ? (1.0f / temp0) : 1.0f;
@@ -18231,6 +18872,8 @@ struct Q4Engine {
             sl.sam_fail = 0;
             sl.sam_cooldown = 0;
             sl.zipf_cool = 0;
+            sl.w16_ready = false;
+            sl.w18_prepared_slot = -1;
             if (sl.prompt_ids.empty() || static_cast<int>(sl.prompt_ids.size()) >= max_ctx || sl.max_tokens <= 0) {
                 sl.finished = true;
                 continue;
@@ -20845,8 +21488,10 @@ struct Q4Engine {
         if (qsa_valid_end) cudaFree(qsa_valid_end);
         vmm_kv.destroy();
         for (auto& kv : nvfp4_w_cache) {
-            if (kv.second.q) cudaFree(kv.second.q);
-            if (kv.second.s) cudaFree(kv.second.s);
+            if (kv.second.owned) {
+                if (kv.second.q) cudaFree(kv.second.q);
+                if (kv.second.s) cudaFree(kv.second.s);
+            }
         }
         nvfp4_w_cache.clear();
         if (nvfp4_act_q) { cudaFree(nvfp4_act_q); nvfp4_act_q = nullptr; }
@@ -21635,7 +22280,12 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path, 
             // before the generated turn, which a follow-up needs when its re-rendered history
             // differs from the generated tokens. The duplicate check in archive_active_prefix()
             // stops a later call from adding the same conversation twice.
-            if (!sl.utility_no_clobber && !sctx[s].disconnected && sl.pos >= Q4PrefixCache::ARCHIVE_MIN_POS) {
+            // Only archive synchronously on finish when another batch slot is active (so single-stream
+            // immediate warm replays hit the live GPU slot in ~5 ms instead of blocking 60-390 ms on D2H!).
+            static const int s_eager_fin_arch = []() { const char* e = getenv("Q4_EAGER_FINISH_ARCHIVE"); return e ? atoi(e) : 0; }();
+            int n_other_busy = 0;
+            for (int oj = 0; oj < eng.max_batch; ++oj) if (oj != s && slots[oj].active) ++n_other_busy;
+            if ((n_other_busy > 0 || s_eager_fin_arch > 0) && !sl.utility_no_clobber && !sctx[s].disconnected && sl.pos >= Q4PrefixCache::ARCHIVE_MIN_POS) {
                 eng.archive_active_prefix();
             }
         } else if (!evicted && !sl.utility_no_clobber && eng.prefix_cache.enabled && eng.debug_dump_dir.empty() &&
@@ -22016,7 +22666,7 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path, 
             sl.vis_embeds_bf16 = std::move(req_vis_embeds);
 
             const int P_cur = static_cast<int>(sl.prompt_ids.size());
-            const bool can_coalesce_short = (eng.tp_size == 1 && !eng.fixed_tree_ipc() && s_ragged_short_pf > 0 && eng.max_batch > 1 &&
+            const bool can_coalesce_short = (eng.tp_size == 1 && s_ragged_short_pf > 0 && eng.max_batch > 1 &&
                                              !sl.want_prompt_logprobs && !sl.want_first_logprobs && !sl.has_vision && P_cur <= 1024 &&
                                              P_cur <= eng.batch_prefill_limit());
             if (can_coalesce_short) {
@@ -22778,6 +23428,16 @@ int main(int argc, char** argv) {
             eng.sam_clear      = reinterpret_cast<fn_sam_clear_t>(dlsym(eng.sam_dl, "dual_sam_clear"));
             eng.sam_divergence = reinterpret_cast<fn_sam_divergence_t>(dlsym(eng.sam_dl, "dual_sam_last_divergence"));
             eng.sam_decide     = reinterpret_cast<fn_sam_decide_t>(dlsym(eng.sam_dl, "dual_sam_decide"));
+            eng.sam_load_vocab = reinterpret_cast<fn_sam_load_vocab_t>(dlsym(eng.sam_dl, "dual_sam_load_vocab"));
+            if (eng.sam_load_vocab && !eng.model_tiktoken_path.empty()) {
+                const char* se = getenv("Q4_SAM_JSON_SHADOW");
+                if (se && atoi(se) > 0) {
+                    if (eng.sam_load_vocab(eng.model_tiktoken_path.c_str()) != 0) {
+                        fprintf(stderr, "[q4_engine] WARNING: failed to load Dual-SAM shadow vocab %s\n",
+                                eng.model_tiktoken_path.c_str());
+                    }
+                }
+            }
             eng.zipf_clear     = reinterpret_cast<fn_zipf_pmi_clear_t>(dlsym(eng.sam_dl, "zipf_pmi_intra_clear"));
             eng.zipf_probe     = reinterpret_cast<fn_zipf_pmi_probe_t>(dlsym(eng.sam_dl, "zipf_pmi_intra_probe"));
             eng.template_sam_load  = reinterpret_cast<fn_template_sam_load_t>(dlsym(eng.sam_dl, "template_sam_load_corpus"));

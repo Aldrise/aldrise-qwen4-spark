@@ -274,6 +274,177 @@ static void parallel_for(int count, int num_threads, Fn&& fn) {
     for (auto& w : workers) w.join();
 }
 
+static inline int pf_nvfp4_direct_bf16_mode() {
+    static const int s = []() {
+        const char* e = std::getenv("Q4_PF_NVFP4_DIRECT_BF16");
+        return e ? std::atoi(e) : 0;
+    }();
+    return s;
+}
+
+static inline int pf_nvfp4_mask_loader() {
+    static const int s = []() {
+        const char* e = std::getenv("Q4_PF_NVFP4_MASK");
+        return e ? std::atoi(e) : 1;
+    }();
+    return s;
+}
+
+static inline int pf_w17_qkv_loader() {
+    static const int s = []() {
+        const char* e = std::getenv("Q4_W17_QKV");
+        return e ? std::atoi(e) : 0;
+    }();
+    return s;
+}
+
+static inline int pf_hc_nvfp4_loader() {
+    static const int s = []() {
+        const char* e = std::getenv("Q4_PF_HC_NVFP4");
+        return e ? std::atoi(e) : 0;
+    }();
+    return s;
+}
+
+static inline size_t lt_nvfp4_sf_offset_host(int row, int col, int padded_cols) {
+    const size_t tile = static_cast<size_t>(row / 128) * (padded_cols / 4) + (col / 4);
+    return tile * 512 + (row % 32) * 16 + ((row % 128) / 32) * 4 + (col % 4);
+}
+
+static inline size_t lt_nvfp4_scale_bytes_host(int rows, int K) {
+    const int padded_rows = (rows + 127) & ~127;
+    const int padded_cols = ((K >> 4) + 3) & ~3;
+    return static_cast<size_t>(padded_rows) * padded_cols;
+}
+
+// W16_PF: Direct-from-BF16 cuBLASLt VEC16_UE4M3 NVFP4 quantizer (zero BF16->FP8->NVFP4 double quant!).
+// mode=1: exact absmax/6.0; mode>=2: 7-point 1D MSE-optimal UE4M3 block scale search per 16-elem group.
+static void quantize_bf16_to_lt_nvfp4_rows_mt(
+    const uint16_t* src_bf16, int rows, int K, int row_off, float row_scale,
+    uint8_t* dst_q, uint8_t* dst_s, int num_threads, int mode) {
+    static constexpr float E2M1_MAG[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    static constexpr float MSE_MULTS[7] = {0.68f, 0.78f, 0.86f, 0.93f, 1.00f, 1.08f, 1.18f};
+    const int ng = K >> 4;
+    const int pc = (ng + 3) & ~3;
+    const size_t q_row_stride = static_cast<size_t>(K >> 1);
+    parallel_for(rows, num_threads, [&](int r) {
+        const int gr = row_off + r;
+        const uint16_t* rp = src_bf16 + static_cast<size_t>(r) * K;
+        uint8_t* qp_row = dst_q + static_cast<size_t>(gr) * q_row_stride;
+        float v[16];
+        for (int g = 0; g < ng; ++g) {
+            float amax = 0.0f;
+            for (int j = 0; j < 16; ++j) {
+                const float x = bf16_to_f32_host(rp[(g << 4) + j]) * row_scale;
+                v[j] = x;
+                amax = std::max(amax, fabsf(x));
+            }
+            const float raw = std::min(std::max(amax * (1.0f / 6.0f), 1e-12f), 448.0f);
+            uint8_t best_sb = f32_to_fp8_e4m3_host(raw);
+            if (mode >= 2 && amax > 1e-12f) {
+                float best_err = 1e30f;
+                uint8_t prev_sb = 255u;
+                for (int m = 0; m < 7; ++m) {
+                    const float cand_raw = std::min(std::max(raw * MSE_MULTS[m], 1e-12f), 448.0f);
+                    const uint8_t sb = f32_to_fp8_e4m3_host(cand_raw);
+                    if (m > 0 && sb == prev_sb) continue;
+                    prev_sb = sb;
+                    const float sf = fp8_e4m3_to_f32_host(sb);
+                    if (sf <= 0.0f) continue;
+                    const float inv = 1.0f / sf;
+                    float err = 0.0f;
+                    for (int j = 0; j < 16; ++j) {
+                        const uint8_t nib = f32_to_fp4_e2m1_nibble(v[j] * inv);
+                        const float mag = E2M1_MAG[nib & 7u];
+                        const float dq = ((nib & 8u) ? -mag : mag) * sf;
+                        const float d = v[j] - dq;
+                        err += d * d;
+                    }
+                    if (err < best_err) {
+                        best_err = err;
+                        best_sb = sb;
+                    }
+                }
+            }
+            dst_s[lt_nvfp4_sf_offset_host(gr, g, pc)] = best_sb;
+            const float sf = fp8_e4m3_to_f32_host(best_sb);
+            const float inv = (sf > 0.0f) ? (1.0f / sf) : 0.0f;
+            uint8_t* qp = qp_row + (g << 3);
+            for (int j = 0; j < 8; ++j) {
+                const uint8_t lo = f32_to_fp4_e2m1_nibble(v[2 * j] * inv);
+                const uint8_t hi = f32_to_fp4_e2m1_nibble(v[2 * j + 1] * inv);
+                qp[j] = static_cast<uint8_t>((hi << 4) | lo);
+            }
+        }
+    });
+}
+
+// W17_PF: Direct-from-BF16 K64Block NVFP4 packer for w17_nvf4_k128_k (exact same 7-pt MSE search!).
+static void quantize_bf16_to_w17_k64_rows_mt(
+    const uint16_t* src_bf16, int rows, int K, int row_off, int total_rows, float row_scale,
+    Q4W17K64Block* dst_blks, int num_threads, int mode) {
+    static constexpr float E2M1_MAG[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    static constexpr float MSE_MULTS[7] = {0.68f, 0.78f, 0.86f, 0.93f, 1.00f, 1.08f, 1.18f};
+    const int n_blks = total_rows >> 5;
+    const int k64_n  = K >> 6;
+    parallel_for(rows, num_threads, [&](int r) {
+        const int gr = row_off + r;
+        const int nb = gr >> 5;
+        const int nl = gr & 31;
+        const uint16_t* rp = src_bf16 + static_cast<size_t>(r) * K;
+        float v[16];
+        for (int k64 = 0; k64 < k64_n; ++k64) {
+            Q4W17K64Block& blk = dst_blks[static_cast<size_t>(k64) * n_blks + nb];
+            uint32_t s4 = 0u;
+            uint8_t* q0 = reinterpret_cast<uint8_t*>(&blk.wq0[nl]);
+            uint8_t* q1 = reinterpret_cast<uint8_t*>(&blk.wq1[nl]);
+            for (int g = 0; g < 4; ++g) {
+                const int k0 = (k64 << 6) + (g << 4);
+                float amax = 0.0f;
+                for (int j = 0; j < 16; ++j) {
+                    const float x = bf16_to_f32_host(rp[k0 + j]) * row_scale;
+                    v[j] = x;
+                    amax = std::max(amax, fabsf(x));
+                }
+                const float raw = std::min(std::max(amax * (1.0f / 6.0f), 1e-12f), 448.0f);
+                uint8_t best_sb = f32_to_fp8_e4m3_host(raw);
+                if (mode >= 2 && amax > 1e-12f) {
+                    float best_err = 1e30f;
+                    uint8_t prev_sb = 255u;
+                    for (int m = 0; m < 7; ++m) {
+                        const float cand_raw = std::min(std::max(raw * MSE_MULTS[m], 1e-12f), 448.0f);
+                        const uint8_t sb = f32_to_fp8_e4m3_host(cand_raw);
+                        if (m > 0 && sb == prev_sb) continue;
+                        prev_sb = sb;
+                        const float sf = fp8_e4m3_to_f32_host(sb);
+                        if (sf <= 0.0f) continue;
+                        const float inv = 1.0f / sf;
+                        float err = 0.0f;
+                        for (int j = 0; j < 16; ++j) {
+                            const uint8_t nib = f32_to_fp4_e2m1_nibble(v[j] * inv);
+                            const float mag = E2M1_MAG[nib & 7u];
+                            const float dq = ((nib & 8u) ? -mag : mag) * sf;
+                            const float d = v[j] - dq;
+                            err += d * d;
+                        }
+                        if (err < best_err) { best_err = err; best_sb = sb; }
+                    }
+                }
+                s4 |= static_cast<uint32_t>(best_sb) << (g * 8);
+                const float sf = fp8_e4m3_to_f32_host(best_sb);
+                const float inv = (sf > 0.0f) ? (1.0f / sf) : 0.0f;
+                uint8_t* dst = (g < 2) ? (q0 + (g << 3)) : (q1 + ((g - 2) << 3));
+                for (int j = 0; j < 8; ++j) {
+                    const uint8_t lo = f32_to_fp4_e2m1_nibble(v[2 * j] * inv);
+                    const uint8_t hi = f32_to_fp4_e2m1_nibble(v[2 * j + 1] * inv);
+                    dst[j] = static_cast<uint8_t>((hi << 4) | lo);
+                }
+            }
+            blk.ws[nl] = s4;
+        }
+    });
+}
+
 // ============================================================================
 // Zero-Copy mmap Safetensors Reader
 // ============================================================================
@@ -882,6 +1053,14 @@ static bool load_hyper_conn(
         hc.ws_up   = quantize_bf16_to_fp8_host_mt(up_bf, Q4Plan::HC_HIDDEN, Q4Plan::HC_LOWRANK, f_up.data(), num_threads);
         if (!gpu_alloc_copy(&hc.w_down_fp8, f_dn.data(), f_dn.size(), total_bytes)) return false;
         if (!gpu_alloc_copy(&hc.w_up_fp8,   f_up.data(), f_up.size(), total_bytes)) return false;
+        if (pf_nvfp4_direct_bf16_mode() > 0 && pf_hc_nvfp4_loader() > 0) {
+            std::vector<uint8_t> lt_q(static_cast<size_t>(Q4Plan::HC_LOWRANK) * (Q4Plan::HC_HIDDEN >> 1));
+            std::vector<uint8_t> lt_s(lt_nvfp4_scale_bytes_host(Q4Plan::HC_LOWRANK, Q4Plan::HC_HIDDEN), 0u);
+            quantize_bf16_to_lt_nvfp4_rows_mt(dn_bf, Q4Plan::HC_LOWRANK, Q4Plan::HC_HIDDEN, 0, 1.0f,
+                                              lt_q.data(), lt_s.data(), num_threads, pf_nvfp4_direct_bf16_mode());
+            if (!gpu_alloc_copy(&hc.w_down_lt_q, lt_q.data(), lt_q.size(), total_bytes)) return false;
+            if (!gpu_alloc_copy(&hc.w_down_lt_s, lt_s.data(), lt_s.size(), total_bytes)) return false;
+        }
         if (dmode == DenseMode::NVFP4 && !use_hc_qtip) {
             const size_t dn_n = static_cast<size_t>(Q4Plan::HC_LOWRANK / 32) * (Q4Plan::HC_HIDDEN / 32) * 32;
             const size_t up_n = static_cast<size_t>(Q4Plan::HC_HIDDEN / 32) * (Q4Plan::HC_LOWRANK / 32) * 32;
@@ -927,6 +1106,7 @@ static void free_hc(HyperConnWeights& hc) {
     f(hc.hc_norm_w); f(hc.w_down); f(hc.w_up); f(hc.w_inj);
     f(hc.w_down_fp8); f(hc.w_up_fp8);
     f(hc.w_down_q); f(hc.w_down_s); f(hc.w_up_q); f(hc.w_up_s);
+    f(hc.w_down_lt_q); f(hc.w_down_lt_s);
     f(hc.w_down_qtip_q); f(hc.w_down_qtip_rs); f(hc.w_up_qtip_q); f(hc.w_up_qtip_rs);
     hc.w6_hc = 0; hc.w_down_qtip_bits = 0; hc.w_up_qtip_bits = 0;
 }
@@ -965,7 +1145,7 @@ void TargetModelWeights::free_all() {
     f(ple.ngram_q4); f(ple.ngram_q4_rs); f(ple.d_ngram_lut16);
     ple.table_is_4bit = false;
     f(ple.d_layer_multipliers); f(ple.d_head_vocab_sizes); f(ple.d_head_offsets);
-    f(ple.key_proj); f(ple.value_proj); f(ple.kv_proj_q); f(ple.kv_proj_s); f(ple.kv_proj_fp8);
+    f(ple.key_proj); f(ple.value_proj); f(ple.kv_proj_q); f(ple.kv_proj_s); f(ple.kv_proj_fp8); f(ple.kv_proj_pf_fp8);
     f(ple.norm_key); f(ple.norm_query); f(ple.norm_conv); f(ple.conv_w);
     ple.loaded = false;
 
@@ -987,14 +1167,22 @@ void TargetModelWeights::free_all() {
         f(ly.gdn_w_qkvz_fp8);  f(ly.gdn_w_out_fp8);
         f(ly.gdn_w_qkvz_q);    f(ly.gdn_w_qkvz_s);
         f(ly.gdn_w_out_q);     f(ly.gdn_w_out_s);
-        f(ly.gdn_w_ba); f(ly.gdn_conv_w); f(ly.gdn_neg_A); f(ly.gdn_dt_bias); f(ly.gdn_norm_w);
+        f(ly.gdn_w_qkvz_lt_q); f(ly.gdn_w_qkvz_lt_s);
+        f(ly.gdn_w_out_lt_q);  f(ly.gdn_w_out_lt_s);
+        f(ly.gdn_w_qkvz_w17);
+        f(ly.gdn_w_ba); f(ly.gdn_w_ba_fp8); f(ly.gdn_w_ba_row_sc); f(ly.gdn_conv_w); f(ly.gdn_neg_A); f(ly.gdn_dt_bias); f(ly.gdn_norm_w);
         f(ly.attn_w_qkv_bf16); f(ly.attn_w_o_bf16);
         f(ly.attn_w_qkv_fp8);  f(ly.attn_w_o_fp8);
         f(ly.attn_w_qkv_q);    f(ly.attn_w_qkv_s);
         f(ly.attn_w_o_q);      f(ly.attn_w_o_s);
+        f(ly.attn_w_qkv_lt_q); f(ly.attn_w_qkv_lt_s);
+        f(ly.attn_w_o_lt_q);   f(ly.attn_w_o_lt_s);
+        f(ly.attn_w_qkv_w17);
         f(ly.attn_q_norm_w); f(ly.attn_k_norm_w);
-        f(ly.qsa_w_qk); f(ly.qsa_q_norm_w); f(ly.qsa_k_norm_w);
+        f(ly.qsa_w_qk); f(ly.qsa_w_qk_fp8); f(ly.qsa_q_norm_w); f(ly.qsa_k_norm_w);
         f(ly.w_router_shg);
+        f(ly.w_router_fp8);
+        f(ly.w_router_row_sc);
         f(ly.sh_w13_bf16); f(ly.sh_w2_bf16);
         f(ly.sh_w13_fp8);  f(ly.sh_w2_fp8);
         f(ly.sh_w13_q); f(ly.sh_w13_s); f(ly.sh_w2_q4); f(ly.sh_w2_s4);
@@ -1442,6 +1630,18 @@ bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, 
                 reinterpret_cast<const uint16_t*>(store.data_ptr(*t_vp)),
                 Q4Plan::HIDDEN_SIZE, Q4Plan::PLE_EMBED_DIM, h_fp8.data() + n_k, opts.num_threads);
             if (!gpu_alloc_copy(&ple.kv_proj_fp8, h_fp8.data(), h_fp8.size(), out.total_gpu_bytes)) return false;
+        } else if (opts.dense_mode == DenseMode::FP8) {
+            // W17_PF: Prefill-only FP8 PLE projection when --dense-qtip is active (leaves decode untouched!)
+            const size_t n_k = static_cast<size_t>(Q4Plan::HC_HIDDEN) * Q4Plan::PLE_EMBED_DIM;
+            const size_t n_v = static_cast<size_t>(Q4Plan::HIDDEN_SIZE) * Q4Plan::PLE_EMBED_DIM;
+            std::vector<uint8_t> h_fp8(n_k + n_v);
+            ple.kv_proj_pf_fp8_ws[0] = quantize_bf16_to_fp8_host_mt(
+                reinterpret_cast<const uint16_t*>(store.data_ptr(*t_kp)),
+                Q4Plan::HC_HIDDEN, Q4Plan::PLE_EMBED_DIM, h_fp8.data(), opts.num_threads);
+            ple.kv_proj_pf_fp8_ws[1] = quantize_bf16_to_fp8_host_mt(
+                reinterpret_cast<const uint16_t*>(store.data_ptr(*t_vp)),
+                Q4Plan::HIDDEN_SIZE, Q4Plan::PLE_EMBED_DIM, h_fp8.data() + n_k, opts.num_threads);
+            if (!gpu_alloc_copy(&ple.kv_proj_pf_fp8, h_fp8.data(), h_fp8.size(), out.total_gpu_bytes)) return false;
         }
         if (opts.dense_mode != DenseMode::BF16 || !opts.dense_qtip_path.empty()) {
             // Stage 3A: Fused NVFP4 [10240, 2048] (key_proj[8192] || value_proj[2048], 11.8 MB vs 42 MB BF16 -> -0.16 ms/step!)
@@ -1788,6 +1988,38 @@ bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, 
                 quantize_bf16_to_fp8_with_scale_mt(h_out_loc.data(), 2048, d.gdn_z_dim, ly.gdn_ws_out, fout.data(), opts.num_threads);
                 if (!gpu_alloc_copy(&ly.gdn_w_qkvz_fp8, fqkvz.data(), fqkvz.size(), out.total_gpu_bytes)) return false;
                 if (!gpu_alloc_copy(&ly.gdn_w_out_fp8,  fout.data(),  fout.size(),  out.total_gpu_bytes)) return false;
+                if (pf_nvfp4_direct_bf16_mode() > 0 || pf_w17_qkv_loader() > 0) {
+                    const int dmode_lt = std::max(1, pf_nvfp4_direct_bf16_mode());
+                    const int pmask = pf_nvfp4_mask_loader();
+                    const int w17m = pf_w17_qkv_loader();
+                    const float z_ratio = (ly.gdn_ws_z > 0.0f) ? (ly.gdn_ws_qkv / ly.gdn_ws_z) : 1.0f;
+                    if ((pmask & 1) && w17m > 0 && (d.gdn_qkvz_dim & 127) == 0) {
+                        std::vector<Q4W17K64Block> w17_qkvz(static_cast<size_t>(2048 >> 6) * (d.gdn_qkvz_dim >> 5));
+                        std::memset(w17_qkvz.data(), 0, w17_qkvz.size() * sizeof(Q4W17K64Block));
+                        quantize_bf16_to_w17_k64_rows_mt(sqkv_loc, d.gdn_qkv_dim, 2048, 0, d.gdn_qkvz_dim, 1.0f,
+                                                         w17_qkvz.data(), opts.num_threads, dmode_lt);
+                        quantize_bf16_to_w17_k64_rows_mt(sz_loc, d.gdn_z_dim, 2048, d.gdn_qkv_dim, d.gdn_qkvz_dim, z_ratio,
+                                                         w17_qkvz.data(), opts.num_threads, dmode_lt);
+                        if (!gpu_alloc_copy(&ly.gdn_w_qkvz_w17, w17_qkvz.data(), w17_qkvz.size(), out.total_gpu_bytes)) return false;
+                    } else if ((pmask & 1) && pf_nvfp4_direct_bf16_mode() > 0) {
+                        std::vector<uint8_t> lt_qkvz_q(static_cast<size_t>(d.gdn_qkvz_dim) * 1024);
+                        std::vector<uint8_t> lt_qkvz_s(lt_nvfp4_scale_bytes_host(d.gdn_qkvz_dim, 2048), 0u);
+                        quantize_bf16_to_lt_nvfp4_rows_mt(sqkv_loc, d.gdn_qkv_dim, 2048, 0, 1.0f,
+                                                          lt_qkvz_q.data(), lt_qkvz_s.data(), opts.num_threads, dmode_lt);
+                        quantize_bf16_to_lt_nvfp4_rows_mt(sz_loc, d.gdn_z_dim, 2048, d.gdn_qkv_dim, z_ratio,
+                                                          lt_qkvz_q.data(), lt_qkvz_s.data(), opts.num_threads, dmode_lt);
+                        if (!gpu_alloc_copy(&ly.gdn_w_qkvz_lt_q, lt_qkvz_q.data(), lt_qkvz_q.size(), out.total_gpu_bytes)) return false;
+                        if (!gpu_alloc_copy(&ly.gdn_w_qkvz_lt_s, lt_qkvz_s.data(), lt_qkvz_s.size(), out.total_gpu_bytes)) return false;
+                    }
+                    if ((pmask & 2) && pf_nvfp4_direct_bf16_mode() > 0) {
+                        std::vector<uint8_t> lt_out_q(2048ull * (d.gdn_z_dim >> 1));
+                        std::vector<uint8_t> lt_out_s(lt_nvfp4_scale_bytes_host(2048, d.gdn_z_dim), 0u);
+                        quantize_bf16_to_lt_nvfp4_rows_mt(h_out_loc.data(), 2048, d.gdn_z_dim, 0, 1.0f,
+                                                          lt_out_q.data(), lt_out_s.data(), opts.num_threads, dmode_lt);
+                        if (!gpu_alloc_copy(&ly.gdn_w_out_lt_q, lt_out_q.data(), lt_out_q.size(), out.total_gpu_bytes)) return false;
+                        if (!gpu_alloc_copy(&ly.gdn_w_out_lt_s, lt_out_s.data(), lt_out_s.size(), out.total_gpu_bytes)) return false;
+                    }
+                }
                 if (opts.dense_mode == DenseMode::NVFP4 && !use_dense_qtip) {
                     const size_t qkvz_n = static_cast<size_t>(d.gdn_qkvz_dim / 32) * 64 * 32;
                     const size_t out_n  = static_cast<size_t>(64) * (d.gdn_z_dim / 32) * 32;
@@ -1905,6 +2137,21 @@ bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, 
             memcpy(h_ba.data(),                                     sb_ptr + static_cast<size_t>(d.gdn_hv_off) * 2048, static_cast<size_t>(d.gdn_hv) * 2048 * 2);
             memcpy(h_ba.data() + static_cast<size_t>(d.gdn_hv) * 2048, sa_ptr + static_cast<size_t>(d.gdn_hv_off) * 2048, static_cast<size_t>(d.gdn_hv) * 2048 * 2);
             if (!gpu_alloc_copy(&ly.gdn_w_ba, h_ba.data(), h_ba.size(), out.total_gpu_bytes)) return false;
+            if (d.gdn_ba_stride == 64) {
+                std::vector<uint8_t> h_ba_fp8(64ull * 2048, 0);
+                std::vector<float>   h_ba_sc(64, 0.0f);
+                for (int r = 0; r < 64; ++r) {
+                    const uint16_t* rp = h_ba.data() + static_cast<size_t>(r) * 2048;
+                    float am = 0.0f;
+                    for (int k = 0; k < 2048; ++k) am = std::max(am, fabsf(bf16_to_f32_host(rp[k])));
+                    const float inv = (am > 0.0f) ? (448.0f / am) : 0.0f;
+                    h_ba_sc[r] = (am > 0.0f) ? (am * (1.0f / 448.0f)) : 0.0f;
+                    uint8_t* dp = h_ba_fp8.data() + static_cast<size_t>(r) * 2048;
+                    for (int k = 0; k < 2048; ++k) dp[k] = f32_to_fp8_e4m3_host(bf16_to_f32_host(rp[k]) * inv);
+                }
+                if (!gpu_alloc_copy(&ly.gdn_w_ba_fp8, h_ba_fp8.data(), h_ba_fp8.size(), out.total_gpu_bytes)) return false;
+                if (!gpu_alloc_copy(&ly.gdn_w_ba_row_sc, h_ba_sc.data(), h_ba_sc.size(), out.total_gpu_bytes)) return false;
+            }
 
             const uint16_t* scw = reinterpret_cast<const uint16_t*>(store.data_ptr(*t_cw));
             std::vector<uint16_t> h_cw(4ull * d.gdn_qkv_dim);
@@ -1980,6 +2227,43 @@ bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, 
                 quantize_bf16_to_fp8_with_scale_mt(h_o_loc.data(), 2048, d.attn_o_in_dim, ly.attn_ws_o, fo.data(), opts.num_threads);
                 if (!gpu_alloc_copy(&ly.attn_w_qkv_fp8, fqkv.data(), fqkv.size(), out.total_gpu_bytes)) return false;
                 if (!gpu_alloc_copy(&ly.attn_w_o_fp8,   fo.data(),   fo.size(),   out.total_gpu_bytes)) return false;
+                if (pf_nvfp4_direct_bf16_mode() > 0 || pf_w17_qkv_loader() > 0) {
+                    const int dmode_lt = std::max(1, pf_nvfp4_direct_bf16_mode());
+                    const int pmask = pf_nvfp4_mask_loader();
+                    const int w17m = pf_w17_qkv_loader();
+                    const float k_ratio = (ly.attn_ws_k > 0.0f) ? (ly.attn_ws_q / ly.attn_ws_k) : 1.0f;
+                    const float v_ratio = (ly.attn_ws_v > 0.0f) ? (ly.attn_ws_q / ly.attn_ws_v) : 1.0f;
+                    if ((pmask & 4) && w17m > 0 && (tot_qkv & 127) == 0) {
+                        std::vector<Q4W17K64Block> w17_qkv(static_cast<size_t>(2048 >> 6) * (tot_qkv >> 5));
+                        std::memset(w17_qkv.data(), 0, w17_qkv.size() * sizeof(Q4W17K64Block));
+                        quantize_bf16_to_w17_k64_rows_mt(sq_loc, d.attn_qgate_dim, 2048, 0, tot_qkv, 1.0f,
+                                                         w17_qkv.data(), opts.num_threads, dmode_lt);
+                        quantize_bf16_to_w17_k64_rows_mt(sk_loc, d.attn_kv_dim, 2048, d.attn_qgate_dim, tot_qkv, k_ratio,
+                                                         w17_qkv.data(), opts.num_threads, dmode_lt);
+                        quantize_bf16_to_w17_k64_rows_mt(sv_loc, d.attn_kv_dim, 2048, d.attn_qgate_dim + d.attn_kv_dim, tot_qkv, v_ratio,
+                                                         w17_qkv.data(), opts.num_threads, dmode_lt);
+                        if (!gpu_alloc_copy(&ly.attn_w_qkv_w17, w17_qkv.data(), w17_qkv.size(), out.total_gpu_bytes)) return false;
+                    } else if ((pmask & 4) && pf_nvfp4_direct_bf16_mode() > 0) {
+                        std::vector<uint8_t> lt_qkv_q(static_cast<size_t>(tot_qkv) * 1024);
+                        std::vector<uint8_t> lt_qkv_s(lt_nvfp4_scale_bytes_host(tot_qkv, 2048), 0u);
+                        quantize_bf16_to_lt_nvfp4_rows_mt(sq_loc, d.attn_qgate_dim, 2048, 0, 1.0f,
+                                                          lt_qkv_q.data(), lt_qkv_s.data(), opts.num_threads, dmode_lt);
+                        quantize_bf16_to_lt_nvfp4_rows_mt(sk_loc, d.attn_kv_dim, 2048, d.attn_qgate_dim, k_ratio,
+                                                          lt_qkv_q.data(), lt_qkv_s.data(), opts.num_threads, dmode_lt);
+                        quantize_bf16_to_lt_nvfp4_rows_mt(sv_loc, d.attn_kv_dim, 2048, d.attn_qgate_dim + d.attn_kv_dim, v_ratio,
+                                                          lt_qkv_q.data(), lt_qkv_s.data(), opts.num_threads, dmode_lt);
+                        if (!gpu_alloc_copy(&ly.attn_w_qkv_lt_q, lt_qkv_q.data(), lt_qkv_q.size(), out.total_gpu_bytes)) return false;
+                        if (!gpu_alloc_copy(&ly.attn_w_qkv_lt_s, lt_qkv_s.data(), lt_qkv_s.size(), out.total_gpu_bytes)) return false;
+                    }
+                    if ((pmask & 8) && pf_nvfp4_direct_bf16_mode() > 0) {
+                        std::vector<uint8_t> lt_o_q(2048ull * (d.attn_o_in_dim >> 1));
+                        std::vector<uint8_t> lt_o_s(lt_nvfp4_scale_bytes_host(2048, d.attn_o_in_dim), 0u);
+                        quantize_bf16_to_lt_nvfp4_rows_mt(h_o_loc.data(), 2048, d.attn_o_in_dim, 0, 1.0f,
+                                                          lt_o_q.data(), lt_o_s.data(), opts.num_threads, dmode_lt);
+                        if (!gpu_alloc_copy(&ly.attn_w_o_lt_q, lt_o_q.data(), lt_o_q.size(), out.total_gpu_bytes)) return false;
+                        if (!gpu_alloc_copy(&ly.attn_w_o_lt_s, lt_o_s.data(), lt_o_s.size(), out.total_gpu_bytes)) return false;
+                    }
+                }
                 if (opts.dense_mode == DenseMode::NVFP4 && !use_dense_qtip) {
                     const size_t qkv_n = static_cast<size_t>(tot_qkv / 32) * 64 * 32;
                     const size_t o_n   = static_cast<size_t>(64) * (d.attn_o_in_dim / 32) * 32;
@@ -2100,6 +2384,13 @@ bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, 
             if (!gpu_alloc_copy(&ly.attn_q_norm_w, store.data_ptr(*t_qn),  256, out.total_gpu_bytes)) return false;
             if (!gpu_alloc_copy(&ly.attn_k_norm_w, store.data_ptr(*t_kn),  256, out.total_gpu_bytes)) return false;
             if (!gpu_alloc_copy(&ly.qsa_w_qk,      store.data_ptr(*t_iqk), static_cast<size_t>(Q4Plan::QSA_QK_DIM) * 2048, out.total_gpu_bytes)) return false;
+            {
+                std::vector<uint8_t> h_iqk_fp8(static_cast<size_t>(Q4Plan::QSA_QK_DIM) * 2048);
+                ly.qsa_w_qk_fp8_s = quantize_bf16_to_fp8_host_mt(
+                    reinterpret_cast<const uint16_t*>(store.data_ptr(*t_iqk)),
+                    Q4Plan::QSA_QK_DIM, 2048, h_iqk_fp8.data(), opts.num_threads);
+                if (!gpu_alloc_copy(&ly.qsa_w_qk_fp8, h_iqk_fp8.data(), h_iqk_fp8.size(), out.total_gpu_bytes)) return false;
+            }
             if (!gpu_alloc_copy(&ly.qsa_q_norm_w,  store.data_ptr(*t_iqn), Q4Plan::QSA_HEAD_DIM, out.total_gpu_bytes)) return false;
             if (!gpu_alloc_copy(&ly.qsa_k_norm_w,  store.data_ptr(*t_ikn), Q4Plan::QSA_HEAD_DIM, out.total_gpu_bytes)) return false;
         }
@@ -2152,6 +2443,20 @@ bool load_target_weights(const std::string& model_dir, const LoadOptions& opts, 
             memcpy(h_rsg.data(), lod_lm.has_router ? static_cast<const void*>(h_lod_rt.data()) : store.data_ptr(*t_rt), 256ull * 2048 * 2);
             memcpy(h_rsg.data() + 256ull * 2048, lod_lm.has_sh_gate ? static_cast<const void*>(h_lod_sg.data()) : store.data_ptr(*t_sg), 2048 * 2);
             if (!gpu_alloc_copy(&ly.w_router_shg, h_rsg.data(), h_rsg.size(), out.total_gpu_bytes)) return false;
+            // W17_PF: Per-row FP8 E4M3 router [264, 2048] + per-row FP32 scales [264] for fused w17_rte64_fp8_topk_k
+            std::vector<uint8_t> h_rfp8(264ull * 2048, 0);
+            std::vector<float>   h_rsc(264, 0.0f);
+            for (int r = 0; r < 257; ++r) {
+                const uint16_t* rp = h_rsg.data() + static_cast<size_t>(r) * 2048;
+                float am = 0.0f;
+                for (int k = 0; k < 2048; ++k) am = std::max(am, fabsf(bf16_to_f32_host(rp[k])));
+                const float inv = (am > 0.0f) ? (448.0f / am) : 0.0f;
+                h_rsc[r] = (am > 0.0f) ? (am * (1.0f / 448.0f)) : 0.0f;
+                uint8_t* dp = h_rfp8.data() + static_cast<size_t>(r) * 2048;
+                for (int k = 0; k < 2048; ++k) dp[k] = f32_to_fp8_e4m3_host(bf16_to_f32_host(rp[k]) * inv);
+            }
+            if (!gpu_alloc_copy(&ly.w_router_fp8, h_rfp8.data(), h_rfp8.size(), out.total_gpu_bytes)) return false;
+            if (!gpu_alloc_copy(&ly.w_router_row_sc, h_rsc.data(), h_rsc.size(), out.total_gpu_bytes)) return false;
         }
 
         // Shared Expert (Exact BF16 in BF16 mode unless QTIP W13/W2 active; V5.8 FP8-Dense keeps Shared Expert in 8-bit FP8 unless Q4_QTIP_SHARED=1!)

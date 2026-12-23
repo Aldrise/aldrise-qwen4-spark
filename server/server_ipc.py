@@ -1977,7 +1977,11 @@ def create_app(
                     if matched is not None:
                         break
 
-        return StreamingResponse(_evict_frames(sse_gen()), media_type="text/event-stream")
+        return StreamingResponse(
+            _evict_frames(sse_gen()),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
+        )
 
     def _extract_image_src_from_part(p: dict[str, Any]) -> str | None:
         pt = p.get("type")
@@ -2660,8 +2664,11 @@ def create_app(
         frames = sse_gen()
         if logprobs_top is not None:
             frames = _chat_logprob_frames(frames, lp_out)
-        return StreamingResponse(_evict_frames(_chat_stop_frames(frames, stops) if stops else frames),
-                                 media_type="text/event-stream")
+        return StreamingResponse(
+            _evict_frames(_chat_stop_frames(frames, stops) if stops else frames),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
+        )
 
     # =========================================================================
     # Wave A6: Native Anthropic Messages API (/v1/messages & /v1/messages/count_tokens)
@@ -3200,7 +3207,11 @@ def create_app(
                 for frm in _flush_tc():
                     yield frm
 
-        return StreamingResponse(_evict_frames(anthropic_sse_gen(), anthropic=True), media_type="text/event-stream")
+        return StreamingResponse(
+            _evict_frames(anthropic_sse_gen(), anthropic=True),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
+        )
 
     # Test/debug hooks (used by tests/test_server_ipc_fast.py) without touching the live server.
     app.state.tok = tok

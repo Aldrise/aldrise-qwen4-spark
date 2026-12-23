@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# ALDRISE Engine V8.2 Native Bare-Metal Launcher (Zero Docker, Zero Python Runtime)
+# ALDRISE Engine V8.3 Native Bare-Metal Launcher (Zero Docker, Zero Python Runtime)
 # Runs bare-metal `build/q4_engine` + native C++17 `build/q4_http` with identical V8 decode policy flags.
 set -euo pipefail
 
 repo=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
-fail() { echo "ALDRISE-V8.2: $*" >&2; exit 1; }
+fail() { echo "ALDRISE-V8.3: $*" >&2; exit 1; }
 usage() {
   echo 'Usage: scripts/start_aldrise_v82_native.sh [start|stop|--check|--verify-hashes]'
   echo 'Environment: PORT=8014 HOST=127.0.0.1 KV_DTYPE=bf16|fp8 MIRROR=0|1 MOE_VARIANT=osaq10|osaq295|mip1 MOE_DECODE_TOPK=12|8 MOE_DECODE_THINKING_ONLY=0|1 HOT32K=0|1 DENSE_KEEP_OUT=0..5'
@@ -39,7 +39,7 @@ if [[ "$ACTION" == "stop" ]]; then
     [[ -n "${ENG_PID:-}" ]]  && kill -9 "$ENG_PID" 2>/dev/null || true
     [[ -n "${RUNTIME_DIR:-}" && -d "${RUNTIME_DIR:-}" ]] && rm -rf "$RUNTIME_DIR" || true
     rm -f "$RUNTIME_FILE"
-    echo "Stopped ALDRISE V8.2 Native instance on port $port"
+    echo "Stopped ALDRISE V8.3 Native instance on port $port"
   else
     echo "No PID file found at $RUNTIME_FILE"
   fi
@@ -72,7 +72,7 @@ esac
 topk=${MOE_DECODE_TOPK:-12}
 [[ $topk == 8 || $topk == 12 ]] || fail "MOE_DECODE_TOPK must be 8 or 12"
 think_only=${MOE_DECODE_THINKING_ONLY:-$((topk == 12))}
-hot32k=${HOT32K:-0}
+hot32k=${HOT32K:-1}
 keep_out=${DENSE_KEEP_OUT:-0}
 host=${HOST:-127.0.0.1}
 
@@ -129,7 +129,7 @@ nohup taskset -c 5-9,15-19 "$bin/q4_engine" \
   --ple-4bit "$cal/q4_ple_4bit_tp1.bin" --disagg-nvfp4-prefill --moe-qtip-safe25b \
   --moe-qtip-w13 "$cal/$w13" --moe-qtip-w2 "$cal/$w2" \
   --judge-max-bridges 0 --l2-pin --cuda-graph --rsm standard \
-  --batch-ecap "${BATCH_ECAP:-0}" --batch-ecap-outer "${BATCH_ECAP_OUTER:-4}" \
+  --batch-ecap "${BATCH_ECAP:-48}" --batch-ecap-outer "${BATCH_ECAP_OUTER:-4}" \
   --dspark16-3bit --dspark-bs 24 --tree-mode dtfork \
   --sam-lib "$bin/libdual_sam_v2.so" --sam-bypass-m 160 --sam-min-match 9 \
   --template-sam-corpus "$cal/q4_slot_sam_corpus_v4_clean.ssam3" \
@@ -194,7 +194,7 @@ for fp in targets:
         continue
 print(f"Weight file cache release requested for {advised} files")
 PYTHON
-    echo "ALDRISE V8.2 Native C++17 ready at http://$probe:$port/v1 (runtime=$runtime, 0 Docker / 0 Python)"
+    echo "ALDRISE V8.3 Native C++17 ready at http://$probe:$port/v1 (runtime=$runtime, 0 Docker / 0 Python)"
     exit 0
   fi
   sleep 0.2

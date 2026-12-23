@@ -45,7 +45,7 @@ topk=${MOE_DECODE_TOPK:-12}
 [[ $topk == 8 || $topk == 12 ]] || fail 'MOE_DECODE_TOPK must be 8 or 12'
 # An explicit Top-8 selection needs no phase switching.
 think_only=${MOE_DECODE_THINKING_ONLY:-$((topk == 12))}
-hot32k=${HOT32K:-0}
+hot32k=${HOT32K:-1}
 keep_out=${DENSE_KEEP_OUT:-0}
 [[ $keep_out =~ ^[0-5]$ ]] || fail 'DENSE_KEEP_OUT must be an integer from 0 to 5'
 [[ $think_only == 0 || $think_only == 1 ]] || fail 'MOE_DECODE_THINKING_ONLY must be 0 or 1'
@@ -139,6 +139,7 @@ engine_id=$(docker create --name "$engine" "${common[@]}" --ulimit memlock=-1:-1
   --ple-4bit /cal/q4_ple_4bit_tp1.bin --disagg-nvfp4-prefill --moe-qtip-safe25b \
   --moe-qtip-w13 "/cal/$w13" --moe-qtip-w2 "/cal/$w2" \
   --judge-max-bridges 0 --l2-pin --cuda-graph --rsm standard \
+  --batch-ecap "${BATCH_ECAP:-48}" --batch-ecap-outer "${BATCH_ECAP_OUTER:-4}" \
   --dspark16-3bit --dspark-bs 24 --tree-mode dtfork \
   --sam-lib /engine/libdual_sam_v2.so --sam-bypass-m 160 --sam-min-match 9 \
   --template-sam-corpus /cal/q4_slot_sam_corpus_v4_clean.ssam3 \
@@ -199,7 +200,7 @@ for root, path in files:
 print(f"Weight file cache release requested for {advised} of {len(files)} files")
 PYTHON
     trap - EXIT INT TERM
-    echo "ALDRISE V8.1 ($variant, decode topk=$topk thinking_only=$think_only hot32k=$hot32k) ready at http://$probe:$port/v1"
+    echo "ALDRISE V8.3 ($variant, decode topk=$topk thinking_only=$think_only hot32k=$hot32k) ready at http://$probe:$port/v1"
     exit 0
   fi
   sleep 1

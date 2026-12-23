@@ -3359,6 +3359,7 @@ gdn_conv1d_silu_prefill_k(
     }
 }
 
+template <bool QKV_FP8 = false>
 __global__ void gdn_conv1d_commit_state_k(
     const __nv_bfloat16* __restrict__ qkvz,
     __nv_bfloat16* __restrict__ conv_state,
@@ -3368,12 +3369,24 @@ __global__ void gdn_conv1d_commit_state_k(
     const int qkvz_stride4 = qkvz_stride >> 2;
     const int c4 = blockIdx.x * 128 + threadIdx.x;
     if (c4 >= qkv_dim4 || M < 3) return;
-    const uint2* qkvz4 = reinterpret_cast<const uint2*>(qkvz);
     uint2* cs4 = reinterpret_cast<uint2*>(conv_state);
     float f0[4], f1[4], f2[4];
-    eng_u2_to_f4(qkvz4[static_cast<int64_t>(M - 3) * qkvz_stride4 + c4], f0);
-    eng_u2_to_f4(qkvz4[static_cast<int64_t>(M - 2) * qkvz_stride4 + c4], f1);
-    eng_u2_to_f4(qkvz4[static_cast<int64_t>(M - 1) * qkvz_stride4 + c4], f2);
+    if constexpr (QKV_FP8) {
+        const uint32_t* q4 = reinterpret_cast<const uint32_t*>(qkvz);
+        auto dec4 = [](uint32_t w, float out[4]) {
+            const float2 a = eng_decode_fp8x2_f2(uint16_t(w & 0xFFFFu));
+            const float2 b = eng_decode_fp8x2_f2(uint16_t(w >> 16));
+            out[0] = a.x; out[1] = a.y; out[2] = b.x; out[3] = b.y;
+        };
+        dec4(q4[static_cast<int64_t>(M - 3) * qkvz_stride4 + c4], f0);
+        dec4(q4[static_cast<int64_t>(M - 2) * qkvz_stride4 + c4], f1);
+        dec4(q4[static_cast<int64_t>(M - 1) * qkvz_stride4 + c4], f2);
+    } else {
+        const uint2* qkvz4 = reinterpret_cast<const uint2*>(qkvz);
+        eng_u2_to_f4(qkvz4[static_cast<int64_t>(M - 3) * qkvz_stride4 + c4], f0);
+        eng_u2_to_f4(qkvz4[static_cast<int64_t>(M - 2) * qkvz_stride4 + c4], f1);
+        eng_u2_to_f4(qkvz4[static_cast<int64_t>(M - 1) * qkvz_stride4 + c4], f2);
+    }
     cs4[0 * qkv_dim4 + c4] = eng_f4_to_u2(f0);
     cs4[1 * qkv_dim4 + c4] = eng_f4_to_u2(f1);
     cs4[2 * qkv_dim4 + c4] = eng_f4_to_u2(f2);
@@ -6222,7 +6235,7 @@ w11_rope_k(const __nv_bfloat16* __restrict__ raw,
 // Never touch the interleaved gate. A 32-thread block commits K/V only
 // (narrow projection or an earlier row in the terminal 16-query slab).
 // The full block adds eight query warps. Reuse the same 32 phases for all.
-template<class KV, bool PACK>
+template<class KV, bool PACK, bool QKV_FP8 = false>
 __global__ void __launch_bounds__(288, 3)
 w14_rope_k(const __nv_bfloat16* __restrict__ raw,
            const __nv_bfloat16* __restrict__ qw,
@@ -6238,13 +6251,24 @@ w14_rope_k(const __nv_bfloat16* __restrict__ raw,
     const int pos = *base + row + t;
     const bool kv = warp == 0;
     const int h = group*8 + warp - 1;
-    const auto* src = raw + t*stride + (kv ? stride-1024 + group*256 : h*512);
-    const uint4 uv = reinterpret_cast<const uint4*>(src)[lane];
+    const size_t src_elem_off = size_t(t)*stride + (kv ? stride-1024 + group*256 : h*512);
+    uint4 uv{}; uint2 uv8{};
+    if constexpr (QKV_FP8) {
+        const auto* src8 = reinterpret_cast<const uint8_t*>(raw) + src_elem_off;
+        uv8 = reinterpret_cast<const uint2*>(src8)[lane];
+    } else {
+        uv = reinterpret_cast<const uint4*>(raw + src_elem_off)[lane];
+    }
     const uint4 uw = reinterpret_cast<const uint4*>(kv ? kw : qw)[lane];
     __shared__ float2 phase[32];
-    uint4 vv;
+    uint4 vv{}; uint2 vv8{};
     if (kv) {
-        vv = reinterpret_cast<const uint4*>(src+512)[lane];
+        if constexpr (QKV_FP8) {
+            const auto* src8 = reinterpret_cast<const uint8_t*>(raw) + src_elem_off + 512;
+            vv8 = reinterpret_cast<const uint2*>(src8)[lane];
+        } else {
+            vv = reinterpret_cast<const uint4*>(raw + src_elem_off + 512)[lane];
+        }
         const float inv = exp2f(-23.253496664211536f * float(2*lane) * (1.f/64.f));
         float sn, cs;
         sincosf(float(q4_mrope_pos(pos,lane)) * inv, &sn, &cs);
@@ -6253,7 +6277,12 @@ w14_rope_k(const __nv_bfloat16* __restrict__ raw,
     float v[8], sq = 0.f;
     #pragma unroll
     for (int i=0; i<4; ++i) {
-        float2 f = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(&uv)[i]);
+        float2 f;
+        if constexpr (QKV_FP8) {
+            f = eng_decode_fp8x2_f2(reinterpret_cast<const uint16_t*>(&uv8)[i]);
+        } else {
+            f = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(&uv)[i]);
+        }
         if (kv) { f.x *= kr; f.y *= kr; }
         v[2*i] = f.x;
         v[2*i+1] = f.y;
@@ -6314,7 +6343,10 @@ w14_rope_k(const __nv_bfloat16* __restrict__ raw,
             #pragma unroll
             for (int i=0; i<4; ++i) {
                 reinterpret_cast<__nv_bfloat162*>(&k16)[i] = __floats2bfloat162_rn(v[2*i],v[2*i+1]);
-                if (vr != 1.f) {
+                if constexpr (QKV_FP8) {
+                    float2 f = eng_decode_fp8x2_f2(reinterpret_cast<const uint16_t*>(&vv8)[i]);
+                    reinterpret_cast<__nv_bfloat162*>(&v16)[i] = __floats2bfloat162_rn(f.x*vr, f.y*vr);
+                } else if (vr != 1.f) {
                     float2 f = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(&vv)[i]);
                     reinterpret_cast<__nv_bfloat162*>(&v16)[i] = __floats2bfloat162_rn(f.x*vr, f.y*vr);
                 }
@@ -6323,11 +6355,22 @@ w14_rope_k(const __nv_bfloat16* __restrict__ raw,
             *reinterpret_cast<uint4*>(value+off) = v16;
         } else {
             uint2 k8, v8;
-            #pragma unroll
-            for (int i=0; i<8; ++i) {
-                reinterpret_cast<__nv_fp8_e4m3*>(&k8)[i] = eng_f32_to_fp8_clamp(v[i]);
-                float x = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(&vv)[i]);
-                reinterpret_cast<__nv_fp8_e4m3*>(&v8)[i] = eng_f32_to_fp8_clamp(x*vr);
+            if constexpr (QKV_FP8) {
+                #pragma unroll
+                for (int i=0; i<4; ++i) {
+                    reinterpret_cast<__nv_fp8_e4m3*>(&k8)[2*i]   = eng_f32_to_fp8_clamp(v[2*i]);
+                    reinterpret_cast<__nv_fp8_e4m3*>(&k8)[2*i+1] = eng_f32_to_fp8_clamp(v[2*i+1]);
+                    float2 f = eng_decode_fp8x2_f2(reinterpret_cast<const uint16_t*>(&vv8)[i]);
+                    reinterpret_cast<__nv_fp8_e4m3*>(&v8)[2*i]   = eng_f32_to_fp8_clamp(f.x*vr);
+                    reinterpret_cast<__nv_fp8_e4m3*>(&v8)[2*i+1] = eng_f32_to_fp8_clamp(f.y*vr);
+                }
+            } else {
+                #pragma unroll
+                for (int i=0; i<8; ++i) {
+                    reinterpret_cast<__nv_fp8_e4m3*>(&k8)[i] = eng_f32_to_fp8_clamp(v[i]);
+                    float x = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(&vv)[i]);
+                    reinterpret_cast<__nv_fp8_e4m3*>(&v8)[i] = eng_f32_to_fp8_clamp(x*vr);
+                }
             }
             *reinterpret_cast<uint2*>(key+off) = k8;
             *reinterpret_cast<uint2*>(value+off) = v8;
@@ -14758,6 +14801,7 @@ static constexpr uint32_t LT_OP_BF16     = 2;
 static constexpr uint32_t LT_OP_BF16_F32 = 3;
 static constexpr uint32_t LT_OP_NVFP4_BF16 = 4;
 static constexpr uint32_t LT_OP_NVFP4_F32  = 5;
+static constexpr uint32_t LT_OP_FP8_F16    = 6;
 
 struct LtDiskHeader {
     char magic[8];
@@ -14789,6 +14833,7 @@ struct DynLtFp8 {
     std::unordered_map<uint64_t, CachedLtPlan> bf16_f32_cache;
     std::unordered_map<uint64_t, CachedLtPlan> nvfp4_bf16_cache;
     std::unordered_map<uint64_t, CachedLtPlan> nvfp4_f32_cache;
+    std::unordered_map<uint64_t, CachedLtPlan> fp8_f16_cache;
     std::string disk_path;
 
     std::unordered_map<uint64_t, CachedLtPlan>& cache_for_op(uint32_t op) {
@@ -14798,6 +14843,7 @@ struct DynLtFp8 {
             case LT_OP_BF16_F32: return bf16_f32_cache;
             case LT_OP_NVFP4_BF16: return nvfp4_bf16_cache;
             case LT_OP_NVFP4_F32:  return nvfp4_f32_cache;
+            case LT_OP_FP8_F16:    return fp8_f16_cache;
             default:             return cache;
         }
     }
@@ -14811,11 +14857,11 @@ struct DynLtFp8 {
     // Reconstruct descriptors exactly as the runtime get_*_plan helpers do.
     bool build_plan_descs(uint32_t op, int M, int N, int K, CachedLtPlan& p) {
         p = CachedLtPlan{};
-        const bool fp8 = (op == LT_OP_FP8_BF16 || op == LT_OP_FP8_F32);
+        const bool fp8 = (op == LT_OP_FP8_BF16 || op == LT_OP_FP8_F32 || op == LT_OP_FP8_F16);
         const bool nvfp4 = (op == LT_OP_NVFP4_BF16 || op == LT_OP_NVFP4_F32);
         const bool out_f32 = (op == LT_OP_FP8_F32 || op == LT_OP_BF16_F32 || op == LT_OP_NVFP4_F32);
         const cudaDataType_t ab_type = nvfp4 ? CUDA_R_4F_E2M1 : (fp8 ? CUDA_R_8F_E4M3 : CUDA_R_16BF);
-        const cudaDataType_t c_type = out_f32 ? CUDA_R_32F : CUDA_R_16BF;
+        const cudaDataType_t c_type = out_f32 ? CUDA_R_32F : ((op == LT_OP_FP8_F16) ? CUDA_R_16F : CUDA_R_16BF);
         if (cublasLtMatmulDescCreate(&p.op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) {
             p = CachedLtPlan{};
             return false;
@@ -14826,7 +14872,7 @@ struct DynLtFp8 {
             goto fail;
         }
         if (fp8) {
-            if (op == LT_OP_FP8_BF16) {
+            if (op == LT_OP_FP8_BF16 || op == LT_OP_FP8_F16) {
                 int8_t fast_acc = (N == Q4Plan::VOCAB_SIZE && K == 2048) ? 0 : 1; // W19 LM guard assumes FP32 accumulation
                 if (cublasLtMatmulDescSetAttribute(p.op_desc, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast_acc, sizeof(fast_acc)) != CUBLAS_STATUS_SUCCESS) {
                     goto fail;
@@ -14953,6 +14999,7 @@ struct DynLtFp8 {
         collect(bf16_f32_cache);
         collect(nvfp4_bf16_cache);
         collect(nvfp4_f32_cache);
+        collect(fp8_f16_cache);
         if (ents.empty()) return;
         const std::string tmp = disk_path + ".tmp." + std::to_string(static_cast<int>(getpid()));
         FILE* fp = fopen(tmp.c_str(), "wb");
@@ -14993,22 +15040,36 @@ struct DynLtFp8 {
         }
         for (int k = 0; k < n_try; ++k) {
             if (res[k].state != CUBLAS_STATUS_SUCCESS || res[k].workspaceSize > ws_bytes) continue;
-            // One untimed warm-up launch to fault in the candidate's code/workspace.
-            cublasStatus_t st = cublasLtMatmul(lt, p_in.op_desc, &alpha, A, p_in.a_desc, B, p_in.b_desc, &beta,
-                                               C, p_in.c_desc, C, p_in.c_desc, &res[k].algo, ws, ws_bytes, stream);
-            if (st != CUBLAS_STATUS_SUCCESS) continue;
-            cudaEventRecord(e0, stream);
-            for (int it = 0; it < kReps; ++it) {
-                cublasLtMatmul(lt, p_in.op_desc, &alpha, A, p_in.a_desc, B, p_in.b_desc, &beta,
-                               C, p_in.c_desc, C, p_in.c_desc, &res[k].algo, ws, ws_bytes, stream);
+            const bool try_sk = (N <= 512 && K >= 4096 && M <= 1024);
+            uint32_t sk_cap = 0;
+            if (try_sk) cublasLtMatmulAlgoCapGetAttribute(&res[k].algo, CUBLASLT_ALGO_CAP_SPLITK_SUPPORT, &sk_cap, sizeof(sk_cap), nullptr);
+            const int sk_list[3] = {1, 2, 4};
+            const int n_sk = (try_sk && sk_cap) ? 3 : 1;
+            for (int si = 0; si < n_sk; ++si) {
+                cublasLtMatmulAlgo_t cand = res[k].algo;
+                const int sk = sk_list[si];
+                if (sk > 1) {
+                    if (cublasLtMatmulAlgoConfigSetAttribute(&cand, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk, sizeof(sk)) != CUBLAS_STATUS_SUCCESS) continue;
+                    uint32_t red = CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+                    if (cublasLtMatmulAlgoConfigSetAttribute(&cand, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &red, sizeof(red)) != CUBLAS_STATUS_SUCCESS) continue;
+                }
+                // One untimed warm-up launch to fault in the candidate's code/workspace.
+                cublasStatus_t st = cublasLtMatmul(lt, p_in.op_desc, &alpha, A, p_in.a_desc, B, p_in.b_desc, &beta,
+                                                   C, p_in.c_desc, C, p_in.c_desc, &cand, ws, ws_bytes, stream);
+                if (st != CUBLAS_STATUS_SUCCESS) continue;
+                cudaEventRecord(e0, stream);
+                for (int it = 0; it < kReps; ++it) {
+                    cublasLtMatmul(lt, p_in.op_desc, &alpha, A, p_in.a_desc, B, p_in.b_desc, &beta,
+                                   C, p_in.c_desc, C, p_in.c_desc, &cand, ws, ws_bytes, stream);
+                }
+                cudaEventRecord(e1, stream);
+                cudaEventSynchronize(e1);
+                float ms = 0.0f;
+                cudaEventElapsedTime(&ms, e0, e1);
+                ms *= (1.0f / static_cast<float>(kReps));
+                if (k == 0 && sk == 1) h0_ms = ms;
+                if (ms < best_ms) { best_ms = ms; best_k = k; best_algo = cand; }
             }
-            cudaEventRecord(e1, stream);
-            cudaEventSynchronize(e1);
-            float ms = 0.0f;
-            cudaEventElapsedTime(&ms, e0, e1);
-            ms *= (1.0f / static_cast<float>(kReps));
-            if (k == 0) h0_ms = ms;
-            if (ms < best_ms) { best_ms = ms; best_k = k; best_algo = res[k].algo; }
         }
         cudaEventDestroy(e0); cudaEventDestroy(e1);
         // Only override the heuristic's first choice on a >=2% repeatable win. This keeps
@@ -15267,6 +15328,53 @@ struct DynLtFp8 {
                                         p.has_algo ? &p.algo : nullptr, ws, ws_bytes, stream));
     }
 
+    const CachedLtPlan& get_fp8_f16_plan(int M, int N, int K, const void* W = nullptr, const void* X = nullptr, void* Y = nullptr, float alpha = 1.0f, cudaStream_t stream = nullptr) {
+        int M_lt = (M <= 1) ? 1 : ((M + 3) & ~3);
+        uint64_t key = (static_cast<uint64_t>(M_lt) << 40) | (static_cast<uint64_t>(N) << 20) | static_cast<uint64_t>(K);
+        auto it = fp8_f16_cache.find(key);
+        if (it != fp8_f16_cache.end()) return it->second;
+
+        CachedLtPlan p{};
+        int eff_m = M_lt;
+        ENG_CUBLAS_CHECK(cublasLtMatmulDescCreate(&p.op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+        cublasOperation_t op_t = CUBLAS_OP_T, op_n = CUBLAS_OP_N;
+        int8_t fast_acc = 1;
+        ENG_CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(p.op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_t, sizeof(op_t)));
+        ENG_CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(p.op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_n, sizeof(op_n)));
+        ENG_CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(p.op_desc, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast_acc, sizeof(fast_acc)));
+        ENG_CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(p.op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &d_one, sizeof(d_one)));
+        ENG_CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(p.op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &d_one, sizeof(d_one)));
+        ENG_CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&p.a_desc, CUDA_R_8F_E4M3, K, N, K));
+        ENG_CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&p.b_desc, CUDA_R_8F_E4M3, K, M_lt, K));
+        ENG_CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&p.c_desc, CUDA_R_16F, N, M_lt, N));
+
+        cublasLtMatmulPreference_t pref;
+        ENG_CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&pref));
+        ENG_CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes)));
+        cublasLtMatmulHeuristicResult_t res[32];
+        int ret = 0;
+        cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(lt, p.op_desc, p.a_desc, p.b_desc, p.c_desc, p.c_desc, pref, 32, res, &ret);
+        cublasLtMatmulPreferenceDestroy(pref);
+        if (st == CUBLAS_STATUS_SUCCESS && ret > 0) {
+            p.algo = res[0].algo;
+            p.has_algo = true;
+            tune_algo_inplace(p, p.algo, res, ret, W, X, Y, alpha, stream, "FP8F16", M, N, K);
+        }
+        p.op_kind = LT_OP_FP8_F16;
+        p.key_m = M_lt; p.eff_m = eff_m; p.n = N; p.k = K;
+        p.lda = K; p.ldb = K; p.ldc = N;
+        auto ins = fp8_f16_cache.emplace(key, p);
+        if (ins.second && p.has_algo) save_disk_cache();
+        return ins.first->second;
+    }
+
+    void run_f16(const void* W_fp8, const void* X_fp8, void* Y_f16, int M, int N, int K, float alpha, cudaStream_t stream) {
+        const CachedLtPlan& p = get_fp8_f16_plan(M, N, K, W_fp8, X_fp8, Y_f16, alpha, stream);
+        float beta = 0.0f;
+        ENG_CUBLAS_CHECK(cublasLtMatmul(lt, p.op_desc, &alpha, W_fp8, p.a_desc, X_fp8, p.b_desc, &beta, Y_f16, p.c_desc, Y_f16, p.c_desc,
+                                        p.has_algo ? &p.algo : nullptr, ws, ws_bytes, stream));
+    }
+
     void run(const void* W_fp8, const void* X_fp8, void* Y_bf16, int M, int N, int K, float alpha, cudaStream_t stream) {
         const CachedLtPlan& p = get_plan(M, N, K, W_fp8, X_fp8, Y_bf16, alpha, stream);
         float beta = 0.0f;
@@ -15304,6 +15412,7 @@ struct DynLtFp8 {
         clr(bf16_f32_cache);
         clr(nvfp4_bf16_cache);
         clr(nvfp4_f32_cache);
+        clr(fp8_f16_cache);
     }
 };
 
