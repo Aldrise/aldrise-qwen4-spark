@@ -1278,9 +1278,10 @@ def create_app(
                 return 0
             return int.from_bytes(hashlib.blake2b(cs_s.encode("utf-8"), digest_size=8).digest(), "little") | 1
         # Explicit client salt wins; otherwise optionally derive one server-side so
-        # distinct documents get separate engine cache namespaces. Disable with
-        # ALDRISE_CACHE_SALT_NS=0 to fall back to the historical salt=0 behavior.
-        if os.environ.get("ALDRISE_CACHE_SALT_NS", "1") == "1":
+        # distinct documents get separate engine cache namespaces. Opt-in with
+        # ALDRISE_CACHE_SALT_NS=1; the default keeps the historical single
+        # salt=0 namespace so multi-agent setups keep sharing the base prompt's KV.
+        if os.environ.get("ALDRISE_CACHE_SALT_NS", "0") == "1":
             return _derive_cache_salt(req)
         return 0
 
