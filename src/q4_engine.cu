@@ -10710,27 +10710,38 @@ struct Q4Engine {
             bool router_zeroed_amax = false, w10_hist_valid = false;
             bool w18_full_routes = false;
             int w12_s2_stages = 0;
-            auto route12 = [&](const int* src) {
+            auto route12 = [&](const int* src, const uint8_t* keep=nullptr) {
                 const auto* phase = mixed12 ? &bmeta_dev->think_mask : nullptr;
                 if (M<=32) {
                     w32::route12<false><<<1,std::max(8,M)*32,0,stream>>>(
                         router_out,topk_ids,topk_wts,sh_gate_sig,moe_active_exps,moe_active_offs,
                         moe_num_active,moe_exp_counts,moe_exp_toks,moe_exp_slots,moe_exp_wts,
-                        M,src,phase,mixed12 ? batch_Mb : 1);
+                        M,src,phase,mixed12 ? batch_Mb : 1,keep);
                 } else {
                     w32::route12<true><<<(M+7)/8,256,0,stream>>>(
                         router_out,topk_ids,topk_wts,sh_gate_sig,nullptr,nullptr,nullptr,nullptr,
-                        nullptr,nullptr,nullptr,M,src,phase,mixed12 ? batch_Mb : 1);
+                        nullptr,nullptr,nullptr,M,src,phase,mixed12 ? batch_Mb : 1,keep);
                     moe_build_buckets_dyn_k<12><<<1,256,0,stream>>>(topk_ids,topk_wts,
                         moe_active_exps,moe_active_offs,moe_num_active,moe_exp_counts,
                         moe_exp_toks,moe_exp_slots,moe_exp_wts,M,true);
                 }
             };
             if (decode12) {
+                // Batch-LOD (opt-in): when --batch-ecap is enabled, cap the
+                // global expert pool to eff_becap before top-keff ranking.
+                const bool is_b_outer = (batch_ecap_outer > 0) &&
+                    (layer < batch_ecap_outer || layer >= Q4Plan::NUM_LAYERS - batch_ecap_outer);
+                const int eff_becap = (bmeta_dev && batch_B >= 2 && batch_ecap >= 8 && batch_ecap < 256 && !is_b_outer) ? batch_ecap : 0;
+                const uint8_t* keep = nullptr;
+                if (eff_becap > 0) {
+                    moe_batch_ecap_mass_k<<<M, 32, 0, stream>>>(router_out, sh_gate_sig, d_batch_exp_mass, M);
+                    moe_batch_ecap_select_k<<<1, 256, 0, stream>>>(d_batch_exp_mass, d_batch_exp_keep, eff_becap);
+                    keep = d_batch_exp_keep;
+                }
                 // Probe the original tree with eight IDs per row. Select
                 // retained rows before indexing their twelve assignments.
                 if (cut17) qbr2::route<8><<<M,32,0,stream>>>(router_out,topk_ids,topk_wts,sh_gate_sig,0);
-                else route12(nullptr);
+                else route12(nullptr,keep);
             } else if (is_dec && (!commit_direct || M == 1)) {
                 const bool is_outer_l = (moe_ecap_outer > 0) &&
                     (layer < moe_ecap_outer || layer >= Q4Plan::NUM_LAYERS - moe_ecap_outer);
@@ -10985,7 +10996,17 @@ struct Q4Engine {
                     w17::w17_stash_k<<<dim3(21,15),128,0,stream>>>(st,&out->keep,M);
                 }
                 // Logits are still in pre-cut order. S1 reads compact activations.
-                if (decode12) route12(out->keep.prev);
+                // Batch-LOD (opt-in): same keep-mask gating as the other decode12 path.
+                const bool is_b_outer2 = (batch_ecap_outer > 0) &&
+                    (layer < batch_ecap_outer || layer >= Q4Plan::NUM_LAYERS - batch_ecap_outer);
+                const int eff_becap2 = (bmeta_dev && batch_B >= 2 && batch_ecap >= 8 && batch_ecap < 256 && !is_b_outer2) ? batch_ecap : 0;
+                const uint8_t* keep2 = nullptr;
+                if (eff_becap2 > 0) {
+                    moe_batch_ecap_mass_k<<<M, 32, 0, stream>>>(router_out, sh_gate_sig, d_batch_exp_mass, M);
+                    moe_batch_ecap_select_k<<<1, 256, 0, stream>>>(d_batch_exp_mass, d_batch_exp_keep, eff_becap2);
+                    keep2 = d_batch_exp_keep;
+                }
+                if (decode12) route12(out->keep.prev,keep2);
                 else moe_build_buckets_dyn_k<<<1,256,0,stream>>>(topk_ids,topk_wts,moe_active_exps,
                     moe_active_offs,moe_num_active,moe_exp_counts,moe_exp_toks,moe_exp_slots,moe_exp_wts,M);
                 mark18(w16p::Cut);

@@ -129,6 +129,7 @@ nohup taskset -c 5-9,15-19 "$bin/q4_engine" \
   --ple-4bit "$cal/q4_ple_4bit_tp1.bin" --disagg-nvfp4-prefill --moe-qtip-safe25b \
   --moe-qtip-w13 "$cal/$w13" --moe-qtip-w2 "$cal/$w2" \
   --judge-max-bridges 0 --l2-pin --cuda-graph --rsm standard \
+  --batch-ecap "${BATCH_ECAP:-0}" --batch-ecap-outer "${BATCH_ECAP_OUTER:-4}" \
   --dspark16-3bit --dspark-bs 24 --tree-mode dtfork \
   --sam-lib "$bin/libdual_sam_v2.so" --sam-bypass-m 160 --sam-min-match 9 \
   --template-sam-corpus "$cal/q4_slot_sam_corpus_v4_clean.ssam3" \
