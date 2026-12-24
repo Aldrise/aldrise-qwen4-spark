@@ -11499,10 +11499,12 @@ struct Q4Engine {
                     const int eff_becap = (bmeta_dev && batch_B >= 2 && batch_ecap >= 12 && batch_ecap < 256 && !is_b_outer) ? batch_ecap : 0;
                     const uint8_t* keep = nullptr;
                     if (eff_becap > 0) {
-                        moe_batch_ecap_mass_k<<<M, 32, 0, stream>>>(router_out, sh_gate_sig, d_batch_exp_mass, M);
+                        const int rps = std::max(1, batch_Mb);
+                        const auto* phase = mixed12 ? &bmeta_dev->think_mask : nullptr;
+                        moe_batch_ecap_mass_k<<<M, 32, 0, stream>>>(router_out, sh_gate_sig, d_batch_exp_mass, M, rps, 12, phase);
                         moe_batch_ecap_select_k<<<1, 256, 0, stream>>>(d_batch_exp_mass, d_batch_exp_keep, eff_becap);
                         keep = d_batch_exp_keep;
-                        eff_ecap = eff_becap;
+                        eff_ecap = std::min(256, std::min(12 * M, std::max(eff_becap, batch_B * 12)));
                     }
                     route12(nullptr,keep);
                 }
@@ -11594,13 +11596,14 @@ struct Q4Engine {
                     (layer < batch_ecap_outer || layer >= Q4Plan::NUM_LAYERS - batch_ecap_outer);
                 const int eff_becap_dec = (bmeta_dev && batch_B >= 2 && moe_ecap == 0 && batch_ecap >= 8 && batch_ecap < 256 && !is_b_outer_dec) ? batch_ecap : 0;
                 if (eff_becap_dec > 0) {
-                    moe_batch_ecap_mass_k<<<M, 32, 0, stream>>>(router_out, sh_gate_sig, d_batch_exp_mass, M);
+                    const int rps = std::max(1, batch_Mb);
+                    moe_batch_ecap_mass_k<<<M, 32, 0, stream>>>(router_out, sh_gate_sig, d_batch_exp_mass, M, rps, Q4Plan::TOP_K, nullptr);
                     moe_batch_ecap_select_k<<<1, 256, 0, stream>>>(d_batch_exp_mass, d_batch_exp_keep, eff_becap_dec);
                     moe_router_topk_warp_masked_k<<<M, 32, 0, stream>>>(router_out, d_batch_exp_keep, topk_ids, topk_wts, M, Q4Plan::TOP_K);
                     moe_build_buckets_dyn_k<<<1, 256, 0, stream>>>(
                         topk_ids, topk_wts, moe_active_exps, moe_active_offs, moe_num_active,
                         moe_exp_counts, moe_exp_toks, moe_exp_slots, moe_exp_wts, M);
-                    eff_ecap = eff_becap_dec;
+                    eff_ecap = std::min(256, std::min(Q4Plan::TOP_K * M, std::max(eff_becap_dec, batch_B * Q4Plan::TOP_K)));
                 } else if (use_fast_sam_rt) {
                     // Engine V5.4 Multi-CTA Parallel SAM Router (48-SM parallel, -3.6 ms/step @ M=160, 100% bit-exact!)
                     router_zeroed_amax = true;
@@ -11696,10 +11699,11 @@ struct Q4Engine {
                     (layer < batch_ecap_outer || layer >= Q4Plan::NUM_LAYERS - batch_ecap_outer);
                 const int eff_becap = (bmeta_dev && batch_B >= 2 && batch_ecap >= 8 && batch_ecap < 256 && !is_b_outer) ? batch_ecap : 0;
                 if (eff_becap > 0) {
-                    moe_batch_ecap_mass_k<<<M, 32, 0, stream>>>(router_out, sh_gate_sig, d_batch_exp_mass, M);
+                    const int rps = std::max(1, batch_Mb);
+                    moe_batch_ecap_mass_k<<<M, 32, 0, stream>>>(router_out, sh_gate_sig, d_batch_exp_mass, M, rps, Q4Plan::TOP_K, nullptr);
                     moe_batch_ecap_select_k<<<1, 256, 0, stream>>>(d_batch_exp_mass, d_batch_exp_keep, eff_becap);
                     moe_router_topk_warp_masked_k<<<M, 32, 0, stream>>>(router_out, d_batch_exp_keep, topk_ids, topk_wts, M, Q4Plan::TOP_K);
-                    eff_ecap = eff_becap;
+                    eff_ecap = std::min(256, std::min(Q4Plan::TOP_K * M, std::max(eff_becap, batch_B * Q4Plan::TOP_K)));
                 } else if (M >= 64) {
                     const float s_pf_moe_min_w = astra::layer_tau<Q4Plan::NUM_LAYERS>(layer);
                     const int s_pf_moe_kmin = tau_counts ? 2 : w8_prefill_kmin(getenv("Q4_PF_MOE_KMIN"));

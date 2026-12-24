@@ -35,7 +35,7 @@ All metrics below are from one continuous, strictly offline run of the single de
 - **Zero-Loss Single Build (`11/12` Quality, `10.33 s` C=4, `480.8 tok/s` C=8):**
   - Keeps exact V8.2 decode weights (`osaq295` `2.95/3.30 bpw` + `--moe-qtip-safe25b`) and Top-12 thinking-only routing.
   - Enables `HOT32K=1` (`0 / 34,939` greedy BF16 misses at `temperature = 0`; exact BF16 Top-K `w19_stoch` automatically runs at `temperature > 0`), overlapped LM head (`Q4_W18_LM_OVERLAP=1`), and tuned 24-branch verification widths (`Q4_W16_TRIALS=24-10-1-1-0-0-0-14-0`).
-  - Defaults multi-request Batch-LOD expert capping (`--batch-ecap 36 --batch-ecap-outer 4`, guarded strictly to `batch_B >= 2` so single-stream `B = 1` output is untouched), ragged short prefill (`Q4_RAGGED_SHORT_PF=1`), and burst coalescing (`Q4_BURST_WAIT_MS=3`, `Q4_BURST_NEXT_MS=2`).
+  - Defaults multi-request Anchor-Exact Batch-LOD expert capping (`--batch-ecap 36 --batch-ecap-outer 4`, guarded strictly to `batch_B >= 2` so single-stream `B = 1` output is untouched; preserves `0-ULP` exact anchor-row routing across every active slot with per-slot `1/M_b` normalized draft-tree tail capping), ragged short prefill (`Q4_RAGGED_SHORT_PF=1`), and burst coalescing (`Q4_BURST_WAIT_MS=3`, `Q4_BURST_NEXT_MS=2`).
 - **RFC 9112 Chunked SSE & Serving Hardening (`src/aldrise_q4_http.cpp`, `server/server_ipc.py`):**
   - Proper HTTP/1.1 `Transfer-Encoding: chunked` SSE streaming with explicit `0\r\n\r\n` terminator, `Cache-Control: no-cache, no-transform`, `X-Accel-Buffering: no`, `TCP_NODELAY`, `EAGAIN/POLLOUT` write retry, chunked request body parsing, and instant `Expect: 100-continue`.
   - **Native Zero-Python CUDA Vision + Video (Issue #38 Fix):** `build/q4_engine` + `build/q4_http` now natively serve full Qwen4 image and video inputs (`image_url`, `image`, `video_url`, `video`, `tool`-role screenshots) via a pure-CUDA 27-layer BF16 ViT (`src/q4_vision.cu`, zero register spills, `cos = 0.9977` vs PyTorch FP32, `14.25 ms` warm) and zero-dependency C++ media decoder/preprocessor (`src/q4_media_decode.h`, `stb_image.h` + optional `libwebp`/`ffmpeg`). Lazy-loaded on the first multimodal request (`Q4_VISION_PRELOAD=1` to preload at startup) with `0 B` VRAM and `0 ms` overhead on pure-text workloads.
@@ -100,7 +100,7 @@ Set these variables on either launcher command. No rebuild is required.
 | `MOE_DECODE_THINKING_ONLY` | `1` | Top-12 for reasoning and Top-8 for answers. Set `0` for the same width throughout. Top-8 automatically defaults to `0`. |
 | `DENSE_KEEP_OUT` | `0` | Decode output precision. Choose 0 for K7, 1 for FP8 attention, 2 for FP8, 3 for BF16, 4 for W8G32 GDN with BF16 attention or 5 for W8G32. |
 | `HOT32K` | `1` | `1` enables the 1-bit sign-sketch first pass + 32K hot vocab (`0/34,939` greedy misses at `T=0`; exact BF16 `w19_stoch` runs at `T>0`). `0` uses exact PCA-32 + 16-segment SoA bounds only. |
-| `BATCH_ECAP` | `36` | Multi-request (`batch_B >= 2` only) Batch-LOD expert cap across interior layers (`BATCH_ECAP_OUTER=4` protects the first 4 and last 4 layers). Set `0` to disable. |
+| `BATCH_ECAP` | `36` | Multi-request (`batch_B >= 2` only) Anchor-Exact Batch-LOD expert cap across interior layers (`BATCH_ECAP_OUTER=4` protects the first 4 and last 4 layers). Always retains every slot's exact anchor Top-`K` union (`0-ULP` anchor parity) with per-slot normalized (`1/M_b`) draft-tree tail voting. Set `0` to disable. |
 
 For example, check the sidecars for the default V8.3 configuration:
 

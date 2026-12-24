@@ -689,17 +689,23 @@ __global__ void q4_sh_gate_skip_moe_k(
 }
 
 // ============================================================================
-// ALDRISE Batch-LOD (C=64 Global Batch Expert-Cap): 3 tiny CUDA-Graph-safe kernels!
-// Exact mathematical parity to heterogeneous Batch-LOD:
-//   1. Accumulate exact softmax routing mass per expert across all M tokens
-//   2. 256-thread descending bitonic sort in SMEM -> top `batch_ecap` experts kept + zero mass buffer
-//   3. Exact Top-8 re-selection from kept experts + renormalization to sum=1 (ZERO token drop!)
+// ALDRISE Batch-LOD (Anchor-Exact Union + Per-Slot Fair Voting): 3 CUDA-Graph-safe kernels!
+//   1. Accumulate per-slot normalized (1/M_b) softmax mass per expert + protect
+//      every active slot's committed anchor row (m % M_b == 0) via sentinel mass
+//   2. 256-thread descending bitonic sort in SMEM -> keep union of top `batch_ecap`
+//      experts and all anchor-protected experts + reset mass buffer
+//   3. Exact Top-K re-selection from kept experts + renormalization to sum=1 (0-ULP anchor parity!)
 // ============================================================================
+static constexpr float kBatchEcapAnchorSentinel = 4096.0f;
+
 __global__ void moe_batch_ecap_mass_k(
     const float* __restrict__ router_shg, // [M, 272]
     float* __restrict__ sh_gate_sig,      // [M]
     float* __restrict__ d_exp_mass,       // [256] zero-initialized, reset by select_k
-    int M
+    int M,
+    int rows_per_slot = 1,
+    int anchor_k_max = 8,
+    const unsigned long long* __restrict__ think_mask = nullptr
 ) {
     const int m = blockIdx.x;
     if (m >= M) return;
@@ -707,26 +713,68 @@ __global__ void moe_batch_ecap_mass_k(
     const float* row_p = router_shg + static_cast<int64_t>(m) * 272;
     if (lane == 0) sh_gate_sig[m] = eng_sigmoid(row_p[256]);
 
+    float raw[8];
     float v[8];
     float lmax = -1e30f;
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        v[i] = row_p[lane * 8 + i];
-        lmax = fmaxf(lmax, v[i]);
+        raw[i] = row_p[lane * 8 + i];
+        lmax = fmaxf(lmax, raw[i]);
     }
     #pragma unroll
     for (int o = 16; o > 0; o >>= 1) lmax = fmaxf(lmax, __shfl_xor_sync(0xffffffffu, lmax, o));
     float lsum = 0.0f;
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        v[i] = expf(v[i] - lmax);
+        v[i] = expf(raw[i] - lmax);
         lsum += v[i];
     }
     lsum = eng_warp_sum(lsum);
-    float inv = 1.0f / (lsum + 1e-12f);
+    const float inv = 1.0f / (lsum + 1e-12f);
+
+    const int rps = (rows_per_slot > 0) ? rows_per_slot : 1;
+    const float slot_w = 1.0f / static_cast<float>(rps);
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        atomicAdd(&d_exp_mass[lane * 8 + i], v[i] * inv);
+        v[i] *= inv;
+        atomicAdd(&d_exp_mass[lane * 8 + i], v[i] * slot_w);
+    }
+
+    // Protect each slot's committed anchor token (m % rps == 0) with exact tie-breaking
+    // matching w32::route12 (raw logits for Top-12) or moe_router_topk_warp_masked_k (softmax).
+    if ((m % rps) == 0 && anchor_k_max > 0) {
+        const int slot_idx = m / rps;
+        int keff = (anchor_k_max <= 12) ? anchor_k_max : 12;
+        if (think_mask && slot_idx < 64 && !(((*think_mask) >> slot_idx) & 1ull) && keff > 8) {
+            keff = 8;
+        }
+        float x[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            x[i] = (anchor_k_max > 8) ? raw[i] : v[i];
+        }
+        #pragma unroll 1
+        for (int k = 0; k < keff; ++k) {
+            float best_v = -CUDART_INF_F;
+            int best_id = 256;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                if (x[i] > best_v) {
+                    best_v = x[i];
+                    best_id = lane * 8 + i;
+                }
+            }
+            unsigned bits = __float_as_uint(best_v == 0.0f ? 0.0f : best_v);
+            unsigned key = bits ^ ((bits >> 31) ? 0xffffffffu : 0x80000000u);
+            unsigned best_key = __reduce_max_sync(0xffffffffu, key);
+            int winner = __reduce_min_sync(0xffffffffu, (key == best_key) ? best_id : 256);
+            if (lane == 0 && winner < 256) {
+                atomicAdd(&d_exp_mass[winner], kBatchEcapAnchorSentinel);
+            }
+            if ((winner >> 3) == lane) {
+                x[winner & 7] = -CUDART_INF_F;
+            }
+        }
     }
 }
 
@@ -760,7 +808,7 @@ __global__ void moe_batch_ecap_select_k(
             __syncthreads();
         }
     }
-    d_exp_keep[s_idx[tid]] = (tid < batch_ecap) ? 1u : 0u;
+    d_exp_keep[s_idx[tid]] = (tid < batch_ecap || s_val[tid] >= kBatchEcapAnchorSentinel) ? 1u : 0u;
 }
 
 __global__ void moe_router_topk_warp_masked_k(
