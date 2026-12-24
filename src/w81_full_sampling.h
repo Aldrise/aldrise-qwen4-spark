@@ -4,8 +4,9 @@
 namespace w81_full {
 constexpr int Tile=256;
 
-inline bool needs_row(float temperature,int top_k,float penalty,bool packed) {
-    return penalty!=0.f || (temperature>0.f && (top_k<=0 || top_k>(packed ? 32 : 64)));
+inline bool needs_row(float temperature,int top_k,float penalty,bool packed,float rep_penalty=1.0f) {
+    const bool has_rep = (rep_penalty != 1.0f && rep_penalty > 0.0f);
+    return penalty!=0.f || has_rep || (temperature>0.f && (top_k<=0 || top_k>(packed ? 32 : 64)));
 }
 
 #ifdef __CUDACC__

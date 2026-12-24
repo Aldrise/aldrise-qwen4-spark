@@ -17,6 +17,7 @@ from collections import OrderedDict
 import hashlib
 import io
 import json
+import math
 import os
 import queue
 import re
@@ -1118,6 +1119,20 @@ def create_app(
             presence_penalty = 0.0
         return temp, top_p, top_k, seed, rsm_mode, presence_penalty
 
+    def _extract_repetition_penalty(req: dict[str, Any]) -> tuple[float, str | None]:
+        rp_raw = req.get("repetition_penalty", None)
+        if rp_raw is None:
+            return 1.0, None
+        if isinstance(rp_raw, bool):
+            return 1.0, "repetition_penalty must be a finite number in (0, 10]"
+        try:
+            rp = float(rp_raw)
+        except (TypeError, ValueError):
+            return 1.0, "repetition_penalty must be a finite number in (0, 10]"
+        if not math.isfinite(rp) or rp <= 0.0 or rp > 10.0:
+            return 1.0, "repetition_penalty must be a finite number in (0, 10]"
+        return rp, None
+
     def _split_qwen3_reasoning(gen_ids: list[int], prompt_ends_with_think: bool, preserve_tool_tags: bool = False) -> tuple[str | None, str]:
         def _dec_content(ids: list[int]) -> str:
             if not preserve_tool_tags:
@@ -1302,6 +1317,7 @@ def create_app(
         vis_payload: bytes | None = None,
         wake_cb=None,
         tok_lps: list | None = None,
+        repetition_penalty: float = 1.0,
     ):
         # tok_lps (IPC flag 16): one (id, logprob) list per generated token, appended before the token is queued.
         q: queue.Queue = queue.Queue()
@@ -1363,6 +1379,8 @@ def create_app(
                         if cancelled.is_set():
                             raise ConnectionAbortedError("Client disconnected")
                         s.settimeout(ipc_send_timeout_s)
+                        has_rp = abs(float(repetition_penalty) - 1.0) > 1e-6
+                        eff_flags = (int(flags) | (512 if has_rp else 0)) & 0xFFFFFFFF
                         hdr = struct.pack(
                             REQ_HDR_FMT,
                             max_tokens,
@@ -1375,7 +1393,7 @@ def create_app(
                             len(prompt_ids),
                             float(presence_penalty),
                             int(cache_salt_u64) & 0xFFFFFFFFFFFFFFFF,
-                            int(flags) & 0xFFFFFFFF,
+                            eff_flags,
                         )
                         if isinstance(prompt_ids, array.array):
                             payload = prompt_ids.tobytes()
@@ -1384,10 +1402,8 @@ def create_app(
                             if sys.byteorder != "little":
                                 arr_i.byteswap()
                             payload = arr_i.tobytes()
-                        if vis_payload:
-                            s.sendall(hdr + payload + vis_payload)
-                        else:
-                            s.sendall(hdr + payload)
+                        rp_bytes = struct.pack("<f", float(repetition_penalty)) if has_rp else b""
+                        s.sendall(hdr + payload + (vis_payload or b"") + rp_bytes)
                         s.settimeout(0.05)
                         rx_buf = bytearray()
                         done_pkt = None
@@ -1563,12 +1579,14 @@ def create_app(
         vis_payload: bytes | None = None,
         tok_lps: list | None = None,
         raw_request: Request | None = None,
+        repetition_penalty: float = 1.0,
     ):
         q, abort_fn = _start_ipc_batch_queue(
             prompt_ids, max_tokens, temp, top_p, top_k, seed, rsm_mode,
             priority=priority, yield_ms=yield_ms, presence_penalty=presence_penalty,
             req_eos_id=req_eos_id, cache_salt_u64=cache_salt_u64, flags=flags,
             vis_payload=vis_payload, tok_lps=tok_lps if (flags & 24) == 24 else None,
+            repetition_penalty=repetition_penalty,
         )
         next_check = time.monotonic()
         try:
@@ -1615,6 +1633,7 @@ def create_app(
         flags: int = 0,
         vis_payload: bytes | None = None,
         tok_lps: list | None = None,
+        repetition_penalty: float = 1.0,
     ):
         loop = asyncio.get_running_loop()
         wake_ev = asyncio.Event()
@@ -1631,6 +1650,7 @@ def create_app(
             priority=priority, yield_ms=yield_ms, presence_penalty=presence_penalty,
             req_eos_id=req_eos_id, cache_salt_u64=cache_salt_u64, flags=flags,
             vis_payload=vis_payload, wake_cb=_wake, tok_lps=tok_lps if (flags & 24) == 24 else None,
+            repetition_penalty=repetition_penalty,
         )
         try:
             while True:
@@ -1680,12 +1700,14 @@ def create_app(
         vis_payload: bytes | None = None,
         tok_lps: list | None = None,
         raw_request: Request | None = None,
+        repetition_penalty: float = 1.0,
     ):
         for code, payload in stream_ipc_token_batches(
             prompt_ids, max_tokens, temp, top_p, top_k, seed, rsm_mode,
             priority=priority, yield_ms=yield_ms, presence_penalty=presence_penalty,
             req_eos_id=req_eos_id, cache_salt_u64=cache_salt_u64, flags=flags,
             vis_payload=vis_payload, tok_lps=tok_lps, raw_request=raw_request,
+            repetition_penalty=repetition_penalty,
         ):
             if code < 0:
                 yield (-1, payload)
@@ -1900,6 +1922,9 @@ def create_app(
                                 detail="max_tokens=0 prompt-only scoring is not supported by the generation IPC; use prompt_logprobs without echo or send max_tokens>=1")
         max_tokens = _extract_max_tokens(req, 4096)
         temp, top_p, top_k, seed, rsm_mode, presence_penalty = _extract_sampling(req)
+        repetition_penalty, rp_err = _extract_repetition_penalty(req)
+        if rp_err:
+            return JSONResponse({"error": {"message": rp_err, "type": "invalid_request_error"}}, status_code=400)
         stream = bool(req.get("stream", False))
         ignore_eos = bool(req.get("ignore_eos", False))
         raw_stop = req.get("stop")
@@ -1956,6 +1981,7 @@ def create_app(
                 prompt_ids, max_tokens, temp, top_p, top_k, seed, rsm_mode,
                 presence_penalty=presence_penalty, req_eos_id=req_eos,
                 cache_salt_u64=cache_salt_u64, flags=flags, raw_request=raw_request,
+                repetition_penalty=repetition_penalty,
             ):
                 if tid < 0:
                     stats = st or {}
@@ -2002,7 +2028,7 @@ def create_app(
             async for code, payload in stream_ipc_token_batches_async(
                 raw_request, prompt_ids, max_tokens, temp, top_p, top_k, seed, rsm_mode,
                 presence_penalty=presence_penalty, req_eos_id=req_eos,
-                cache_salt_u64=cache_salt_u64,
+                cache_salt_u64=cache_salt_u64, repetition_penalty=repetition_penalty,
             ):
                 if code < 0:
                     stats = payload or {}
@@ -2488,6 +2514,9 @@ def create_app(
             max_tokens = min(max_tokens, 64)
         max_tokens = max(1, min(max_tokens, max_ctx - len(prompt_ids)))
         temp, top_p, top_k, seed, rsm_mode, presence_penalty = _extract_sampling(req)
+        repetition_penalty, rp_err = _extract_repetition_penalty(req)
+        if rp_err:
+            return JSONResponse({"error": {"message": rp_err, "type": "invalid_request_error"}}, status_code=400)
         stream = bool(req.get("stream", False))
         ignore_eos = bool(req.get("ignore_eos", False))
         req_eos = 0x7FFFFFFF if ignore_eos else eos_id
@@ -2517,6 +2546,7 @@ def create_app(
                 priority=req_priority, yield_ms=req_yield_ms, presence_penalty=presence_penalty,
                 req_eos_id=req_eos, cache_salt_u64=cache_salt_u64, flags=chat_flags,
                 vis_payload=vis_payload, tok_lps=tok_lps, raw_request=raw_request,
+                repetition_penalty=repetition_penalty,
             )
             if logprobs_top is not None:
                 token_source = _with_token_logprobs(token_source, tok_lps, logprobs_top, lp_out)
@@ -2617,7 +2647,7 @@ def create_app(
                 raw_request, prompt_ids, max_tokens, temp, top_p, top_k, seed, rsm_mode,
                 priority=req_priority, yield_ms=req_yield_ms, presence_penalty=presence_penalty,
                 req_eos_id=req_eos, cache_salt_u64=cache_salt_u64, flags=chat_flags,
-                vis_payload=vis_payload, tok_lps=tok_lps,
+                vis_payload=vis_payload, tok_lps=tok_lps, repetition_penalty=repetition_penalty,
             )
             if logprobs_top is not None:
                 token_source = _with_token_logprobs_async(token_source, tok_lps, logprobs_top, lp_out)
@@ -2950,6 +2980,9 @@ def create_app(
             max_tokens = min(max_tokens, 64)
         max_tokens = max(1, min(max_tokens, max_ctx - len(prompt_ids)))
         temp, top_p, top_k, seed, rsm_mode, presence_penalty = _extract_sampling(req)
+        repetition_penalty, rp_err = _extract_repetition_penalty(req)
+        if rp_err:
+            return JSONResponse({"error": {"message": rp_err, "type": "invalid_request_error"}}, status_code=400)
         stream = bool(req.get("stream", False))
         stop_seqs = [str(s) for s in (req.get("stop_sequences") or []) if isinstance(s, str) and s]
         cache_salt_u64 = _hash_cache_salt(req)
@@ -2968,7 +3001,7 @@ def create_app(
                 prompt_ids, max_tokens, temp, top_p, top_k, seed, rsm_mode,
                 priority=req_priority, yield_ms=req_yield_ms, presence_penalty=presence_penalty,
                 req_eos_id=eos_id, cache_salt_u64=cache_salt_u64, flags=chat_flags,
-                vis_payload=vis_payload, raw_request=raw_request,
+                vis_payload=vis_payload, raw_request=raw_request, repetition_penalty=repetition_penalty,
             ):
                 if tid < 0:
                     stats = st or {}
@@ -3189,7 +3222,7 @@ def create_app(
                 raw_request, prompt_ids, max_tokens, temp, top_p, top_k, seed, rsm_mode,
                 priority=req_priority, yield_ms=req_yield_ms, presence_penalty=presence_penalty,
                 req_eos_id=eos_id, cache_salt_u64=cache_salt_u64, flags=chat_flags,
-                vis_payload=vis_payload,
+                vis_payload=vis_payload, repetition_penalty=repetition_penalty,
             ):
                 if code < 0:
                     for frm in _flush_utf8(force=True):

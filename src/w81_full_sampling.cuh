@@ -16,10 +16,16 @@ struct Row {
     int invalid;
 };
 
-static __global__ void prepare(Row* w,const float* logits,float penalty,const uint8_t* seen) {
+static __global__ void prepare(Row* w,const float* logits,float penalty,const uint8_t* seen,float rep_penalty=1.0f) {
     const int i=blockIdx.x*Tile+threadIdx.x;
     if(i>=Vocab) return;
-    const float z=(seen && seen[i]) ? __fsub_rn(logits[i],penalty) : logits[i];
+    float z=logits[i];
+    if(seen && seen[i]) {
+        if(rep_penalty!=1.0f && rep_penalty>0.0f) {
+            z=(z>0.0f) ? (z/rep_penalty) : (z*rep_penalty);
+        }
+        if(penalty!=0.0f) z=__fsub_rn(z,penalty);
+    }
     if(!isfinite(z)) atomicExch(&w->invalid,1);
     w->logits[i]=z;
     w->ids[i]=i;

@@ -192,6 +192,7 @@ struct SamplingParams {
     float top_p = 1.0f;
     int32_t top_k = 0;
     float presence_penalty = 0.0f;
+    float repetition_penalty = 1.0f;
     uint64_t seed = 42;
     RsmMode rsm = RsmMode::BLOCK;
     LmHeadMode lm_mode = LmHeadMode::EXACT;
@@ -13195,12 +13196,15 @@ __global__ void gpu_build_dist_top96_k(
     const uint8_t* __restrict__ d_gen_seen = nullptr,
     const int32_t* __restrict__ d_draft_toks = nullptr,
     const int32_t* __restrict__ d_tree_parent = nullptr,
-    int rank_stride_m = 0, bool certified_tp1=false
+    int rank_stride_m = 0, bool certified_tp1=false,
+    float repetition_penalty = 1.0f
 ) {
     const int m = blockIdx.x;
     const int tid = threadIdx.x; // 0..127
     const int n_cand = tp_size * ENG_RDMA_TOPK; // 32 (TP1), 64 (TP2), 96 (TP3), 128 (TP4)
     const int eff_M = (rank_stride_m > 0) ? rank_stride_m : M;
+    const bool has_rep = (repetition_penalty != 1.0f && repetition_penalty > 0.0f);
+    const bool has_pen = (presence_penalty != 0.0f || has_rep);
     __shared__ float sv[128];
     __shared__ int32_t si[128];
     __shared__ float sorted_v[32];
@@ -13212,7 +13216,7 @@ __global__ void gpu_build_dist_top96_k(
         uint64_t p = gathered[r * (eff_M * ENG_RDMA_TOPK) + m * ENG_RDMA_TOPK + c];
         float v = unpack_packed_val(p);
         int32_t id = static_cast<int32_t>(p & 0xFFFFFFFFull);
-        if (presence_penalty != 0.0f && d_gen_seen != nullptr && id >= 0 && id < Q4Plan::VOCAB_SIZE) {
+        if (has_pen && d_gen_seen != nullptr && id >= 0 && id < Q4Plan::VOCAB_SIZE) {
             bool seen = (d_gen_seen[id] != 0u);
             if (!seen && d_draft_toks != nullptr && m > 0) {
                 if (d_tree_parent != nullptr) {
@@ -13227,14 +13231,17 @@ __global__ void gpu_build_dist_top96_k(
                     }
                 }
             }
-            if (seen) v -= presence_penalty;
+            if (seen) {
+                if (has_rep) v = (v > 0.0f) ? (v / repetition_penalty) : (v * repetition_penalty);
+                if (presence_penalty != 0.0f) v -= presence_penalty;
+            }
         }
         sv[tid] = v;
         si[tid] = id;
     }
     __syncthreads();
 
-    if (tp_size == 1 && presence_penalty == 0.0f) {
+    if (tp_size == 1 && !has_pen) {
         // Phase 13D: on TP=1, d_local_top32 is already sorted descending Top-32 -> skip O(32^2) rank sort!
         if (tid < 32) {
             sorted_v[tid] = sv[tid];

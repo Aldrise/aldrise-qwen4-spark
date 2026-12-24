@@ -2375,6 +2375,7 @@ struct IpcParams {
     int priority = 0;
     double yield_ms = 0.0;
     const std::vector<uint8_t>* vis_payload = nullptr;
+    float repetition_penalty = 1.0f;
 };
 
 static double monotonic_ms() {
@@ -2463,7 +2464,8 @@ static bool ipc_generate(const std::string& sock_path,
     hdr.prompt_len = (uint32_t)prompt_ids.size();
     hdr.presence_penalty = params.presence_penalty;
     hdr.cache_salt = params.cache_salt;
-    hdr.flags = params.flags;
+    const bool send_rep_pen = std::fabs(params.repetition_penalty - 1.0f) > 1e-6f;
+    hdr.flags = params.flags | (send_rep_pen ? 512u : 0u);
 
     if (!send_all_fd(fd, &hdr, sizeof(hdr))) {
         err = "IPC send hdr failed";
@@ -2480,6 +2482,13 @@ static bool ipc_generate(const std::string& sock_path,
     if (params.vis_payload && !params.vis_payload->empty()) {
         if (!send_all_fd(fd, params.vis_payload->data(), params.vis_payload->size())) {
             err = "IPC send vision payload failed";
+            ::close(fd);
+            return false;
+        }
+    }
+    if (send_rep_pen) {
+        if (!send_all_fd(fd, &params.repetition_penalty, sizeof(float))) {
+            err = "IPC send repetition_penalty failed";
             ::close(fd);
             return false;
         }
@@ -3327,6 +3336,8 @@ struct Sampling {
     uint64_t seed = 0;
     uint32_t rsm_mode = 0;
     float presence_penalty = 0.0f;
+    float repetition_penalty = 1.0f;
+    bool invalid_repetition_penalty = false;
 };
 
 static Sampling extract_sampling(const JVal& root, const std::string& default_rsm) {
@@ -3361,6 +3372,14 @@ static Sampling extract_sampling(const JVal& root, const std::string& default_rs
     s.rsm_mode = (rsm_str == "standard") ? 1u : 0u;
     const JVal* pp_j = root.find("presence_penalty");
     s.presence_penalty = (pp_j && pp_j->type != JVal::NUL) ? (float)jval_to_double(pp_j, 0.0) : 0.0f;
+    const JVal* rp_j = root.find("repetition_penalty");
+    if (rp_j && rp_j->type != JVal::NUL) {
+        if (rp_j->type == JVal::NUM && std::isfinite(rp_j->num) && rp_j->num > 0.0 && rp_j->num <= 10.0) {
+            s.repetition_penalty = (float)rp_j->num;
+        } else {
+            s.invalid_repetition_penalty = true;
+        }
+    }
     return s;
 }
 
@@ -3971,11 +3990,257 @@ struct ParsedToolCallOut {
     std::string arguments_json;
 };
 
+static bool env_flag_default_true(const char* name) {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return true;
+    std::string s = lower_ascii(trim_ascii(v));
+    return !(s == "0" || s == "false" || s == "no" || s == "off");
+}
+
+static int env_int_default(const char* name, int def) {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return def;
+    char* endp = nullptr;
+    long lv = std::strtol(v, &endp, 10);
+    if (!endp || endp == v || lv < 0 || lv > 1000000) return def;
+    return (int)lv;
+}
+
+static bool q4_bare_json_tool_fallback_enabled() {
+    return env_flag_default_true("Q4_BARE_JSON_TOOL_FALLBACK");
+}
+
+static std::string canonicalize_json_val(const JVal& v) {
+    switch (v.type) {
+        case JVal::NUL: return "null";
+        case JVal::BOOL: return v.b ? "true" : "false";
+        case JVal::NUM: {
+            if (!v.num_raw.empty()) {
+                if (v.num_raw.find('.') == std::string::npos &&
+                    v.num_raw.find('e') == std::string::npos &&
+                    v.num_raw.find('E') == std::string::npos) return v.num_raw;
+            }
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "%.17g", v.num);
+            return std::string(buf);
+        }
+        case JVal::STR: return "\"" + json_escape(v.str) + "\"";
+        case JVal::ARR: {
+            std::string out = "[";
+            for (size_t i = 0; i < v.arr.size(); ++i) {
+                if (i) out += ",";
+                out += canonicalize_json_val(v.arr[i]);
+            }
+            out += "]";
+            return out;
+        }
+        case JVal::INT_ARR: {
+            std::string out = "[";
+            for (size_t i = 0; i < v.int_arr.size(); ++i) {
+                if (i) out += ",";
+                out += std::to_string(v.int_arr[i]);
+            }
+            out += "]";
+            return out;
+        }
+        case JVal::OBJ: {
+            std::vector<size_t> order(v.obj.size());
+            for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+            std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                return v.obj[a].first < v.obj[b].first;
+            });
+            std::string out = "{";
+            for (size_t i = 0; i < order.size(); ++i) {
+                if (i) out += ",";
+                const auto& kv = v.obj[order[i]];
+                out += "\"" + json_escape(kv.first) + "\":" + canonicalize_json_val(kv.second);
+            }
+            out += "}";
+            return out;
+        }
+    }
+    return "null";
+}
+
+static std::string canonicalize_json_str(const std::string& raw) {
+    std::string trimmed = trim_ws(raw);
+    if (trimmed.empty()) return "{}";
+    JVal v;
+    JsonParser jp(trimmed.data(), trimmed.size());
+    if (jp.parse(v)) return canonicalize_json_val(v);
+    return trimmed;
+}
+
+static std::string canonical_history_tc_sig(const std::vector<ChatToolCall>& calls) {
+    std::string sig;
+    for (size_t i = 0; i < calls.size(); ++i) {
+        if (i) sig += "\n";
+        sig += calls[i].name + "\t" + canonicalize_json_val(calls[i].arguments);
+    }
+    return sig;
+}
+
+static std::string canonical_parsed_tc_sig(const std::vector<ParsedToolCallOut>& calls) {
+    std::string sig;
+    for (size_t i = 0; i < calls.size(); ++i) {
+        if (i) sig += "\n";
+        sig += calls[i].name + "\t" + canonicalize_json_str(calls[i].arguments_json);
+    }
+    return sig;
+}
+
+static std::string truncate_snippet_utf8(const std::string& raw, size_t max_bytes = 320) {
+    std::string s = trim_ws(raw);
+    for (char& c : s) {
+        if (c == '\r' || c == '\n' || c == '\t') c = ' ';
+    }
+    if (s.size() <= max_bytes) return s;
+    size_t cut = max_bytes;
+    while (cut > 0 && ((unsigned char)s[cut] & 0xC0) == 0x80) --cut;
+    if (cut == 0) cut = max_bytes;
+    return s.substr(0, cut) + "...";
+}
+
+struct ToolLoopAnalysis {
+    int trailing_dup_count = 0;
+    std::string last_tc_sig;
+    std::string last_tool_name;
+    std::string last_tool_snippet;
+};
+
+static ToolLoopAnalysis analyze_trailing_tool_loop(const std::vector<ChatMessage>& msgs) {
+    ToolLoopAnalysis res;
+    int i = (int)msgs.size() - 1;
+    bool saw_trailing_tool = false;
+    while (i >= 0 && (msgs[i].role == "tool" || msgs[i].role == "system")) {
+        if (msgs[i].role == "tool") {
+            saw_trailing_tool = true;
+            if (res.last_tool_snippet.empty() && !msgs[i].content.empty()) {
+                res.last_tool_snippet = truncate_snippet_utf8(msgs[i].content, 320);
+            }
+        }
+        --i;
+    }
+    if (!saw_trailing_tool || i < 0 || msgs[i].role != "assistant" || msgs[i].tool_calls.empty()) {
+        return res;
+    }
+    res.last_tc_sig = canonical_history_tc_sig(msgs[i].tool_calls);
+    res.last_tool_name = msgs[i].tool_calls[0].name;
+    res.trailing_dup_count = 1;
+    --i;
+    while (i >= 0) {
+        while (i >= 0 && (msgs[i].role == "tool" || msgs[i].role == "system")) --i;
+        if (i < 0 || msgs[i].role != "assistant" || msgs[i].tool_calls.empty()) break;
+        if (canonical_history_tc_sig(msgs[i].tool_calls) != res.last_tc_sig) break;
+        ++res.trailing_dup_count;
+        --i;
+    }
+    return res;
+}
+
+static bool try_parse_bare_json_tool_calls(const std::string& content_raw,
+                                           const JVal* tools,
+                                           std::vector<ParsedToolCallOut>& out_calls) {
+    out_calls.clear();
+    if (!tools || tools->type != JVal::ARR || tools->arr.empty()) return false;
+    std::unordered_set<std::string> declared_tools;
+    for (const auto& t : tools->arr) {
+        if (t.type != JVal::OBJ) continue;
+        const JVal* fn = t.find("function");
+        const JVal* nm = (fn && fn->type == JVal::OBJ) ? fn->find("name") : t.find("name");
+        if (nm && nm->type == JVal::STR && !nm->str.empty()) declared_tools.insert(nm->str);
+    }
+    if (declared_tools.empty()) return false;
+
+    std::string s = trim_ws(content_raw);
+    if (s.rfind("```", 0) == 0) {
+        size_t nl = s.find('\n');
+        if (nl == std::string::npos || nl + 3 > s.size()) return false;
+        std::string hdr = lower_ascii(trim_ws(s.substr(3, nl - 3)));
+        if (!hdr.empty() && hdr != "json") return false;
+        if (s.size() < nl + 4 || s.compare(s.size() - 3, 3, "```") != 0) return false;
+        std::string inner = s.substr(nl + 1, s.size() - (nl + 1) - 3);
+        if (inner.find("```") != std::string::npos) return false;
+        s = trim_ws(inner);
+    }
+    if (s.empty() || (s[0] != '{' && s[0] != '[')) return false;
+
+    JVal root;
+    JsonParser jp(s.data(), s.size());
+    if (!jp.parse(root)) return false;
+
+    std::vector<const JVal*> items;
+    if (root.type == JVal::OBJ) {
+        items.push_back(&root);
+    } else if (root.type == JVal::ARR && !root.arr.empty()) {
+        for (const auto& el : root.arr) items.push_back(&el);
+    } else {
+        return false;
+    }
+
+    std::vector<ParsedToolCallOut> parsed;
+    parsed.reserve(items.size());
+    for (const JVal* it : items) {
+        if (!it || it->type != JVal::OBJ) return false;
+        const JVal* fn_obj = it;
+        const JVal* f_nested = it->find("function");
+        const JVal* t_fld = it->find("type");
+        if (f_nested && f_nested->type == JVal::OBJ) {
+            if (t_fld && (t_fld->type != JVal::STR || t_fld->str != "function")) return false;
+            for (const auto& kv : it->obj) {
+                if (kv.first != "id" && kv.first != "type" && kv.first != "function") return false;
+            }
+            fn_obj = f_nested;
+        } else {
+            for (const auto& kv : it->obj) {
+                if (kv.first != "name" && kv.first != "arguments" &&
+                    kv.first != "parameters" && kv.first != "id" && kv.first != "type") {
+                    return false;
+                }
+            }
+        }
+
+        const JVal* nm = fn_obj->find("name");
+        if (!nm || nm->type != JVal::STR || declared_tools.find(nm->str) == declared_tools.end()) {
+            return false;
+        }
+        const JVal* ra = fn_obj->find("arguments");
+        if (!ra) ra = fn_obj->find("parameters");
+
+        std::string args_json = "{}";
+        if (ra && ra->type != JVal::NUL) {
+            if (ra->type == JVal::OBJ) {
+                args_json = json_dump_py(*ra);
+            } else if (ra->type == JVal::STR) {
+                std::string astr = trim_ws(ra->str);
+                JVal aobj;
+                JsonParser ajp(astr.data(), astr.size());
+                if (!ajp.parse(aobj) || aobj.type != JVal::OBJ) return false;
+                args_json = json_dump_py(aobj);
+            } else {
+                return false;
+            }
+        }
+
+        ParsedToolCallOut o;
+        const JVal* id_j = it->find("id");
+        o.id = (id_j && id_j->type == JVal::STR && !id_j->str.empty()) ? id_j->str : ("call_" + random_hex(12));
+        o.name = nm->str;
+        o.arguments_json = std::move(args_json);
+        parsed.push_back(std::move(o));
+    }
+
+    if (parsed.empty()) return false;
+    out_calls = std::move(parsed);
+    return true;
+}
+
 static void parse_tool_calls_output(const std::string& content_raw,
                                     const JVal* tools,
                                     std::string& cleaned,
                                     bool& content_is_null,
-                                    std::vector<ParsedToolCallOut>& out_calls) {
+                                    std::vector<ParsedToolCallOut>& out_calls,
+                                    bool allow_bare_json = false) {
     out_calls.clear();
     content_is_null = false;
     // Build schema map name -> properties schema object
@@ -4105,6 +4370,12 @@ static void parse_tool_calls_output(const std::string& content_raw,
         }
     }
     if (!found_any) {
+        if (allow_bare_json && q4_bare_json_tool_fallback_enabled() &&
+            try_parse_bare_json_tool_calls(content_raw, tools, out_calls)) {
+            cleaned.clear();
+            content_is_null = true;
+            return;
+        }
         cleaned = content_raw;
         return;
     }
@@ -4272,6 +4543,56 @@ static void handle_chat_completions(ServerState& st, int cfd, const HttpRequest&
     std::vector<MediaInput> media_inputs;
     std::string nerr;
     normalize_messages(msgs_j, messages, media_inputs, nerr);
+
+    // Cross-turn assistant-message tool-call dedup guard (#40 / #42)
+    bool dedup_tool_calls = env_flag_default_true("ALDRISE_DEDUP_TOOL_CALLS");
+    if (const JVal* dtc = root.find("dedup_tool_calls")) {
+        if (dtc->type != JVal::NUL) dedup_tool_calls = jval_truthy(dtc);
+    }
+    int max_dup_cap = env_int_default("ALDRISE_MAX_DUP_TOOL_CALLS", 4);
+    if (const JVal* mdc = root.find("max_duplicate_tool_calls")) {
+        if (mdc->type == JVal::BOOL) {
+            send_json(cfd, 400, "Bad Request", make_error_body("max_duplicate_tool_calls must be a non-negative integer"));
+            return;
+        }
+        if (mdc->type != JVal::NUL) {
+            bool ok_num = (mdc->type == JVal::NUM &&
+                           mdc->num_raw.find('.') == std::string::npos &&
+                           mdc->num_raw.find('e') == std::string::npos &&
+                           mdc->num_raw.find('E') == std::string::npos);
+            int64_t v = ok_num ? jval_to_int(mdc, -1) : -1;
+            if (!ok_num || v < 0 || v > 1000000) {
+                send_json(cfd, 400, "Bad Request", make_error_body("max_duplicate_tool_calls must be a non-negative integer"));
+                return;
+            }
+            max_dup_cap = (int)v;
+        }
+    }
+    ToolLoopAnalysis loop_info;
+    if (dedup_tool_calls && !messages.empty()) {
+        loop_info = analyze_trailing_tool_loop(messages);
+        if (max_dup_cap > 0 && loop_info.trailing_dup_count >= max_dup_cap) {
+            std::string lmsg = "Cross-turn duplicate tool-call loop detected: '" + loop_info.last_tool_name +
+                               "' was repeated " + std::to_string(loop_info.trailing_dup_count) +
+                               " consecutive turns with identical arguments (max_duplicate_tool_calls=" +
+                               std::to_string(max_dup_cap) + "). Act on the existing tool result or adjust max_duplicate_tool_calls.";
+            send_json(cfd, 400, "Bad Request", make_error_body(lmsg, "loop_detected_error"));
+            return;
+        }
+        if (loop_info.trailing_dup_count >= 2) {
+            ChatMessage guard_msg;
+            guard_msg.role = "system";
+            guard_msg.content = "[Loop guard] You already called `" + loop_info.last_tool_name + "` " +
+                                std::to_string(loop_info.trailing_dup_count) +
+                                " consecutive times with identical arguments and received the tool result above";
+            if (!loop_info.last_tool_snippet.empty()) {
+                guard_msg.content += " (`" + loop_info.last_tool_snippet + "`)";
+            }
+            guard_msg.content += ". Do NOT call `" + loop_info.last_tool_name +
+                                 "` with the same arguments again. Use the result you already have or conclude.";
+            messages.push_back(std::move(guard_msg));
+        }
+    }
 
     // Template kwargs resolution (mirrors server_ipc.py lines 1975-2014)
     bool has_enable = false, enable = false;
@@ -4507,6 +4828,15 @@ static void handle_chat_completions(ServerState& st, int cfd, const HttpRequest&
     if (max_tokens < 1) max_tokens = 1;
     if (max_tokens > avail) max_tokens = avail;
     Sampling smp = extract_sampling(root, st.default_rsm);
+    if (smp.invalid_repetition_penalty) {
+        send_json(cfd, 400, "Bad Request", make_error_body("repetition_penalty must be a finite number in (0, 10]"));
+        return;
+    }
+    if (dedup_tool_calls && loop_info.trailing_dup_count >= 2) {
+        smp.repetition_penalty = std::max(smp.repetition_penalty, 1.10f);
+        smp.presence_penalty = std::max(smp.presence_penalty, 0.4f);
+    }
+    const bool allow_bare_json_tc = tools_truthy && !prompt_ends_with_think && q4_bare_json_tool_fallback_enabled();
     bool stream = root.bool_or("stream", false);
     bool ignore_eos = root.bool_or("ignore_eos", false);
     uint32_t req_eos = ignore_eos ? 0x7FFFFFFFu : (uint32_t)st.tok.id_eos;
@@ -4546,6 +4876,104 @@ static void handle_chat_completions(ServerState& st, int cfd, const HttpRequest&
     ip.priority = req_priority;
     ip.yield_ms = req_yield_ms;
     ip.vis_payload = vis_payload.empty() ? nullptr : &vis_payload;
+    ip.repetition_penalty = smp.repetition_penalty;
+
+    // Layer-2 post-generation duplicate tool-call intercept (#40 / #42).
+    // Returns true if an intercept attempt ran and replaced outputs (possibly clearing cand_tcs).
+    auto maybe_intercept_dup_tc = [&](std::vector<ParsedToolCallOut>& cand_tcs,
+                                      std::string& cand_clean,
+                                      bool& cand_is_null,
+                                      std::string& cand_reasoning,
+                                      bool& cand_saw_think,
+                                      std::vector<int32_t>& cur_gen_ids,
+                                      IpcStats& cur_stats,
+                                      bool stream_abort_check) -> bool {
+        if (!dedup_tool_calls || loop_info.trailing_dup_count < 1 || loop_info.last_tc_sig.empty()) return false;
+        if (!media_inputs.empty() || logprobs_top >= 0 || ignore_eos) return false;
+        if (cand_tcs.empty() || canonical_parsed_tc_sig(cand_tcs) != loop_info.last_tc_sig) return false;
+
+        std::vector<ChatMessage> retry_msgs = messages;
+        ChatMessage warn_msg;
+        warn_msg.role = "system";
+        warn_msg.content = "[Loop guard] You just attempted to re-run `" + loop_info.last_tool_name +
+                           "` with the exact same arguments as the previous turn";
+        if (!loop_info.last_tool_snippet.empty()) {
+            warn_msg.content += ", which already returned: `" + loop_info.last_tool_snippet + "`";
+        }
+        warn_msg.content += ". Do NOT re-run that identical tool call. Act on the existing tool result or provide your final response.";
+        retry_msgs.push_back(std::move(warn_msg));
+
+        std::vector<int32_t> retry_prompt_ids;
+        bool retry_ends_think = false;
+        std::string rterr;
+        if (!st.tok.encode_chat(retry_msgs, opts, retry_prompt_ids, retry_ends_think, rterr) ||
+            (int64_t)retry_prompt_ids.size() >= st.max_ctx) {
+            cand_tcs.clear();
+            cand_clean = "Stopped repeated identical tool call `" + loop_info.last_tool_name +
+                         "`; act on the existing tool result or adjust parameters.";
+            cand_is_null = false;
+            return true;
+        }
+
+        IpcParams retry_ip = ip;
+        int64_t ravail = (int64_t)st.max_ctx - (int64_t)retry_prompt_ids.size();
+        retry_ip.max_tokens = (int32_t)std::max<int64_t>(1, std::min<int64_t>(ip.max_tokens, ravail));
+        retry_ip.repetition_penalty = std::max(ip.repetition_penalty, 1.12f);
+        retry_ip.presence_penalty = std::max(ip.presence_penalty, 0.5f);
+        retry_ip.seed = ip.seed ^ 0x9e3779b97f4a7c15ULL;
+
+        std::vector<int32_t> rgen_ids;
+        IpcStats rstats;
+        rstats.wait_ms = st.slots.acquire(req_priority);
+        std::string rierr;
+        bool rok = ipc_generate(st.sock_path, retry_prompt_ids, retry_ip, stream_abort_check ? cfd : -1,
+            [&](const std::vector<int32_t>& burst) {
+                rgen_ids.insert(rgen_ids.end(), burst.begin(), burst.end());
+                return true;
+            }, rstats, rierr);
+        st.slots.release();
+
+        if (!rok || rstats.evicted || rgen_ids.empty()) {
+            cand_tcs.clear();
+            cand_clean = "Stopped repeated identical tool call `" + loop_info.last_tool_name +
+                         "`; act on the existing tool result or adjust parameters.";
+            cand_is_null = false;
+            return true;
+        }
+
+        bool rsaw_think = false;
+        std::string rreasoning, rcontent_raw;
+        split_qwen3_reasoning(st.tok, rgen_ids, retry_ends_think, tools_truthy,
+                              rsaw_think, rreasoning, rcontent_raw);
+        std::string rclean;
+        bool ris_null = false;
+        std::vector<ParsedToolCallOut> rtcs;
+        if (tools_truthy) {
+            parse_tool_calls_output(rcontent_raw, tools_j, rclean, ris_null, rtcs,
+                                    tools_truthy && !retry_ends_think && q4_bare_json_tool_fallback_enabled());
+        } else {
+            rclean = rcontent_raw;
+        }
+
+        if (!rtcs.empty() && canonical_parsed_tc_sig(rtcs) == loop_info.last_tc_sig) {
+            cand_tcs.clear();
+            cand_clean = !rclean.empty()
+                ? rclean
+                : ("Stopped repeated identical tool call `" + loop_info.last_tool_name +
+                   "`; act on the existing tool result or adjust parameters.");
+            cand_is_null = false;
+        } else {
+            cand_tcs = std::move(rtcs);
+            cand_clean = std::move(rclean);
+            cand_is_null = ris_null;
+            cand_reasoning = std::move(rreasoning);
+            cand_saw_think = rsaw_think;
+        }
+        cur_gen_ids = std::move(rgen_ids);
+        cur_stats.decode_ms += rstats.decode_ms;
+        cur_stats.prefill_ms += rstats.prefill_ms;
+        return true;
+    };
 
     if (!stream) {
         std::vector<int32_t> gen_ids;
@@ -4598,10 +5026,11 @@ static void handle_chat_completions(ServerState& st, int cfd, const HttpRequest&
         bool content_is_null = false;
         std::vector<ParsedToolCallOut> tool_calls;
         if (tools_truthy) {
-            parse_tool_calls_output(content_raw, tools_j, content_clean, content_is_null, tool_calls);
+            parse_tool_calls_output(content_raw, tools_j, content_clean, content_is_null, tool_calls, allow_bare_json_tc);
         } else {
             content_clean = content_raw;
         }
+        maybe_intercept_dup_tc(tool_calls, content_clean, content_is_null, reasoning, saw_think, gen_ids, stats, false);
         bool has_eos = !gen_ids.empty() && !ignore_eos && is_eos_stop_set(st.tok, gen_ids.back());
         bool emit_tool_calls = !tool_calls.empty() && !ignore_eos;
         std::string finish_reason;
@@ -4664,6 +5093,8 @@ static void handle_chat_completions(ServerState& st, int cfd, const HttpRequest&
     bool tc_mode = false;
     std::vector<int32_t> tc_ids;
     std::string ws_hold;
+    bool bare_json_disarmed = !allow_bare_json_tc;
+    std::string bare_json_buf;
     auto last_frame_t = std::chrono::steady_clock::now();
 
     auto send_frame = [&](const std::string& js) -> bool {
@@ -4691,7 +5122,42 @@ static void handle_chat_completions(ServerState& st, int cfd, const HttpRequest&
     };
     auto send_delta = [&](const std::string& text, bool think_phase) -> bool {
         if (!tools_truthy || think_phase) return send_raw_delta(text, think_phase);
-        if (text.find_first_not_of(" \t\r\n") == std::string::npos) { ws_hold += text; return true; }
+        if (text.find_first_not_of(" \t\r\n") == std::string::npos) {
+            if (!bare_json_disarmed && !bare_json_buf.empty()) {
+                bare_json_buf += text;
+                if (bare_json_buf.size() > 16384u) {
+                    bare_json_disarmed = true;
+                    std::string out = ws_hold + bare_json_buf;
+                    ws_hold.clear();
+                    bare_json_buf.clear();
+                    return send_raw_delta(out, false);
+                }
+                return true;
+            }
+            ws_hold += text;
+            return true;
+        }
+        if (!bare_json_disarmed) {
+            if (bare_json_buf.empty()) {
+                size_t p0 = text.find_first_not_of(" \t\r\n");
+                char c0 = (p0 != std::string::npos) ? text[p0] : '\0';
+                if (c0 == '{' || c0 == '[' || c0 == '`') {
+                    bare_json_buf += text;
+                    return true;
+                }
+                bare_json_disarmed = true;
+            } else {
+                bare_json_buf += text;
+                if (bare_json_buf.size() > 16384u) {
+                    bare_json_disarmed = true;
+                    std::string out = ws_hold + bare_json_buf;
+                    ws_hold.clear();
+                    bare_json_buf.clear();
+                    return send_raw_delta(out, false);
+                }
+                return true;
+            }
+        }
         if (ws_hold.empty()) return send_raw_delta(text, false);
         std::string joined = ws_hold + text;
         ws_hold.clear();
@@ -4757,6 +5223,13 @@ static void handle_chat_completions(ServerState& st, int cfd, const HttpRequest&
                     // Same rule as split_qwen3_reasoning: a tool call ends any open think span.
                     if (!flush_utf8(true)) return false;
                     in_think = false;
+                    if (!bare_json_buf.empty()) {
+                        std::string out = ws_hold + bare_json_buf;
+                        ws_hold.clear();
+                        bare_json_buf.clear();
+                        if (!send_raw_delta(out, false)) return false;
+                    }
+                    bare_json_disarmed = true;
                     ws_hold.clear();
                     tc_mode = true;
                     tc_ids.push_back(tid);
@@ -4775,7 +5248,8 @@ static void handle_chat_completions(ServerState& st, int cfd, const HttpRequest&
                 utf8_buf.push_back(tid);
             }
             if (!flush_utf8(false)) return false;
-            if (tc_mode && std::chrono::steady_clock::now() - last_frame_t > std::chrono::seconds(5)) {
+            if ((tc_mode || !bare_json_buf.empty()) &&
+                std::chrono::steady_clock::now() - last_frame_t > std::chrono::seconds(5)) {
                 // SSE comment: keeps proxies and client read timeouts alive while a long call is held.
                 if (!send_sse_chunk(cfd, ": keepalive\n\n", 13)) { client_ok = false; return false; }
                 last_frame_t = std::chrono::steady_clock::now();
@@ -4807,6 +5281,17 @@ static void handle_chat_completions(ServerState& st, int cfd, const HttpRequest&
     }
     std::string finish_reason = hit_eos_stop ? "stop" : "length";
 
+    auto emit_stream_tool_calls = [&](const std::vector<ParsedToolCallOut>& tcs_out) {
+        for (size_t i = 0; i < tcs_out.size() && client_ok; ++i) {
+            std::string idx = std::to_string(i);
+            send_chunk_delta("\"tool_calls\":[{\"index\":" + idx + ",\"id\":\"" + tcs_out[i].id +
+                             "\",\"type\":\"function\",\"function\":{\"name\":\"" + json_escape(tcs_out[i].name) +
+                             "\",\"arguments\":\"\"}}]");
+            send_chunk_delta("\"tool_calls\":[{\"index\":" + idx + ",\"function\":{\"arguments\":\"" +
+                             json_escape(tcs_out[i].arguments_json) + "\"}}]");
+        }
+    };
+
     if (tc_mode) {
         // Decode the held span the way split_qwen3_reasoning does for the non-streaming path.
         std::vector<int32_t> filtered;
@@ -4820,20 +5305,43 @@ static void handle_chat_completions(ServerState& st, int cfd, const HttpRequest&
         bool tc_null = false;
         std::vector<ParsedToolCallOut> tcs;
         parse_tool_calls_output(tc_raw, tools_j, tc_clean, tc_null, tcs);
+        std::string dummy_r;
+        bool dummy_st = false;
+        bool intercepted = maybe_intercept_dup_tc(tcs, tc_clean, tc_null, dummy_r, dummy_st, gen_ids, stats, true);
         if (tcs.empty()) {
-            // Nothing parsed: send the text as content, as the non-streaming path does.
-            if (!tc_raw.empty()) send_raw_delta(tc_raw, false);
+            // If intercepted, emit replacement prose; if unparsed, emit raw text as content.
+            if (intercepted) {
+                if (!tc_clean.empty()) send_raw_delta(tc_clean, false);
+                finish_reason = "stop";
+            } else {
+                if (!tc_raw.empty()) send_raw_delta(tc_raw, false);
+            }
         } else {
             if (!tc_null && !tc_clean.empty()) send_raw_delta(tc_clean, false);
-            for (size_t i = 0; i < tcs.size() && client_ok; ++i) {
-                std::string idx = std::to_string(i);
-                send_chunk_delta("\"tool_calls\":[{\"index\":" + idx + ",\"id\":\"" + tcs[i].id +
-                                 "\",\"type\":\"function\",\"function\":{\"name\":\"" + json_escape(tcs[i].name) +
-                                 "\",\"arguments\":\"\"}}]");
-                send_chunk_delta("\"tool_calls\":[{\"index\":" + idx + ",\"function\":{\"arguments\":\"" +
-                                 json_escape(tcs[i].arguments_json) + "\"}}]");
-            }
+            emit_stream_tool_calls(tcs);
             if (!ignore_eos) finish_reason = "tool_calls";
+        }
+    } else if (!bare_json_buf.empty()) {
+        std::string b_clean;
+        bool b_null = false;
+        std::vector<ParsedToolCallOut> b_tcs;
+        parse_tool_calls_output(bare_json_buf, tools_j, b_clean, b_null, b_tcs, true);
+        std::string dummy_r;
+        bool dummy_st = false;
+        bool intercepted = maybe_intercept_dup_tc(b_tcs, b_clean, b_null, dummy_r, dummy_st, gen_ids, stats, true);
+        if (!b_tcs.empty()) {
+            ws_hold.clear();
+            if (!b_null && !b_clean.empty()) send_raw_delta(b_clean, false);
+            emit_stream_tool_calls(b_tcs);
+            if (!ignore_eos) finish_reason = "tool_calls";
+        } else if (intercepted) {
+            ws_hold.clear();
+            if (!b_clean.empty()) send_raw_delta(b_clean, false);
+            finish_reason = "stop";
+        } else {
+            std::string out = ws_hold + bare_json_buf;
+            ws_hold.clear();
+            if (!out.empty()) send_raw_delta(out, false);
         }
     } else if (!ws_hold.empty()) {
         send_raw_delta(ws_hold, false);
@@ -4890,6 +5398,10 @@ static void handle_completions(ServerState& st, int cfd, const HttpRequest& req)
     }
     int64_t max_tokens = extract_max_tokens(root, 4096);
     Sampling smp = extract_sampling(root, st.default_rsm);
+    if (smp.invalid_repetition_penalty) {
+        send_json(cfd, 400, "Bad Request", make_error_body("repetition_penalty must be a finite number in (0, 10]"));
+        return;
+    }
     bool stream = root.bool_or("stream", false);
     bool ignore_eos = root.bool_or("ignore_eos", false);
     std::vector<std::string> stop_seqs;
@@ -5006,6 +5518,7 @@ static void handle_completions(ServerState& st, int cfd, const HttpRequest& req)
     ip.presence_penalty = smp.presence_penalty;
     ip.cache_salt = cache_salt_u64;
     ip.flags = stream ? 0u : flags;
+    ip.repetition_penalty = smp.repetition_penalty;
 
     auto apply_stops = [&](const std::string& text, std::string& matched) -> std::string {
         matched.clear();

@@ -381,16 +381,18 @@ static __global__ void walk(Batch* y,int m,const int* drafts,const int* parent,
 // The full BF16 projection is already available on the TP1 fallback paths.
 // Read only the committed prefix's next-token row. No proposal is accepted.
 void Head::sample_full(const float* logits,int top_k,double t,double p,float penalty,
-                       const uint8_t* seen,uint64_t seed,uint64_t draw,int* token,cudaStream_t stream) {
+                       const uint8_t* seen,uint64_t seed,uint64_t draw,int* token,cudaStream_t stream,
+                       float rep_penalty) {
     static_assert(V==w81_full::Vocab);
+    const bool has_rep = (rep_penalty!=1.0f && rep_penalty>0.0f);
     if(!state || k || !logits || !token || !std::isfinite(t) || !std::isfinite(p) ||
-       !std::isfinite(penalty) || (penalty!=0.f && !seen))
+       !std::isfinite(penalty) || !std::isfinite(rep_penalty) || ((penalty!=0.f || has_rep) && !seen))
         throw std::invalid_argument("invalid dense TP1 sampler input");
     auto& sampler=state->full;
     check(sampler.reserve(stream));
     auto* row=sampler.row;
     check(cudaMemsetAsync(&row->invalid,0,sizeof(int),stream));
-    w81_full::prepare<<<w81_full::Tiles,w81_full::Tile,0,stream>>>(row,logits,penalty,seen);
+    w81_full::prepare<<<w81_full::Tiles,w81_full::Tile,0,stream>>>(row,logits,penalty,seen,rep_penalty);
     check(sampler.sort(stream));
     const int n=t>0. ? w81_full::support(V,top_k) : 1;
     constexpr int tile=w81_full::Tile;

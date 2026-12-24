@@ -2395,7 +2395,7 @@ struct Q4Engine {
     std::map<CascadeGraphKey, CapturedGraph> cascade_drafter_graphs;
     // C1 graph arguments are baked in. Compare fields instead of trusting a digest.
     // Engine-wide judge/TAGE parameters and allocations must stay fixed per cache.
-    using AstraVerifyKey = std::array<uint64_t, 18>;
+    using AstraVerifyKey = std::array<uint64_t, 19>;
     static AstraVerifyKey astra_verify_key(int m, bool tree, bool stoch, bool sig,
                                            bool vl, int primary, const SamplingParams& sp) {
         auto bits = [](auto x) {
@@ -2407,7 +2407,8 @@ struct Q4Engine {
         if (!stoch) return {bits(m), bits(tree), 0, 0, bits(vl)};
         return {bits(m), bits(tree), bits(stoch), bits(sig), bits(vl), bits(primary),
                 bits(sp.rsm), bits(sp.top_k), bits(sp.temperature), bits(sp.top_p),
-                bits(sp.presence_penalty), bits(sp.fly_tau), bits(sp.soft_beta),
+                bits(sp.presence_penalty), bits(sp.repetition_penalty),
+                bits(sp.fly_tau), bits(sp.soft_beta),
                 bits(sp.soft_hmin), bits(sp.soft_dz), bits(sp.soft_pmin),
                 bits(sp.safefly_w1), bits(sp.safefly_max_bridges)};
     }
@@ -14905,12 +14906,14 @@ struct Q4Engine {
                     sp.temperature,sp.top_p,&d_vm->seed,&d_vm->step_idx,d_vout,d_commit_path,stream,w20_tree() && use_tree);
                 return;
             }
+            const bool v_has_pen = (sp.presence_penalty != 0.0f || (sp.repetition_penalty != 1.0f && sp.repetition_penalty > 0.0f));
             gpu_build_dist_top96_k<<<M_step, 128, 0, stream>>>(
                 lm_top32_dist_ptr(), M_step, sp.temperature, sp.top_k, sp.top_p,
                 d_p_ids, d_p_probs, d_p_lens, d_p_logits, d_p_ent,
                 0, 0ull, 0ull, 1, nullptr, nullptr, nullptr, nullptr, tp_size,
-                sp.presence_penalty, (sp.presence_penalty != 0.0f) ? d_gen_seen : nullptr,
-                d_draft_toks, use_tree ? d_tree_parent : nullptr, 0, w20_linear());
+                sp.presence_penalty, v_has_pen ? d_gen_seen : nullptr,
+                d_draft_toks, use_tree ? d_tree_parent : nullptr, 0, w20_linear(),
+                sp.repetition_penalty);
             if (j_need_sig) {
                 judge_compute_signals_k<<<M_step, 32, 0, stream>>>(
                     target.embed_tokens, x_buf, d_draft_toks, use_tree ? d_tree_parent : nullptr, d_p_ids,
@@ -16056,7 +16059,8 @@ struct Q4Engine {
         };
         j_track_tok(first_tok);
         bool gen_seen_initialized = false;
-        if (sp.presence_penalty != 0.0f) {
+        const bool gen_has_pen = (sp.presence_penalty != 0.0f || (sp.repetition_penalty != 1.0f && sp.repetition_penalty > 0.0f));
+        if (gen_has_pen) {
             ENG_CUDA_CHECK(cudaMemsetAsync(d_gen_seen, 0, Q4Plan::VOCAB_SIZE, stream));
             q4_mark_seen_tok_k<<<1, 1, 0, stream>>>(d_gen_seen, first_tok);
             gen_seen_initialized = true;
@@ -16186,11 +16190,12 @@ struct Q4Engine {
                         lm_top32_dist_ptr(), 1, ar_temp, sp.top_k, sp.top_p,
                         d_p_ids, d_p_probs, d_p_lens, d_p_logits, d_p_ent,
                         1, sp.seed, step_idx, 1, d_vout, nullptr, nullptr, nullptr, tp_size,
-                        sp.presence_penalty, (sp.presence_penalty != 0.0f) ? d_gen_seen : nullptr);
+                        sp.presence_penalty, gen_has_pen ? d_gen_seen : nullptr,
+                        nullptr, nullptr, 0, false, sp.repetition_penalty);
                     ENG_CUDA_CHECK(cudaMemcpyAsync(&h_pin->vout[0], d_vout, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
                     ENG_CUDA_CHECK(cudaStreamSynchronize(stream));
                     nxt = h_pin->vout[0];
-                    if (sp.presence_penalty != 0.0f) {
+                    if (gen_has_pen) {
                         q4_mark_seen_tok_k<<<1, 1, 0, stream>>>(d_gen_seen, nxt);
                     }
                 }
@@ -16232,7 +16237,7 @@ struct Q4Engine {
                             res.generated_ids.push_back(tnote);
                             history.push_back(tnote);
                             j_track_tok(tnote);
-                            if (sp.presence_penalty != 0.0f) q4_mark_seen_tok_k<<<1, 1, 0, stream>>>(d_gen_seen, tnote);
+                            if (gen_has_pen) q4_mark_seen_tok_k<<<1, 1, 0, stream>>>(d_gen_seen, tnote);
                             if (cb) cb(tnote, cb_ctx);
                         }
                         constexpr int32_t kThinkEndId = 248069;
@@ -16240,7 +16245,7 @@ struct Q4Engine {
                         history.push_back(kThinkEndId);
                         j_track_tok(kThinkEndId);
                         think_breaks_cnt++;
-                        if (sp.presence_penalty != 0.0f) {
+                        if (gen_has_pen) {
                             q4_mark_seen_tok_k<<<1, 1, 0, stream>>>(d_gen_seen, kThinkEndId);
                         }
                         if (cb) cb(kThinkEndId, cb_ctx);
@@ -17513,7 +17518,7 @@ struct Q4Engine {
                 step_idx++;
 
                 bool hit_eos = false;
-                const bool mark_seen = (sp.presence_penalty != 0.0f && d_gen_seen != nullptr);
+                const bool mark_seen = (gen_has_pen && d_gen_seen != nullptr);
                 for (int i = 0; i < n_acc && static_cast<int>(res.generated_ids.size()) < max_tokens; ++i) {
                     int32_t tk = h_pin->vout[3 + i];
                     res.generated_ids.push_back(tk);
@@ -17575,7 +17580,7 @@ struct Q4Engine {
                             history.push_back(tnote);
                             j_track_tok(tnote);
                             pending_emit.push_back(tnote);
-                            if (sp.presence_penalty != 0.0f) q4_mark_seen_tok_k<<<1, 1, 0, stream>>>(d_gen_seen, tnote);
+                            if (gen_has_pen) q4_mark_seen_tok_k<<<1, 1, 0, stream>>>(d_gen_seen, tnote);
                         }
                         constexpr int32_t kThinkEndId = 248069;
                         res.generated_ids.push_back(kThinkEndId);
@@ -17583,7 +17588,7 @@ struct Q4Engine {
                         j_track_tok(kThinkEndId);
                         pending_emit.push_back(kThinkEndId);
                         think_breaks_cnt++;
-                        if (sp.presence_penalty != 0.0f) {
+                        if (gen_has_pen) {
                             q4_mark_seen_tok_k<<<1, 1, 0, stream>>>(d_gen_seen, kThinkEndId);
                         }
                         fprintf(stderr, "[q4_think_guard] broke deliberation loop after %d think tokens (reason=%s, pos=%d, close_note=%d) -> emitted </think>\n",
@@ -18375,16 +18380,18 @@ struct Q4Engine {
             flush_c1_pending_gdn();
         }
         sl.max_tokens = std::min(sl.max_tokens, max_ctx - static_cast<int>(sl.prompt_ids.size()));
+        const bool sl_has_pen = (sl.sp.presence_penalty != 0.0f ||
+                                 (sl.sp.repetition_penalty != 1.0f && sl.sp.repetition_penalty > 0.0f));
         if(w19_stoch.state) {
             const bool eligible=sl.sp.temperature>0.f &&
-                !w81_full::needs_row(sl.sp.temperature,sl.sp.top_k,sl.sp.presence_penalty,false);
+                !w81_full::needs_row(sl.sp.temperature,sl.sp.top_k,sl.sp.presence_penalty,false,sl.sp.repetition_penalty);
             if(eligible && (w16_oracle || sl.sp.lm_mode!=LmHeadMode::EXACT || !w17_k1 ||
                 !w15_pc || !w11_sam_graph_graft || has_phase_temp_cfg()))
                 throw std::invalid_argument("W19 stochastic requires fixed temperature, exact head, compact PCTree and no greedy audit");
             w19_stoch.begin(eligible?sl.sp.top_k:0,stream);
-            if(sl.sp.temperature>0.f || sl.sp.presence_penalty!=0.f) {
-                fprintf(stderr,"[W19_ROUTE] T=%g k=%d p=%g pp=%g certified=%d ar=%d\n",
-                    sl.sp.temperature,sl.sp.top_k,sl.sp.top_p,sl.sp.presence_penalty,int(eligible),int(w19_ar));
+            if(sl.sp.temperature>0.f || sl_has_pen) {
+                fprintf(stderr,"[W19_ROUTE] T=%g k=%d p=%g pp=%g rp=%g certified=%d ar=%d\n",
+                    sl.sp.temperature,sl.sp.top_k,sl.sp.top_p,sl.sp.presence_penalty,sl.sp.repetition_penalty,int(eligible),int(w19_ar));
                 if(!eligible)sl.sp.lm_mode=LmHeadMode::FULL_BF16;
             }
         }
@@ -18394,7 +18401,7 @@ struct Q4Engine {
         sl.prompt_pool_slot = prompt_dspark_slot;
         sl.certified_k = w19_stoch.k;
         sl.w18_prepared_slot = -1;
-        const bool is_stoch = sl.sp.temperature>0.f || (w19_stoch.state && sl.sp.presence_penalty!=0.f);
+        const bool is_stoch = sl.sp.temperature>0.f || sl_has_pen;
         auto t_pf0 = std::chrono::steady_clock::now();
         const int P = static_cast<int>(sl.prompt_ids.size());
         const auto& cids = sl.cache_ids();
@@ -18818,7 +18825,7 @@ struct Q4Engine {
         sl.pending_emit.clear();
         if (zipf_intra && zipf_clear && sl.slot_id == 0) zipf_clear(0);
         sl.ctx.track_tok(first_tok, h_tok_safety_lut, judge_lut_ver, judge_code_strict, has_code_moe_cfg() || (temp_code >= 0.0f));
-        if (sl.sp.presence_penalty != 0.0f && d_gen_seen != nullptr) {
+        if (sl_has_pen && d_gen_seen != nullptr) {
             uint8_t* slot_seen = d_gen_seen + static_cast<size_t>(sl.slot_id) * Q4Plan::VOCAB_SIZE;
             ENG_CUDA_CHECK(cudaMemsetAsync(slot_seen, 0, Q4Plan::VOCAB_SIZE, stream));
             q4_mark_seen_tok_k<<<1, 1, 0, stream>>>(slot_seen, first_tok);
@@ -19079,7 +19086,9 @@ struct Q4Engine {
             vmm_ensure(0, std::min(max_ctx, sl->pos + ENG_MAX_SPEC_M + 64));
             if (sl->step_idx <= 1) conf_tune.refresh();
             if (sl->pend_L > 0) flush_pending_gdn_slot(0, sl->pend_L, sl->pend_parity);
-            const bool is_stoch = sl->sp.temperature>0.f || (w19_stoch.state && sl->sp.presence_penalty!=0.f);
+            const bool b1_has_pen = (sl->sp.presence_penalty != 0.0f ||
+                                     (sl->sp.repetition_penalty != 1.0f && sl->sp.repetition_penalty > 0.0f));
+            const bool is_stoch = sl->sp.temperature>0.f || b1_has_pen;
             const bool use_pc = prefix_cache.enabled && debug_dump_dir.empty() && (sl->slot_id == prefix_cache.active_slot_id);
 
             const bool point=is_stoch && w19_stoch.k; // positional prefill and direct tails for every certified arm
@@ -19113,21 +19122,25 @@ struct Q4Engine {
                     if (w16_oracle) w16_audit_ids(*sl,x_buf,1,false,false,nxt);
                 } else {
                     const float ar_temp = resolve_phase_temp(sl->sp.temperature, sl->ctx.in_think, sl->ctx.in_code_fence, sl->ctx.thermal_kick_rem, sl->want_think_cap_50pct);
+                    uint8_t* slot_seen = (b1_has_pen && d_gen_seen != nullptr)
+                        ? (d_gen_seen + static_cast<size_t>(sl->slot_id) * Q4Plan::VOCAB_SIZE)
+                        : nullptr;
                     if(point)w19_stoch.sample(ar_temp,sl->sp.top_p,sl->sp.seed,sl->res.generated_ids.size(),d_vout,stream);
                     else if(w19_stoch.state)
                         w19_stoch.sample_full(d_lm_full_logits,sl->sp.top_k,ar_temp,sl->sp.top_p,
-                            sl->sp.presence_penalty,sl->sp.presence_penalty!=0.f ? d_gen_seen : nullptr,
-                            sl->sp.seed,sl->res.generated_ids.size(),d_vout,stream);
+                            sl->sp.presence_penalty,slot_seen,
+                            sl->sp.seed,sl->res.generated_ids.size(),d_vout,stream,
+                            sl->sp.repetition_penalty);
                     else gpu_build_dist_top96_k<<<1, 128, 0, stream>>>(
                         lm_top32_dist_ptr(), 1, ar_temp, sl->sp.top_k, sl->sp.top_p,
                         d_p_ids, d_p_probs, d_p_lens, d_p_logits, d_p_ent,
                         1, sl->sp.seed, sl->step_idx, 1, d_vout, nullptr, nullptr, nullptr, tp_size,
-                        sl->sp.presence_penalty,sl->sp.presence_penalty!=0?d_gen_seen:nullptr);
+                        sl->sp.presence_penalty, slot_seen, nullptr, nullptr, 0, false, sl->sp.repetition_penalty);
                     ENG_CUDA_CHECK(cudaMemcpyAsync(&h_pin->vout[0], d_vout, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
                     ENG_CUDA_CHECK(cudaStreamSynchronize(stream));
                     nxt = h_pin->vout[0];
                     if(w19_stoch.state && unsigned(nxt)>=248320u)throw std::runtime_error("invalid W19 AR sample");
-                    if(sl->sp.presence_penalty!=0 && d_gen_seen)q4_mark_seen_tok_k<<<1,1,0,stream>>>(d_gen_seen,nxt);
+                    if(slot_seen)q4_mark_seen_tok_k<<<1,1,0,stream>>>(slot_seen,nxt);
                 }
                 if(w21_trace) w21_save(x_buf,1,int(sl->res.generated_ids.size()),1,false,nxt);
                 if (use_pc) prefix_cache.cached_tokens.push_back(sl->anchor);
@@ -20398,12 +20411,16 @@ struct Q4Engine {
             sl->step_idx++;
 
             bool hit_eos = false;
+            uint8_t* b1_slot_seen = (b1_has_pen && d_gen_seen != nullptr)
+                ? (d_gen_seen + static_cast<size_t>(sl->slot_id) * Q4Plan::VOCAB_SIZE)
+                : nullptr;
             for (int i = 0; i < n_acc && static_cast<int>(sl->res.generated_ids.size()) < sl->max_tokens; ++i) {
                 int32_t tk = h_pin->vout[3 + i];
                 sl->res.generated_ids.push_back(tk); sl->history.push_back(tk);
                 sl->ctx.track_tok(tk, h_tok_safety_lut, judge_lut_ver, judge_code_strict, want_code_fence_trk);
                 sl->prop_reg.track_tok(v8_regime, tk);
                 sl->pending_emit.push_back(tk);
+                if (b1_slot_seen) q4_mark_seen_tok_k<<<1, 1, 0, stream>>>(b1_slot_seen, tk);
                 if (q4_is_eos_tok(tk, sl->eos_id)) { hit_eos = true; break; }
             }
             if (!hit_eos && static_cast<int>(sl->res.generated_ids.size()) < sl->max_tokens) {
@@ -20411,6 +20428,7 @@ struct Q4Engine {
                 sl->ctx.track_tok(bonus_tok, h_tok_safety_lut, judge_lut_ver, judge_code_strict, want_code_fence_trk);
                 sl->prop_reg.track_tok(v8_regime, bonus_tok);
                 sl->pending_emit.push_back(bonus_tok);
+                if (b1_slot_seen) q4_mark_seen_tok_k<<<1, 1, 0, stream>>>(b1_slot_seen, bonus_tok);
                 if (q4_is_eos_tok(bonus_tok, sl->eos_id)) hit_eos = true;
             }
             if (w16_phase_trace && (w16_times || w21_trace)) {
@@ -20459,6 +20477,7 @@ struct Q4Engine {
                         sl->history.push_back(tnote);
                         sl->ctx.track_tok(tnote, h_tok_safety_lut, judge_lut_ver, judge_code_strict, want_code_fence_trk);
                         sl->prop_reg.track_tok(v8_regime, tnote);
+                        if (b1_slot_seen) q4_mark_seen_tok_k<<<1, 1, 0, stream>>>(b1_slot_seen, tnote);
                         if (sl->cb) sl->cb(tnote, sl->cb_ctx);
                     }
                     constexpr int32_t kThinkEndId = 248069;
@@ -20467,6 +20486,7 @@ struct Q4Engine {
                     sl->ctx.track_tok(kThinkEndId, h_tok_safety_lut, judge_lut_ver, judge_code_strict, want_code_fence_trk);
                     sl->prop_reg.track_tok(v8_regime, kThinkEndId);
                     sl->ctx.think_breaks_cnt++;
+                    if (b1_slot_seen) q4_mark_seen_tok_k<<<1, 1, 0, stream>>>(b1_slot_seen, kThinkEndId);
                     if (sl->cb) sl->cb(kThinkEndId, sl->cb_ctx);
                     fprintf(stderr, "[q4_think_guard] B1 broke deliberation loop after %d think tokens (reason=%s, pos=%d, close_note=%d) -> emitted </think>\n",
                             prev_think_toks, brk_why, sl->pos, n_note);
@@ -20530,7 +20550,7 @@ struct Q4Engine {
             vmm_ensure(sl->slot_id, std::min(max_ctx, sl->pos + ENG_MAX_SPEC_M + 64));
             const bool s_stoch = (sl->sp.temperature > 0.0f);
             full_row[b]=w19_stoch.state && w81_full::needs_row(sl->sp.temperature,sl->sp.top_k,
-                sl->sp.presence_penalty,true);
+                sl->sp.presence_penalty,true,sl->sp.repetition_penalty);
             any_full |= full_row[b];
             any_stoch |= s_stoch || full_row[b];
             any_qsa |= (((sl->pos + M_b) >> 2) > Q4Plan::QSA_GROUP_BUDGET);
@@ -20616,7 +20636,7 @@ struct Q4Engine {
         bool homo_std = (!any_full && any_stoch && B > 1 && M_b > 1 && judge_max_bridges == 0 && judge_direct_dz <= 0.0f &&
                          active[0]->sp.rsm == RsmMode::STANDARD && active[0]->sp.soft_beta <= 1.0f &&
                          active[0]->sp.fly_tau <= 0.0f && !active[0]->sp.safefly_w1 &&
-                         active[0]->sp.presence_penalty == 0.0f);
+                         active[0]->sp.presence_penalty == 0.0f && active[0]->sp.repetition_penalty == 1.0f);
         if (homo_std) {
             for (int b = 1; b < B; ++b) {
                 if (temps_b[b] != temps_b[0] ||
@@ -20624,7 +20644,8 @@ struct Q4Engine {
                     active[b]->sp.top_p != active[0]->sp.top_p ||
                     active[b]->sp.rsm != RsmMode::STANDARD ||
                     active[b]->sp.safefly_w1 ||
-                    active[b]->sp.presence_penalty != 0.0f) { homo_std = false; break; }
+                    active[b]->sp.presence_penalty != 0.0f ||
+                    active[b]->sp.repetition_penalty != 1.0f) { homo_std = false; break; }
             }
         }
         if (homo_std) {
@@ -20654,9 +20675,11 @@ struct Q4Engine {
         } else {
         for (int b = 0; b < B; ++b) {
             BatchStreamSlot* sl = active[b];
-            const bool s_stoch = (temps_b[b] > 0.0f);
+            const bool s_pen = (sl->sp.presence_penalty != 0.0f ||
+                                (sl->sp.repetition_penalty != 1.0f && sl->sp.repetition_penalty > 0.0f));
+            const bool s_stoch = (temps_b[b] > 0.0f) || s_pen;
             const int tok_off = b * M_b;
-            uint8_t* slot_seen = (sl->sp.presence_penalty != 0.0f && d_gen_seen != nullptr)
+            uint8_t* slot_seen = (s_pen && d_gen_seen != nullptr)
                 ? (d_gen_seen + static_cast<size_t>(sl->slot_id) * Q4Plan::VOCAB_SIZE)
                 : nullptr;
             if (full_row[b]) {
@@ -20673,7 +20696,7 @@ struct Q4Engine {
                 } else {
                     w19_stoch.sample_full(d_lm_full_logits+size_t(tok_off)*Q4Plan::VOCAB_SIZE,
                         sl->sp.top_k,temps_b[b],sl->sp.top_p,sl->sp.presence_penalty,slot_seen,
-                        sl->sp.seed,draw,d_vout_b+b*32,stream);
+                        sl->sp.seed,draw,d_vout_b+b*32,stream,sl->sp.repetition_penalty);
                 }
             } else if (M_b == 1) {
                 if (s_stoch) {
@@ -20682,7 +20705,7 @@ struct Q4Engine {
                         d_p_ids + tok_off * 32, d_p_probs + tok_off * 32, d_p_lens + tok_off,
                         d_p_logits + tok_off * 32, d_p_ent + tok_off,
                         1, sl->sp.seed, sl->step_idx, 1, d_vout_b + b * 32, nullptr, nullptr, nullptr, tp_size,
-                        sl->sp.presence_penalty, slot_seen, nullptr, nullptr, B * M_b);
+                        sl->sp.presence_penalty, slot_seen, nullptr, nullptr, B * M_b, false, sl->sp.repetition_penalty);
                 }
             } else if (!s_stoch) {
                 gpu_verify_greedy_lin_k<<<1, 32, 0, stream>>>(
@@ -20707,7 +20730,7 @@ struct Q4Engine {
                     d_p_ids + tok_off * 32, d_p_probs + tok_off * 32, d_p_lens + tok_off,
                     d_p_logits + tok_off * 32, d_p_ent + tok_off,
                     0, sl->sp.seed, sl->step_idx, 1, nullptr, nullptr, nullptr, nullptr, tp_size,
-                    sl->sp.presence_penalty, slot_seen, d_b_draft_toks + b * ENG_MAX_SPEC_M, nullptr, B * M_b);
+                    sl->sp.presence_penalty, slot_seen, d_b_draft_toks + b * ENG_MAX_SPEC_M, nullptr, B * M_b, false, sl->sp.repetition_penalty);
                 const bool j_need_sig = (d_tok_safety_lut != nullptr) && (j_ctx_b[b] > 0) &&
                                         (judge_max_bridges > 0 || judge_direct_dz > 0.0f);
                 if (j_need_sig) {
@@ -20833,7 +20856,9 @@ struct Q4Engine {
             sl->step_idx++;
 
             bool hit_eos = false;
-            uint8_t* slot_seen = (sl->sp.presence_penalty != 0.0f && d_gen_seen != nullptr)
+            const bool sl_b_pen = (sl->sp.presence_penalty != 0.0f ||
+                                   (sl->sp.repetition_penalty != 1.0f && sl->sp.repetition_penalty > 0.0f));
+            uint8_t* slot_seen = (sl_b_pen && d_gen_seen != nullptr)
                 ? (d_gen_seen + static_cast<size_t>(sid) * Q4Plan::VOCAB_SIZE)
                 : nullptr;
             for (int i = 0; i < n_acc && static_cast<int>(sl->res.generated_ids.size()) < sl->max_tokens; ++i) {
@@ -20937,7 +20962,7 @@ struct Q4Engine {
             sl->pos += L_fwd;
             sl->dr_ctx_pos = sl->pos;
             if (sid == prefix_cache.active_slot_id) { cur_pos = sl->pos; dr_ctx_pos = sl->pos; }
-            uint8_t* slot_seen = (w19_stoch.state && sl->sp.presence_penalty!=0.f && d_gen_seen)
+            uint8_t* slot_seen = (w19_stoch.state && (sl->sp.presence_penalty!=0.f || (sl->sp.repetition_penalty!=1.0f && sl->sp.repetition_penalty>0.0f)) && d_gen_seen)
                 ? d_gen_seen+size_t(sid)*Q4Plan::VOCAB_SIZE : nullptr;
             for (int ni = 0; ni < n_note; ++ni) {
                 const int32_t tnote = kThinkCloseNoteIds[ni];
@@ -21836,6 +21861,10 @@ static void run_ipc_server(Q4Engine& eng, const std::string& sock_path, const Sa
             if (!eng.ctrl_bus.bcast_bytes(&hdr, sizeof(hdr))) break;
             std::vector<int32_t> pids;
             if (!eng.ctrl_bus.bcast_vec_i32(pids)) break;
+            float req_rep_penalty = default_sp.repetition_penalty;
+            if ((hdr.flags & 512u) != 0u) {
+                if (!eng.ctrl_bus.bcast_bytes(&req_rep_penalty, sizeof(req_rep_penalty))) break;
+            }
 
             SamplingParams sp = default_sp;
             sp.temperature = hdr.temp;
@@ -21844,6 +21873,7 @@ static void run_ipc_server(Q4Engine& eng, const std::string& sock_path, const Sa
             sp.seed = hdr.seed;
             sp.rsm = eng.rsm_force_block ? RsmMode::BLOCK : ((hdr.rsm_mode == 1) ? RsmMode::STANDARD : RsmMode::BLOCK);
             sp.presence_penalty = hdr.presence_penalty;
+            sp.repetition_penalty = req_rep_penalty;
 
             (void)eng.generate(pids, static_cast<int>(hdr.max_tokens), sp, static_cast<int>(hdr.eos_id), true, nullptr, nullptr, nullptr);
         }
@@ -21875,11 +21905,20 @@ static void run_ipc_server(Q4Engine& eng, const std::string& sock_path, const Sa
             close(cfd);
             continue;
         }
+        float req_rep_penalty = default_sp.repetition_penalty;
+        if ((hdr.flags & 512u) != 0u) {
+            if (!read_exact(cfd, &req_rep_penalty, sizeof(req_rep_penalty)) ||
+                !std::isfinite(req_rep_penalty) || req_rep_penalty <= 0.0f) {
+                close(cfd);
+                continue;
+            }
+        }
         if (eng.tp_size > 1) {
             int32_t cmd = 1;
             if (!eng.ctrl_bus.bcast_i32(cmd) ||
                 !eng.ctrl_bus.bcast_bytes(&hdr, sizeof(hdr)) ||
-                !eng.ctrl_bus.bcast_vec_i32(pids)) {
+                !eng.ctrl_bus.bcast_vec_i32(pids) ||
+                ((hdr.flags & 512u) != 0u && !eng.ctrl_bus.bcast_bytes(&req_rep_penalty, sizeof(req_rep_penalty)))) {
                 fprintf(stderr, "[q4_engine] FATAL: ControlBusTP2 bcast failed in run_ipc_server\n");
                 close(cfd);
                 break;
@@ -21892,6 +21931,7 @@ static void run_ipc_server(Q4Engine& eng, const std::string& sock_path, const Sa
         sp.seed = hdr.seed;
         sp.rsm = eng.rsm_force_block ? RsmMode::BLOCK : ((hdr.rsm_mode == 1) ? RsmMode::STANDARD : RsmMode::BLOCK);
         sp.presence_penalty = hdr.presence_penalty;
+        sp.repetition_penalty = req_rep_penalty;
 
         IpcStreamCtx sctx{cfd, std::chrono::steady_clock::now(), true, 0.0f, false};
         auto res = eng.generate(pids, static_cast<int>(hdr.max_tokens), sp, static_cast<int>(hdr.eos_id), true, ipc_token_cb, &sctx, ipc_abort_cb);
@@ -22375,7 +22415,7 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path, 
 
     // Slot s takes a request: stream context and the fields of its header.
     // The caller moves the prompt (and any image data) in.
-    auto start_slot = [&](int s, int cfd, const IpcReqHdr& hdr) -> Q4Engine::BatchStreamSlot& {
+    auto start_slot = [&](int s, int cfd, const IpcReqHdr& hdr, float rep_penalty = 1.0f) -> Q4Engine::BatchStreamSlot& {
         SamplingParams sp = default_sp;
         sp.temperature = hdr.temp;
         sp.top_p = hdr.top_p;
@@ -22383,6 +22423,7 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path, 
         sp.seed = hdr.seed;
         sp.rsm = eng.rsm_force_block ? RsmMode::BLOCK : ((hdr.rsm_mode == 1) ? RsmMode::STANDARD : RsmMode::BLOCK);
         sp.presence_penalty = hdr.presence_penalty;
+        sp.repetition_penalty = rep_penalty;
 
         sctx[s] = IpcStreamCtx{cfd, std::chrono::steady_clock::now(), true, 0.0f, false};
         auto& sl = slots[s];
@@ -22552,6 +22593,7 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path, 
             std::vector<uint16_t> req_vis_embeds;
             int32_t req_mrope_delta = 0;
             bool req_has_vision = false;
+            float req_rep_penalty = default_sp.repetition_penalty;
             int cfd = -1;
 
             if (is_master) {
@@ -22657,6 +22699,20 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path, 
                             continue;
                         }
                     }
+                    if ((hdr.flags & 512u) != 0u) {
+                        if (!read_exact(a_fd, &req_rep_penalty, sizeof(req_rep_penalty)) ||
+                            !std::isfinite(req_rep_penalty) || req_rep_penalty <= 0.0f) {
+                            close(a_fd);
+                            pids.clear();
+                            req_cache_ids.clear();
+                            req_vis_spans.clear();
+                            req_vis_embeds.clear();
+                            req_mrope_pos3.clear();
+                            req_has_vision = false;
+                            req_rep_penalty = default_sp.repetition_penalty;
+                            continue;
+                        }
+                    }
                     const bool req_util_nc = ((hdr.flags & 4u) != 0u);
                     if (req_util_nc && eng.max_batch > 1) {
                         // Route background title-gen / utility requests to a non-active slot so the main session stays 100% GPU-hot!
@@ -22677,18 +22733,20 @@ static void run_ipc_server_batched(Q4Engine& eng, const std::string& sock_path, 
                     if (!eng.ctrl_bus.bcast_i32(free_s)) return;
                     if (free_s >= 0) {
                         if (!eng.ctrl_bus.bcast_bytes(&hdr, sizeof(hdr)) || !eng.ctrl_bus.bcast_vec_i32(pids)) return;
+                        if ((hdr.flags & 512u) != 0u && !eng.ctrl_bus.bcast_bytes(&req_rep_penalty, sizeof(req_rep_penalty))) return;
                     }
                 }
             } else {
                 if (!eng.ctrl_bus.bcast_i32(free_s)) return;
                 if (free_s >= 0) {
                     if (!eng.ctrl_bus.bcast_bytes(&hdr, sizeof(hdr)) || !eng.ctrl_bus.bcast_vec_i32(pids)) return;
+                    if ((hdr.flags & 512u) != 0u && !eng.ctrl_bus.bcast_bytes(&req_rep_penalty, sizeof(req_rep_penalty))) return;
                 }
             }
 
             if (free_s < 0) break;
 
-            auto& sl = start_slot(free_s, cfd, hdr);
+            auto& sl = start_slot(free_s, cfd, hdr, req_rep_penalty);
             sl.prompt_ids = std::move(pids);
             sl.cache_key_ids = std::move(req_cache_ids);
             sl.has_vision = req_has_vision;
@@ -22928,6 +22986,7 @@ int main(int argc, char** argv) {
         else if (a == "--top-p")            sp.top_p = next_flt();
         else if (a == "--top-k")            sp.top_k = next_int();
         else if (a == "--presence-penalty") sp.presence_penalty = next_flt();
+        else if (a == "--repetition-penalty") sp.repetition_penalty = next_flt();
         else if (a == "--seed")             sp.seed = static_cast<uint64_t>(strtoull(next_str().c_str(), nullptr, 10));
         else if (a == "--rsm")              sp.rsm = (next_str() == "standard") ? RsmMode::STANDARD : RsmMode::BLOCK;
         else if (a == "--lm-head-mode") {
