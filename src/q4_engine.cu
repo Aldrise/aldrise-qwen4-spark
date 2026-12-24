@@ -4425,21 +4425,37 @@ struct Q4Engine {
             const uint8_t* p_qa     = map + off; off += hdr->sz_qsa_a;
             const uint8_t* p_qb     = map + off; off += hdr->sz_qsa_b;
 
+            // Why: bounce file-backed mmap reads through a <=64 MiB heap buffer so GB10 driver 620.x does not fault at ~5 MB/s.
+            const size_t asnap_chunk = static_cast<size_t>(64) << 20;
+            std::vector<uint8_t> bounce;
+            auto asnap_copy_bounced = [&](void* dst_gpu, const void* host_src, size_t nb) {
+                if (nb == 0) return;
+                if (bounce.size() < std::min(asnap_chunk, nb)) bounce.resize(std::min(asnap_chunk, nb));
+                const uint8_t* src = static_cast<const uint8_t*>(host_src);
+                uint8_t* gpu = reinterpret_cast<uint8_t*>(dst_gpu);
+                for (size_t off = 0; off < nb; off += asnap_chunk) {
+                    const size_t n = std::min(asnap_chunk, nb - off);
+                    std::memcpy(bounce.data(), src + off, n);
+                    ENG_CUDA_CHECK(cudaMemcpyAsync(gpu + off, bounce.data(), n, cudaMemcpyHostToDevice, stream));
+                    ENG_CUDA_CHECK(cudaStreamSynchronize(stream));
+                }
+            };
+
             if (slot_id == 0) {
                 c1_pend_L = 0; w18_saved_m=0; c1_pend_use_path = 0; c1_pend_parity = 0;
                 h_pin->pending_gdn = PendingGdnCommit{0, 0, 0, 0};
                 ENG_CUDA_CHECK(cudaMemcpyAsync(d_pending_gdn, &h_pin->pending_gdn, sizeof(PendingGdnCommit), cudaMemcpyHostToDevice, stream));
             }
             if (gdn_state_fp16) {
-                ENG_CUDA_CHECK(cudaMemcpyAsync(gdn_ssm_state_f16 + sid * slot_gdn_ssm_elems(), p_ssm, hdr->sz_ssm, cudaMemcpyHostToDevice, stream));
-                ENG_CUDA_CHECK(cudaMemcpyAsync(gdn_ssm_scales_f16 + sid * slot_gdn_sc_elems(), p_ssm_sc, hdr->sz_ssm_sc, cudaMemcpyHostToDevice, stream));
+                asnap_copy_bounced(gdn_ssm_state_f16 + sid * slot_gdn_ssm_elems(), p_ssm, hdr->sz_ssm);
+                asnap_copy_bounced(gdn_ssm_scales_f16 + sid * slot_gdn_sc_elems(), p_ssm_sc, hdr->sz_ssm_sc);
             } else {
-                ENG_CUDA_CHECK(cudaMemcpyAsync(gdn_ssm_state + sid * slot_gdn_ssm_elems(), p_ssm, hdr->sz_ssm, cudaMemcpyHostToDevice, stream));
+                asnap_copy_bounced(gdn_ssm_state + sid * slot_gdn_ssm_elems(), p_ssm, hdr->sz_ssm);
             }
-            ENG_CUDA_CHECK(cudaMemcpyAsync(gdn_conv_state + sid * slot_gdn_conv_elems(), p_gconv, hdr->sz_gconv, cudaMemcpyHostToDevice, stream));
-            ENG_CUDA_CHECK(cudaMemcpyAsync(ple_prev_toks + sid * 2, hdr->ple_prev_toks, 2 * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-            ENG_CUDA_CHECK(cudaMemcpyAsync(ple_conv_state + sid * slot_ple_conv_elems(), p_pconv, hdr->sz_pconv, cudaMemcpyHostToDevice, stream));
-            ENG_CUDA_CHECK(cudaMemcpyAsync(qsa_k_tail + sid * slot_qsa_tail_elems(), p_qtail, hdr->sz_qtail, cudaMemcpyHostToDevice, stream));
+            asnap_copy_bounced(gdn_conv_state + sid * slot_gdn_conv_elems(), p_gconv, hdr->sz_gconv);
+            asnap_copy_bounced(ple_prev_toks + sid * 2, hdr->ple_prev_toks, 2 * sizeof(int32_t));
+            asnap_copy_bounced(ple_conv_state + sid * slot_ple_conv_elems(), p_pconv, hdr->sz_pconv);
+            asnap_copy_bounced(qsa_k_tail + sid * slot_qsa_tail_elems(), p_qtail, hdr->sz_qtail);
 
             if (drafter.loaded && hdr->dr_ring_rows > 0 && hdr->sz_dr_k > 0) {
                 const size_t dr_row_e = static_cast<size_t>(Q4Plan::DRAFT_HKV) * 128;
@@ -4447,10 +4463,10 @@ struct Q4Engine {
                 const size_t dr_gpu_e = static_cast<size_t>(ENG_DR_RING_CAP) * dr_row_e;
                 const size_t dr_slot_e = sid * slot_dr_kv_elems();
                 for (int dl = 0; dl < Q4Plan::DRAFT_NUM_LAYERS; ++dl) {
-                    ENG_CUDA_CHECK(cudaMemcpyAsync(dr_k_ctx + dr_slot_e + static_cast<size_t>(dl) * dr_gpu_e,
-                                                   p_dr_k + static_cast<size_t>(dl) * dr_cpy_b, dr_cpy_b, cudaMemcpyHostToDevice, stream));
-                    ENG_CUDA_CHECK(cudaMemcpyAsync(dr_v_ctx + dr_slot_e + static_cast<size_t>(dl) * dr_gpu_e,
-                                                   p_dr_v + static_cast<size_t>(dl) * dr_cpy_b, dr_cpy_b, cudaMemcpyHostToDevice, stream));
+                    asnap_copy_bounced(dr_k_ctx + dr_slot_e + static_cast<size_t>(dl) * dr_gpu_e,
+                                       p_dr_k + static_cast<size_t>(dl) * dr_cpy_b, dr_cpy_b);
+                    asnap_copy_bounced(dr_v_ctx + dr_slot_e + static_cast<size_t>(dl) * dr_gpu_e,
+                                       p_dr_v + static_cast<size_t>(dl) * dr_cpy_b, dr_cpy_b);
                 }
             }
 
@@ -4462,10 +4478,10 @@ struct Q4Engine {
             uint8_t* dst_k = (kv_is_bf16 ? reinterpret_cast<uint8_t*>(attn_k_bf16) : reinterpret_cast<uint8_t*>(attn_k_fp8)) + kv_slot_b;
             uint8_t* dst_v = (kv_is_bf16 ? reinterpret_cast<uint8_t*>(attn_v_bf16) : reinterpret_cast<uint8_t*>(attn_v_fp8)) + kv_slot_b;
             for (int a = 0; a < num_attn_slots(); ++a) {
-                ENG_CUDA_CHECK(cudaMemcpyAsync(dst_k + static_cast<size_t>(a) * gpu_layer_b,
-                                               p_ak + static_cast<size_t>(a) * layer_b, layer_b, cudaMemcpyHostToDevice, stream));
-                ENG_CUDA_CHECK(cudaMemcpyAsync(dst_v + static_cast<size_t>(a) * gpu_layer_b,
-                                               p_av + static_cast<size_t>(a) * layer_b, layer_b, cudaMemcpyHostToDevice, stream));
+                asnap_copy_bounced(dst_k + static_cast<size_t>(a) * gpu_layer_b,
+                                   p_ak + static_cast<size_t>(a) * layer_b, layer_b);
+                asnap_copy_bounced(dst_v + static_cast<size_t>(a) * gpu_layer_b,
+                                   p_av + static_cast<size_t>(a) * layer_b, layer_b);
             }
 
             const int n_groups = p >> 2;
@@ -4475,8 +4491,8 @@ struct Q4Engine {
                     const size_t qg_e = static_cast<size_t>(max_groups) * 128;
                     __nv_bfloat16* dst_qcache = qsa_k_cache + sid * slot_qsa_k_elems();
                     for (int a = 0; a < num_attn_slots(); ++a) {
-                        ENG_CUDA_CHECK(cudaMemcpyAsync(dst_qcache + static_cast<size_t>(a) * qg_e,
-                                                       p_qa + static_cast<size_t>(a) * ql_b, ql_b, cudaMemcpyHostToDevice, stream));
+                        asnap_copy_bounced(dst_qcache + static_cast<size_t>(a) * qg_e,
+                                           p_qa + static_cast<size_t>(a) * ql_b, ql_b);
                     }
                 } else if (!qsa_k_bf16 && hdr->sz_qsa_a > 0) {
                     const size_t q4_b = static_cast<size_t>(n_groups) * 4 * sizeof(uint4);
@@ -4486,10 +4502,10 @@ struct Q4Engine {
                     uint4* dst_q4 = qsa_k_q4 + sid * slot_qsa_kq4_elems();
                     uint32_t* dst_s8 = qsa_k_s8 + sid * slot_qsa_ks8_elems();
                     for (int a = 0; a < num_attn_slots(); ++a) {
-                        ENG_CUDA_CHECK(cudaMemcpyAsync(dst_q4 + static_cast<size_t>(a) * q4_g,
-                                                       p_qa + static_cast<size_t>(a) * q4_b, q4_b, cudaMemcpyHostToDevice, stream));
-                        ENG_CUDA_CHECK(cudaMemcpyAsync(dst_s8 + static_cast<size_t>(a) * s8_g,
-                                                       p_qb + static_cast<size_t>(a) * s8_b, s8_b, cudaMemcpyHostToDevice, stream));
+                        asnap_copy_bounced(dst_q4 + static_cast<size_t>(a) * q4_g,
+                                           p_qa + static_cast<size_t>(a) * q4_b, q4_b);
+                        asnap_copy_bounced(dst_s8 + static_cast<size_t>(a) * s8_g,
+                                           p_qb + static_cast<size_t>(a) * s8_b, s8_b);
                     }
                 }
             }
