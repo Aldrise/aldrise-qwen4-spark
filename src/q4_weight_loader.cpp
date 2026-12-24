@@ -726,7 +726,17 @@ template <typename T>
 static bool gpu_alloc_copy(T** dst, const void* host_src, size_t count, size_t& total_bytes) {
     size_t nb = count * sizeof(T);
     WL_CUDA_CHECK(cudaMalloc(dst, nb));
-    WL_CUDA_CHECK(cudaMemcpy(*dst, host_src, nb, cudaMemcpyHostToDevice));
+    // Why: on GB10 (driver 620.73.04) cudaMemcpy from a file-backed mmap is serviced by UVM/HMM GPU
+    // faults and crawls (~5 MB/s) for pages not in the page cache. Bounce through anonymous memory.
+    const size_t chunk = static_cast<size_t>(64) << 20;
+    std::vector<uint8_t> bounce(std::min(chunk, nb));
+    const uint8_t* src = static_cast<const uint8_t*>(host_src);
+    uint8_t* gpu = reinterpret_cast<uint8_t*>(*dst);
+    for (size_t off = 0; off < nb; off += chunk) {
+        const size_t n = std::min(chunk, nb - off);
+        std::memcpy(bounce.data(), src + off, n);
+        WL_CUDA_CHECK(cudaMemcpy(gpu + off, bounce.data(), n, cudaMemcpyHostToDevice));
+    }
     total_bytes += nb;
     return true;
 }
