@@ -3404,6 +3404,117 @@ static uint64_t hash_cache_salt(const JVal& root) {
     return v | 1ULL;
 }
 
+// Text of a content-block array, preferring cache_control:{type:"ephemeral"} blocks.
+static void salt_blocks(const JVal& arr, std::vector<std::string>& parts) {
+    std::vector<std::string> cc;
+    bool any_cc = false;
+    for (const auto& b : arr.arr) {
+        if (b.type != JVal::OBJ) continue;
+        const JVal* ty = b.find("type");
+        const JVal* txt = b.find("text");
+        const JVal* cctl = b.find("cache_control");
+        bool ephemeral = ty && ty->type == JVal::STR && ty->str == "text" &&
+                         cctl && cctl->type == JVal::OBJ;
+        if (ephemeral) {
+            const JVal* cct = cctl->find("type");
+            ephemeral = cct && cct->type == JVal::STR && cct->str == "ephemeral";
+        }
+        if (ephemeral && txt && txt->type == JVal::STR && !txt->str.empty()) {
+            cc.push_back(txt->str);
+            any_cc = true;
+        }
+    }
+    if (any_cc) {
+        for (const auto& s : cc) if (!s.empty()) parts.push_back(s);
+        return;
+    }
+    for (const auto& b : arr.arr) {
+        if (b.type != JVal::OBJ) continue;
+        const JVal* txt = b.find("text");
+        if (txt && txt->type == JVal::STR && !txt->str.empty()) parts.push_back(txt->str);
+    }
+}
+
+// System/developer message text for chat-completions-style requests.
+static void system_text_from_messages(const JVal& msgs_arr, std::vector<std::string>& parts) {
+    for (const auto& m : msgs_arr.arr) {
+        if (m.type != JVal::OBJ) continue;
+        const JVal* role = m.find("role");
+        if (!role || role->type != JVal::STR) continue;
+        if (role->str != "system" && role->str != "developer") continue;
+        const JVal* content = m.find("content");
+        if (!content || content->type == JVal::NUL) continue;
+        if (content->type == JVal::STR) {
+            if (!content->str.empty()) parts.push_back(content->str);
+        } else if (content->type == JVal::ARR) {
+            salt_blocks(*content, parts);
+        }
+    }
+}
+
+// Server-side cache-salt derivation for clients that never send one (opt-in via
+// ALDRISE_CACHE_SALT_NS=1; mirrors the server_ipc.py fallback chain). OpenClaude
+// sends metadata.user_id = JSON {device_id, account_uuid, session_id} on every
+// main request; hashing it namespaces the engine prefix cache per conversation
+// and stays stable across turns even if the system prompt is edited mid-session.
+// Fallback chain: metadata.user_id -> cache_control-marked system blocks ->
+// system field -> system/developer messages -> 0 (historical single namespace).
+static uint64_t derive_cache_salt(const JVal& root) {
+    const JVal* meta = root.find("metadata");
+    if (meta && meta->type == JVal::OBJ) {
+        const JVal* uid = meta->find("user_id");
+        if (uid && uid->type != JVal::NUL) {
+            std::string blob = jval_to_py_str(uid);
+            if (!blob.empty()) {
+                uint8_t digest[8];
+                blake2b(blob.data(), blob.size(), digest, 8);
+                uint64_t v = 0;
+                for (int i = 7; i >= 0; --i) v = (v << 8) | digest[i];
+                return v | 1ULL;
+            }
+        }
+    }
+    std::vector<std::string> parts;
+    const JVal* sys = root.find("system");
+    if (sys && sys->type != JVal::NUL) {
+        if (sys->type == JVal::STR) {
+            if (!sys->str.empty()) parts.push_back(sys->str);
+        } else if (sys->type == JVal::ARR) {
+            salt_blocks(*sys, parts);
+        }
+    }
+    if (parts.empty()) {
+        const JVal* msgs = root.find("messages");
+        if (msgs && msgs->type == JVal::ARR) system_text_from_messages(*msgs, parts);
+    }
+    if (parts.empty()) return 0;
+    std::string blob;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (i) blob += "\n\n";
+        blob += parts[i];
+    }
+    uint8_t digest[8];
+    blake2b(blob.data(), blob.size(), digest, 8);
+    uint64_t v = 0;
+    for (int i = 7; i >= 0; --i) v = (v << 8) | digest[i];
+    return v | 1ULL;
+}
+
+// Opt-in per-conversation cache namespacing for clients that never send a
+// cache_salt. ALDRISE_CACHE_SALT_NS=1 enables it; the default keeps the
+// historical single salt=0 namespace so multi-agent setups keep sharing the
+// base prompt's KV across sessions. An explicit client salt (including an
+// empty string) wins and keeps its historical meaning.
+static uint64_t effective_cache_salt(const JVal& root) {
+    const JVal* cs = root.find("cache_salt");
+    if (cs && cs->type != JVal::NUL) return hash_cache_salt(root);
+    if (std::getenv("ALDRISE_CACHE_SALT_NS") &&
+        std::string(std::getenv("ALDRISE_CACHE_SALT_NS")) == "1") {
+        return derive_cache_salt(root);
+    }
+    return 0;
+}
+
 struct MediaInput {
     bool is_video = false;
     std::string src;
@@ -4399,7 +4510,7 @@ static void handle_chat_completions(ServerState& st, int cfd, const HttpRequest&
     bool stream = root.bool_or("stream", false);
     bool ignore_eos = root.bool_or("ignore_eos", false);
     uint32_t req_eos = ignore_eos ? 0x7FFFFFFFu : (uint32_t)st.tok.id_eos;
-    uint64_t cache_salt_u64 = hash_cache_salt(root);
+    uint64_t cache_salt_u64 = effective_cache_salt(root);
     std::string req_id = "chatcmpl-" + random_hex(16);
     long long created = (long long)std::time(nullptr);
     bool title_fast = prompt_ids.size() <= 2048 && (is_title_gen ||
@@ -4800,7 +4911,7 @@ static void handle_completions(ServerState& st, int cfd, const HttpRequest& req)
         else if (!ss) skip_special = true;
         else skip_special = jval_truthy(ss);
     }
-    uint64_t cache_salt_u64 = hash_cache_salt(root);
+    uint64_t cache_salt_u64 = effective_cache_salt(root);
     bool want_echo = root.bool_or("echo", false);
     const JVal* raw_plp = root.find("prompt_logprobs");
     if (raw_plp && raw_plp->type == JVal::NUL) raw_plp = nullptr;

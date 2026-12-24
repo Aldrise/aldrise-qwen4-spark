@@ -1195,14 +1195,95 @@ def create_app(
             return True
         return False
 
+    def _salt_blocks(blocks: list[Any]) -> list[str]:
+        """Ephemeral cache_control-marked block text, else all text block text."""
+        cc = [
+            str(b.get("text", ""))
+            for b in blocks
+            if isinstance(b, dict)
+            and b.get("type") == "text"
+            and isinstance(b.get("cache_control"), dict)
+            and b.get("cache_control", {}).get("type") == "ephemeral"
+        ]
+        if any(cc):
+            return [p for p in cc if p]
+        return [
+            str(b.get("text", ""))
+            for b in blocks
+            if isinstance(b, dict) and isinstance(b.get("text"), str) and b["text"]
+        ]
+
+    def _system_text_from_messages(messages: list[Any]) -> list[str]:
+        """System/developer prompt text for salt derivation (chat-completions style)."""
+        parts: list[str] = []
+        for m in messages:
+            if not isinstance(m, dict):
+                continue
+            if str(m.get("role", "")) not in ("system", "developer"):
+                continue
+            content = m.get("content")
+            if isinstance(content, str):
+                if content:
+                    parts.append(content)
+            elif isinstance(content, list):
+                parts.extend(_salt_blocks(content))
+        return parts
+
+    def _derive_cache_salt(req: dict[str, Any]) -> int:
+        """Server-side cache-salt derivation for clients that never send one.
+
+        OpenClaude sends metadata.user_id = JSON {device_id, account_uuid,
+        session_id} on every main request. Hashing it namespaces the engine
+        prefix cache per conversation and stays stable across turns even if the
+        system prompt is edited mid-session (date rollover, CLAUDE.md reload) —
+        hashing the system text instead would orphan the active cache when the
+        prompt changes. Clients without metadata fall back to hashing the
+        cache_control:{type:"ephemeral"} system blocks.
+
+        Fallback chain: metadata.user_id -> cache_control-marked system blocks
+        -> system field (top-level or chat system/developer messages)
+        -> full system text -> 0 (the historical single-namespace behavior).
+        """
+        meta = req.get("metadata")
+        if isinstance(meta, dict):
+            uid = meta.get("user_id")
+            if uid is not None and str(uid):
+                blob = str(uid)
+                return int.from_bytes(hashlib.blake2b(blob.encode("utf-8"), digest_size=8).digest(), "little") | 1
+
+        parts: list[str] = []
+        sys_raw = req.get("system")
+        if isinstance(sys_raw, str):
+            if sys_raw:
+                parts.append(sys_raw)
+        elif isinstance(sys_raw, list):
+            parts.extend(_salt_blocks(sys_raw))
+        if not parts:
+            # chat-completions requests carry their system prompt in messages
+            msgs = req.get("messages")
+            if isinstance(msgs, list):
+                parts = _system_text_from_messages(msgs)
+        if not parts:
+            return 0
+        blob = "\n\n".join(parts)
+        return int.from_bytes(hashlib.blake2b(blob.encode("utf-8"), digest_size=8).digest(), "little") | 1
+
     def _hash_cache_salt(req: dict[str, Any]) -> int:
         cs = req.get("cache_salt")
-        if cs is None:
-            return 0
-        cs_s = str(cs)
-        if not cs_s:
-            return 0
-        return int.from_bytes(hashlib.blake2b(cs_s.encode("utf-8"), digest_size=8).digest(), "little") | 1
+        if cs is not None:
+            cs_s = str(cs)
+            if not cs_s:
+                # An explicit empty-string salt keeps the historical salt=0
+                # namespace instead of falling through to derivation.
+                return 0
+            return int.from_bytes(hashlib.blake2b(cs_s.encode("utf-8"), digest_size=8).digest(), "little") | 1
+        # Explicit client salt wins; otherwise optionally derive one server-side so
+        # distinct documents get separate engine cache namespaces. Opt-in with
+        # ALDRISE_CACHE_SALT_NS=1; the default keeps the historical single
+        # salt=0 namespace so multi-agent setups keep sharing the base prompt's KV.
+        if os.environ.get("ALDRISE_CACHE_SALT_NS", "0") == "1":
+            return _derive_cache_salt(req)
+        return 0
 
     def _start_ipc_batch_queue(
         prompt_ids: list[int],
