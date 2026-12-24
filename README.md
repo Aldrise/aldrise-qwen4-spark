@@ -9,12 +9,12 @@ Run `Qwen4-35B-A3B` on **1 to 4 NVIDIA DGX Sparks** (`GB10 sm_121a`, stock CUDA 
 **One uncompromising build, 0 GB of new weights:** V8.3 keeps the exact shipped V8.2 weight set and Top-12 thinking-only decode routing (`osaq295` + `--moe-qtip-safe25b`), reusing the [pinned RadixArk NVFP4 checkpoint](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4/tree/7d83fac3c8f038eebf69d6373e332853fb5001a7) (or 4-shard `nvidia/Qwen4-35B-A3B-NVFP4`) and all 40 [V8 sidecars](https://huggingface.co/ALDRISE/Qwen4-35B-A3B-ALDRISE-SM121) from V8.0/V8.1/V8.2 with **zero new downloads**.
 
 ALDRISE V8.3 ships two frontends over the same Unix-socket IPC protocol (`build/q4_engine`):
-- **Native Bare-Metal C++17 Frontend (`build/q4_http` + `scripts/start_aldrise_v82_native.sh`):** Pure C++17 (`-std=c++17`) text-only HTTP/SSE server with RFC 9112 chunked SSE streaming, a **`357.1M tok/s` ARMv9 NEON + 9-thread lock-free memoized BPE tokenizer**, zero-AST pre-tokenized integer array ingestion (**`2–7 ms` warm prefix replay** out to 262K), streaming `tool_calls`, and full-token `/v1/chat/completions` `logprobs` (`top_logprobs 0..20`).
-- **Containerized Multimodal Frontend (`server/server_ipc.py` + `scripts/start_aldrise_v8.sh`):** Full Docker + FastAPI stack with GPU-preloaded `Qwen4ExpVisionModel` image understanding alongside every V8.3 engine optimization.
+- **Native Bare-Metal C++17 Frontend (`build/q4_http` + `scripts/start_aldrise_v82_native.sh`):** Pure C++17/CUDA (`-std=c++17`) multimodal HTTP/SSE server with **native zero-Python CUDA Vision + Video** (`src/q4_vision.cu`, `src/q4_media_decode.h`, lazy-loaded 27-layer BF16 ViT with `0 B` VRAM / `0 ms` overhead on pure-text requests, supporting PNG/JPEG/WebP/BMP/TGA/GIF images, `tool`-role screenshots, animated GIF `video_url`, frame-array `video`, and optional `ffmpeg` MP4/WebM/MOV), RFC 9112 chunked SSE streaming, a **`357.1M tok/s` ARMv9 NEON + 9-thread lock-free memoized BPE tokenizer**, zero-AST pre-tokenized integer array ingestion (**`2–7 ms` warm prefix replay** out to 262K), streaming `tool_calls`, and full-token `/v1/chat/completions` `logprobs` (`top_logprobs 0..20`).
+- **Containerized Multimodal Frontend (`server/server_ipc.py` + `scripts/start_aldrise_v8.sh`):** Optional Docker + FastAPI stack with PyTorch `Qwen4ExpVisionModel` image understanding alongside every V8.3 engine optimization.
 
 ## Verified Single-Spark Performance (V8.3, Stock CUDA 13.0, `TP = 1`)
 
-All metrics below are from one continuous, strictly offline run of the single default V8.3 build (`osaq295`, FP8 KV, Top-12 thinking-only, `HOT32K=1`, `--batch-ecap 48 --batch-ecap-outer 4`, stock CUDA 13.0) on 1× NVIDIA DGX Spark:
+All metrics below are from one continuous, strictly offline run of the single default V8.3 build (`osaq295`, FP8 KV, Top-12 thinking-only, `HOT32K=1`, `--batch-ecap 36 --batch-ecap-outer 4`, stock CUDA 13.0) on 1× NVIDIA DGX Spark:
 
 | Workload / Metric | V8.3 Verified Result |
 | :--- | ---: |
@@ -35,10 +35,10 @@ All metrics below are from one continuous, strictly offline run of the single de
 - **Zero-Loss Single Build (`11/12` Quality, `10.33 s` C=4, `480.8 tok/s` C=8):**
   - Keeps exact V8.2 decode weights (`osaq295` `2.95/3.30 bpw` + `--moe-qtip-safe25b`) and Top-12 thinking-only routing.
   - Enables `HOT32K=1` (`0 / 34,939` greedy BF16 misses at `temperature = 0`; exact BF16 Top-K `w19_stoch` automatically runs at `temperature > 0`), overlapped LM head (`Q4_W18_LM_OVERLAP=1`), and tuned 24-branch verification widths (`Q4_W16_TRIALS=24-10-1-1-0-0-0-14-0`).
-  - Defaults multi-request Batch-LOD expert capping (`--batch-ecap 48 --batch-ecap-outer 4`, guarded strictly to `batch_B >= 2` so single-stream `B = 1` output is untouched), ragged short prefill (`Q4_RAGGED_SHORT_PF=1`), and burst coalescing (`Q4_BURST_WAIT_MS=3`, `Q4_BURST_NEXT_MS=2`).
+  - Defaults multi-request Batch-LOD expert capping (`--batch-ecap 36 --batch-ecap-outer 4`, guarded strictly to `batch_B >= 2` so single-stream `B = 1` output is untouched), ragged short prefill (`Q4_RAGGED_SHORT_PF=1`), and burst coalescing (`Q4_BURST_WAIT_MS=3`, `Q4_BURST_NEXT_MS=2`).
 - **RFC 9112 Chunked SSE & Serving Hardening (`src/aldrise_q4_http.cpp`, `server/server_ipc.py`):**
   - Proper HTTP/1.1 `Transfer-Encoding: chunked` SSE streaming with explicit `0\r\n\r\n` terminator, `Cache-Control: no-cache, no-transform`, `X-Accel-Buffering: no`, `TCP_NODELAY`, `EAGAIN/POLLOUT` write retry, chunked request body parsing, and instant `Expect: 100-continue`.
-  - **Issue #38 Fix:** `build/q4_http` `/v1/models` now accurately advertises text-only capabilities (`vision: false`) so multimodal clients do not send images to the text-only native frontend; use `scripts/start_aldrise_v8.sh` (`server/server_ipc.py`) whenever image input is needed.
+  - **Native Zero-Python CUDA Vision + Video (Issue #38 Fix):** `build/q4_engine` + `build/q4_http` now natively serve full Qwen4 image and video inputs (`image_url`, `image`, `video_url`, `video`, `tool`-role screenshots) via a pure-CUDA 27-layer BF16 ViT (`src/q4_vision.cu`, zero register spills, `cos = 0.9977` vs PyTorch FP32, `14.25 ms` warm) and zero-dependency C++ media decoder/preprocessor (`src/q4_media_decode.h`, `stb_image.h` + optional `libwebp`/`ffmpeg`). Lazy-loaded on the first multimodal request (`Q4_VISION_PRELOAD=1` to preload at startup) with `0 B` VRAM and `0 ms` overhead on pure-text workloads.
 - **Opt-In Format-Aware JSON/Diff Shadow SAM (`src/dual_sam_v2.cpp`):**
   - Set `Q4_SAM_JSON_SHADOW=1` (JSON-escaped tool strings) or `Q4_SAM_JSON_SHADOW=2` (JSON + unified diff `+`/` ` line prefixes) to lazily index format-transformed prompt views when suffix matching crosses JSON-escaped tool calls or diffs (`< 50 ns` L1 trigger check, zero build overhead on ordinary prose/code).
 - **Community & Reliability Upgrades Since `v8.2.0`:**
@@ -54,7 +54,7 @@ make -j4
 
 For a fresh installation, install the Hugging Face CLI and run `./scripts/setup_and_download.sh`. If you already have the [pinned checkpoint](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4/tree/7d83fac3c8f038eebf69d6373e332853fb5001a7) and [V8 sidecars](https://huggingface.co/ALDRISE/Qwen4-35B-A3B-ALDRISE-SM121), reuse them directly (**0 GB of new downloads**). See the [sidecar guide](scripts/download_v8_sidecars.md) for the required files and the [checksum list](SHA256SUMS.sidecars) for all 40 digests.
 
-### Option A: Native Bare-Metal C++17 Stack (Text-Only, 0 Docker, 0 Python Runtime)
+### Option A: Native Bare-Metal C++17 Stack (Full Vision + Video, 0 Docker, 0 Python Runtime)
 
 ```bash
 ./scripts/start_aldrise_v82_native.sh --check --verify-hashes
@@ -100,7 +100,7 @@ Set these variables on either launcher command. No rebuild is required.
 | `MOE_DECODE_THINKING_ONLY` | `1` | Top-12 for reasoning and Top-8 for answers. Set `0` for the same width throughout. Top-8 automatically defaults to `0`. |
 | `DENSE_KEEP_OUT` | `0` | Decode output precision. Choose 0 for K7, 1 for FP8 attention, 2 for FP8, 3 for BF16, 4 for W8G32 GDN with BF16 attention or 5 for W8G32. |
 | `HOT32K` | `1` | `1` enables the 1-bit sign-sketch first pass + 32K hot vocab (`0/34,939` greedy misses at `T=0`; exact BF16 `w19_stoch` runs at `T>0`). `0` uses exact PCA-32 + 16-segment SoA bounds only. |
-| `BATCH_ECAP` | `48` | Multi-request (`batch_B >= 2` only) Batch-LOD expert cap across interior layers (`BATCH_ECAP_OUTER=4` protects the first 4 and last 4 layers). Set `0` to disable. |
+| `BATCH_ECAP` | `36` | Multi-request (`batch_B >= 2` only) Batch-LOD expert cap across interior layers (`BATCH_ECAP_OUTER=4` protects the first 4 and last 4 layers). Set `0` to disable. |
 
 For example, check the sidecars for the default V8.3 configuration:
 

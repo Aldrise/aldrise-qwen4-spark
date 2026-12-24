@@ -41,6 +41,7 @@
 #include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include "q4_media_decode.h"
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -815,6 +816,11 @@ struct ChatToolCall {
     JVal arguments; // OBJ (possibly empty)
 };
 
+struct ChatContentPart {
+    enum Kind { TEXT, IMAGE, VIDEO } kind = TEXT;
+    std::string text;  // text content for TEXT; media src URI for IMAGE/VIDEO
+};
+
 struct ChatMessage {
     std::string role;
     std::string content;
@@ -822,6 +828,7 @@ struct ChatMessage {
     std::string reasoning_content;
     std::vector<ChatToolCall> tool_calls;
     std::string tool_call_id;
+    std::vector<ChatContentPart> parts;  // non-empty only when message contains IMAGE/VIDEO
 };
 
 struct ChatTemplateOptions {
@@ -985,7 +992,10 @@ public:
     int32_t id_im_start = 248045;
     int32_t id_im_end = 248046;
     int32_t id_eos = 248046;
+    int32_t id_vision_start = 248053;
+    int32_t id_vision_end = 248054;
     int32_t id_image_pad = 248056;
+    int32_t id_video_pad = 248057;
     int32_t id_tool_call_start = 248058;
     int32_t id_tool_call_end = 248059;
     int32_t id_tool_response_start = 248066;
@@ -1434,7 +1444,10 @@ bool Qwen4Tokenizer::load(const std::string& tokenizer_path, std::string& err) {
     id_im_start = id_for("<|im_start|>", 248045);
     id_im_end = id_for("<|im_end|>", 248046);
     id_eos = id_im_end >= 0 ? id_im_end : id_endoftext;
+    id_vision_start = id_for("<|vision_start|>", 248053);
+    id_vision_end = id_for("<|vision_end|>", 248054);
     id_image_pad = id_for("<|image_pad|>", 248056);
+    id_video_pad = id_for("<|video_pad|>", 248057);
     id_tool_call_start = id_for("<tool_call>", 248058);
     id_tool_call_end = id_for("</tool_call>", 248059);
     id_tool_response_start = id_for("<tool_response>", 248066);
@@ -2238,7 +2251,19 @@ bool Qwen4Tokenizer::encode_chat(const std::vector<ChatMessage>& messages_in,
             add_sp("<|im_end|>\n");
         } else if (role == "user") {
             add_sp("<|im_start|>user\n");
-            if (!m.content.empty()) add_dt(m.content);
+            if (!m.parts.empty()) {
+                for (const auto& pt : m.parts) {
+                    if (pt.kind == ChatContentPart::TEXT) {
+                        if (!pt.text.empty()) add_dt(pt.text);
+                    } else if (pt.kind == ChatContentPart::IMAGE) {
+                        add_sp("<|vision_start|><|image_pad|><|vision_end|>");
+                    } else if (pt.kind == ChatContentPart::VIDEO) {
+                        add_sp("<|vision_start|><|video_pad|><|vision_end|>");
+                    }
+                }
+            } else if (!m.content.empty()) {
+                add_dt(m.content);
+            }
             add_sp("<|im_end|>\n");
         } else if (role == "tool") {
             add_sp("<|im_start|>tool\n");
@@ -2349,6 +2374,7 @@ struct IpcParams {
     uint32_t flags = 0;
     int priority = 0;
     double yield_ms = 0.0;
+    const std::vector<uint8_t>* vis_payload = nullptr;
 };
 
 static double monotonic_ms() {
@@ -2447,6 +2473,13 @@ static bool ipc_generate(const std::string& sock_path,
     if (!prompt_ids.empty()) {
         if (!send_all_fd(fd, prompt_ids.data(), prompt_ids.size() * sizeof(int32_t))) {
             err = "IPC send prompt failed";
+            ::close(fd);
+            return false;
+        }
+    }
+    if (params.vis_payload && !params.vis_payload->empty()) {
+        if (!send_all_fd(fd, params.vis_payload->data(), params.vis_payload->size())) {
+            err = "IPC send vision payload failed";
             ::close(fd);
             return false;
         }
@@ -3074,6 +3107,118 @@ static bool parse_http_request(int fd, HttpRequest& req) {
     return true;
 }
 
+struct EncodedVisual {
+    bool is_video = false;
+    uint32_t llm_t = 1;
+    uint32_t llm_h = 0;
+    uint32_t llm_w = 0;
+    uint32_t n_vis = 0;
+    uint64_t content_hash = 1;
+    std::vector<double> pair_timestamps_s;
+    std::vector<uint16_t> embeds_bf16;
+};
+
+struct VisionClient {
+    std::string vis_sock_path;
+    std::mutex mu;
+    struct CacheEntry {
+        uint64_t key = 0;
+        EncodedVisual val;
+    };
+    std::vector<CacheEntry> lru;
+    static constexpr size_t kCap = 64;
+
+    static bool recv_all_fd(int fd, void* dst, size_t len) {
+        uint8_t* p = reinterpret_cast<uint8_t*>(dst);
+        size_t got = 0;
+        while (got < len) {
+            ssize_t r = ::recv(fd, p + got, len - got, 0);
+            if (r < 0) { if (errno == EINTR) continue; return false; }
+            if (r == 0) return false;
+            got += static_cast<size_t>(r);
+        }
+        return true;
+    }
+
+    bool encode_preprocessed(const q4_media::PreprocessedVisual& pv, bool is_video,
+                             EncodedVisual& out, std::string& err) {
+        const uint64_t key = pv.content_hash ^ (is_video ? 0x9e3779b97f4a7c15ULL : 0ULL);
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            for (auto it = lru.begin(); it != lru.end(); ++it) {
+                if (it->key == key) {
+                    out = it->val;
+                    CacheEntry ce = std::move(*it);
+                    lru.erase(it);
+                    lru.push_back(std::move(ce));
+                    return true;
+                }
+            }
+        }
+        int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd < 0) { err = "vision socket() failed"; return false; }
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        if (vis_sock_path.size() >= sizeof(addr.sun_path)) {
+            ::close(fd);
+            err = "vision sock path too long";
+            return false;
+        }
+        std::snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", vis_sock_path.c_str());
+        if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+            err = "vision encoder connect(" + vis_sock_path + ") failed: " + std::strerror(errno);
+            ::close(fd);
+            return false;
+        }
+        uint32_t req_hdr[4] = {0x51345653u, pv.grid_t, pv.grid_h, pv.grid_w};
+        if (!send_all_fd(fd, req_hdr, sizeof(req_hdr)) ||
+            !send_all_fd(fd, pv.pixel_values_bf16.data(), pv.pixel_values_bf16.size() * sizeof(uint16_t))) {
+            ::close(fd);
+            err = "vision encoder IPC send failed";
+            return false;
+        }
+        uint32_t resp_hdr[4] = {};
+        if (!recv_all_fd(fd, resp_hdr, sizeof(resp_hdr))) {
+            ::close(fd);
+            err = "vision encoder IPC recv hdr failed";
+            return false;
+        }
+        if (resp_hdr[0] != 0u) {
+            std::string rerr(resp_hdr[3], '\0');
+            if (resp_hdr[3] > 0) recv_all_fd(fd, rerr.data(), resp_hdr[3]);
+            ::close(fd);
+            err = "vision encoder failed: " + rerr;
+            return false;
+        }
+        const uint32_t nvis = resp_hdr[1];
+        const uint32_t odim = resp_hdr[2];
+        out.is_video = is_video;
+        out.llm_t = pv.grid_t;
+        out.llm_h = pv.grid_h / 2u;
+        out.llm_w = pv.grid_w / 2u;
+        out.n_vis = nvis;
+        out.content_hash = pv.content_hash;
+        out.pair_timestamps_s = pv.pair_timestamps_s;
+        out.embeds_bf16.resize(static_cast<size_t>(nvis) * odim);
+        if (!recv_all_fd(fd, out.embeds_bf16.data(), out.embeds_bf16.size() * sizeof(uint16_t))) {
+            ::close(fd);
+            err = "vision encoder IPC recv embeddings failed";
+            return false;
+        }
+        ::close(fd);
+        if (nvis != out.llm_t * out.llm_h * out.llm_w || odim != 2048u) {
+            err = "vision encoder shape mismatch";
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (lru.size() >= kCap) lru.erase(lru.begin());
+            lru.push_back({key, out});
+        }
+        return true;
+    }
+};
+
 struct ServerState {
     Qwen4Tokenizer tok;
     std::string sock_path;
@@ -3083,6 +3228,7 @@ struct ServerState {
     int max_ctx = 1048576;
     EngineMetrics metrics;
     PrioritySlotPool slots{1};
+    VisionClient vision;
     std::atomic<uint64_t> req_counter{0};
 
     ServerState() = delete;
@@ -3090,6 +3236,7 @@ struct ServerState {
         : sock_path(sock), served_model_name(model), default_rsm(rsm), max_batch(mb), max_ctx(mc), slots(mb) {
         metrics.model = model;
         metrics.max_batch = mb;
+        vision.vis_sock_path = sock + ".vis";
     }
 };
 
@@ -3257,33 +3404,82 @@ static uint64_t hash_cache_salt(const JVal& root) {
     return v | 1ULL;
 }
 
-static bool extract_image_src_part(const JVal& p) {
+struct MediaInput {
+    bool is_video = false;
+    std::string src;
+    std::vector<std::string> video_frames;
+    float fps = 2.0f;
+};
+
+static bool extract_media_part(const JVal& p, MediaInput& out) {
     if (p.type != JVal::OBJ) return false;
     const JVal* ty = p.find("type");
     if (!ty || ty->type != JVal::STR) return false;
+    out = MediaInput{};
     if (ty->str == "image_url") {
         const JVal* iu = p.find("image_url");
         if (iu && iu->type == JVal::OBJ) {
             const JVal* u = iu->find("url");
-            if (u && u->type == JVal::STR && !u->str.empty()) return true;
+            if (u && u->type == JVal::STR && !u->str.empty()) { out.src = u->str; return true; }
         }
-        if (iu && iu->type == JVal::STR && !iu->str.empty()) return true;
+        if (iu && iu->type == JVal::STR && !iu->str.empty()) { out.src = iu->str; return true; }
     } else if (ty->str == "image") {
         const JVal* im = p.find("image");
-        if (im && im->type == JVal::STR && !im->str.empty()) return true;
+        if (im && im->type == JVal::STR && !im->str.empty()) { out.src = im->str; return true; }
+        const JVal* u = p.find("url");
+        if (u && u->type == JVal::STR && !u->str.empty()) { out.src = u->str; return true; }
+        const JVal* pa = p.find("path");
+        if (pa && pa->type == JVal::STR && !pa->str.empty()) { out.src = pa->str; return true; }
+        const JVal* b64 = p.find("base64");
+        if (b64 && b64->type == JVal::STR && !b64->str.empty()) { out.src = b64->str; return true; }
         const JVal* src = p.find("source");
         if (src && src->type == JVal::OBJ) {
             const JVal* st = src->find("type");
             if (st && st->type == JVal::STR) {
                 if (st->str == "base64") {
                     const JVal* d = src->find("data");
-                    if (d && d->type == JVal::STR && !d->str.empty()) return true;
+                    if (d && d->type == JVal::STR && !d->str.empty()) {
+                        const JVal* mt = src->find("media_type");
+                        std::string mime = (mt && mt->type == JVal::STR && !mt->str.empty()) ? mt->str : "image/png";
+                        out.src = "data:" + mime + ";base64," + d->str;
+                        return true;
+                    }
                 } else if (st->str == "url") {
-                    const JVal* u = src->find("url");
-                    if (u && u->type == JVal::STR && !u->str.empty()) return true;
+                    const JVal* su = src->find("url");
+                    if (su && su->type == JVal::STR && !su->str.empty()) { out.src = su->str; return true; }
                 }
             }
         }
+    } else if (ty->str == "video_url" || ty->str == "video") {
+        out.is_video = true;
+        const JVal* fps_j = p.find("fps");
+        if (fps_j && fps_j->type == JVal::NUM && fps_j->num > 0.0) out.fps = static_cast<float>(fps_j->num);
+        if (ty->str == "video_url") {
+            const JVal* vu = p.find("video_url");
+            if (vu && vu->type == JVal::OBJ) {
+                const JVal* u = vu->find("url");
+                if (u && u->type == JVal::STR && !u->str.empty()) { out.src = u->str; return true; }
+                const JVal* vf = vu->find("fps");
+                if (vf && vf->type == JVal::NUM && vf->num > 0.0) out.fps = static_cast<float>(vf->num);
+            }
+            if (vu && vu->type == JVal::STR && !vu->str.empty()) { out.src = vu->str; return true; }
+        }
+        const JVal* v = p.find("video");
+        if (v && v->type == JVal::STR && !v->str.empty()) { out.src = v->str; return true; }
+        if (v && v->type == JVal::ARR && !v->arr.empty()) {
+            for (const auto& item : v->arr) {
+                if (item.type == JVal::STR && !item.str.empty()) out.video_frames.push_back(item.str);
+                else if (item.type == JVal::OBJ) {
+                    const JVal* u = item.find("url");
+                    if (u && u->type == JVal::STR && !u->str.empty()) out.video_frames.push_back(u->str);
+                }
+            }
+            if (!out.video_frames.empty()) return true;
+        }
+        const JVal* u = p.find("url");
+        if (u && u->type == JVal::STR && !u->str.empty()) { out.src = u->str; return true; }
+        const JVal* pa = p.find("path");
+        if (pa && pa->type == JVal::STR && !pa->str.empty()) { out.src = pa->str; return true; }
     }
     return false;
 }
@@ -3314,10 +3510,11 @@ static std::string reasoning_to_text(const JVal* r) {
 
 static void normalize_messages(const JVal* msgs_j,
                                std::vector<ChatMessage>& out,
-                               bool& has_image,
+                               std::vector<MediaInput>& media_out,
                                std::string& err) {
     out.clear();
-    has_image = false;
+    media_out.clear();
+    (void)err;
     if (!msgs_j || msgs_j->type != JVal::ARR) return;
     for (const auto& m : msgs_j->arr) {
         if (m.type != JVal::OBJ) continue;
@@ -3325,18 +3522,45 @@ static void normalize_messages(const JVal* msgs_j,
         const JVal* role_j = m.find("role");
         cm.role = (role_j && role_j->type == JVal::STR) ? role_j->str : "";
         const JVal* cj = m.find("content");
+        std::vector<ChatContentPart> promoted_tool_media;
         if (!cj || cj->type == JVal::NUL) {
             cm.content = "";
         } else if (cj->type == JVal::STR) {
             cm.content = cj->str;
         } else if (cj->type == JVal::ARR) {
-            bool any_img = false;
+            bool any_mm = false;
+            MediaInput tmp_mi;
             for (const auto& part : cj->arr) {
-                if (part.type == JVal::OBJ && extract_image_src_part(part)) { any_img = true; break; }
+                if (part.type == JVal::OBJ && extract_media_part(part, tmp_mi)) { any_mm = true; break; }
             }
-            if (any_img) {
-                has_image = true;
-                cm.content = "";
+            if (any_mm) {
+                std::string tool_txt;
+                for (const auto& part : cj->arr) {
+                    if (part.type == JVal::OBJ) {
+                        MediaInput mi;
+                        if (extract_media_part(part, mi)) {
+                            ChatContentPart cp;
+                            cp.kind = mi.is_video ? ChatContentPart::VIDEO : ChatContentPart::IMAGE;
+                            media_out.push_back(std::move(mi));
+                            if (cm.role == "tool") promoted_tool_media.push_back(std::move(cp));
+                            else cm.parts.push_back(std::move(cp));
+                        } else {
+                            const JVal* ty = part.find("type");
+                            if (ty && ty->type == JVal::STR && ty->str == "text") {
+                                const JVal* t = part.find("text");
+                                std::string ts;
+                                if (t && t->type == JVal::STR) ts = t->str;
+                                else if (t && t->type != JVal::NUL) ts = jval_to_py_str(t);
+                                if (cm.role == "tool") tool_txt += ts;
+                                else cm.parts.push_back({ChatContentPart::TEXT, std::move(ts)});
+                            }
+                        }
+                    } else if (part.type == JVal::STR) {
+                        if (cm.role == "tool") tool_txt += part.str;
+                        else cm.parts.push_back({ChatContentPart::TEXT, part.str});
+                    }
+                }
+                cm.content = tool_txt;
             } else {
                 std::string joined;
                 for (const auto& part : cj->arr) {
@@ -3407,6 +3631,12 @@ static void normalize_messages(const JVal* msgs_j,
         const JVal* tcid = m.find("tool_call_id");
         if (tcid && tcid->type == JVal::STR) cm.tool_call_id = tcid->str;
         out.push_back(std::move(cm));
+        if (!promoted_tool_media.empty()) {
+            ChatMessage um;
+            um.role = "user";
+            um.parts = std::move(promoted_tool_media);
+            out.push_back(std::move(um));
+        }
     }
 
     // GitHub Issue #6: clamp pre-poisoned multi-turn histories.
@@ -3928,15 +4158,9 @@ static void handle_chat_completions(ServerState& st, int cfd, const HttpRequest&
     (void)tools_is_none;
 
     std::vector<ChatMessage> messages;
-    bool has_image = false;
+    std::vector<MediaInput> media_inputs;
     std::string nerr;
-    normalize_messages(msgs_j, messages, has_image, nerr);
-    if (has_image) {
-        send_json(cfd, 400, "Bad Request", make_error_body(
-            "vision/image inputs are not supported by the text-only q4_http frontend; "
-            "launch with scripts/start_aldrise_v8.sh (server/server_ipc.py --preload-vision) for multimodal vision support"));
-        return;
-    }
+    normalize_messages(msgs_j, messages, media_inputs, nerr);
 
     // Template kwargs resolution (mirrors server_ipc.py lines 1975-2014)
     bool has_enable = false, enable = false;
@@ -4035,6 +4259,130 @@ static void handle_chat_completions(ServerState& st, int cfd, const HttpRequest&
         send_json(cfd, 400, "Bad Request", make_error_body(terr));
         return;
     }
+    std::vector<uint8_t> vis_payload;
+    if (!media_inputs.empty()) {
+        std::vector<EncodedVisual> enc_imgs;
+        std::vector<EncodedVisual> enc_vids;
+        for (const auto& mi : media_inputs) {
+            q4_media::PreprocessedVisual pv;
+            std::string merr;
+            bool ok_pre = mi.is_video
+                ? q4_media::preprocess_video_src(mi.src, mi.video_frames, mi.fps, pv, merr)
+                : q4_media::preprocess_image_src(mi.src, pv, merr);
+            if (!ok_pre) {
+                send_json(cfd, 400, "Bad Request", make_error_body("media preprocess failed: " + merr));
+                return;
+            }
+            EncodedVisual ev;
+            if (!st.vision.encode_preprocessed(pv, mi.is_video, ev, merr)) {
+                send_json(cfd, 500, "Internal Server Error", make_error_body("vision encode failed: " + merr, "server_error"));
+                return;
+            }
+            if (mi.is_video) enc_vids.push_back(std::move(ev));
+            else enc_imgs.push_back(std::move(ev));
+        }
+
+        std::vector<int32_t> exp_ids;
+        exp_ids.reserve(prompt_ids.size() + 4096);
+        std::vector<int32_t> pos3;
+        pos3.reserve((prompt_ids.size() + 4096) * 3);
+        struct SpanWire {
+            uint32_t start_pos;
+            uint32_t num_toks;
+            uint64_t img_hash;
+            const uint16_t* emb_ptr;
+        };
+        std::vector<SpanWire> spans;
+        int32_t cur_pos = 0;
+        size_t img_idx = 0, vid_idx = 0;
+
+        auto push_1d = [&](int32_t tid) {
+            exp_ids.push_back(tid);
+            pos3.push_back(cur_pos);
+            pos3.push_back(cur_pos);
+            pos3.push_back(cur_pos);
+            cur_pos += 1;
+        };
+
+        for (size_t i = 0; i < prompt_ids.size(); ++i) {
+            const int32_t tid = prompt_ids[i];
+            if (tid == st.tok.id_image_pad) {
+                if (img_idx >= enc_imgs.size()) {
+                    send_json(cfd, 400, "Bad Request", make_error_body("image placeholder count mismatch"));
+                    return;
+                }
+                const EncodedVisual& ev = enc_imgs[img_idx++];
+                uint32_t start_seq = static_cast<uint32_t>(exp_ids.size());
+                exp_ids.insert(exp_ids.end(), ev.n_vis, st.tok.id_image_pad);
+                for (uint32_t h_i = 0; h_i < ev.llm_h; ++h_i) {
+                    int32_t ph = cur_pos + static_cast<int32_t>(h_i);
+                    for (uint32_t w_i = 0; w_i < ev.llm_w; ++w_i) {
+                        pos3.push_back(cur_pos);
+                        pos3.push_back(ph);
+                        pos3.push_back(cur_pos + static_cast<int32_t>(w_i));
+                    }
+                }
+                cur_pos += static_cast<int32_t>(std::max(ev.llm_h, ev.llm_w));
+                spans.push_back({start_seq, ev.n_vis, ev.content_hash, ev.embeds_bf16.data()});
+            } else if (tid == st.tok.id_vision_start && i + 2 < prompt_ids.size() &&
+                       prompt_ids[i + 1] == st.tok.id_video_pad && prompt_ids[i + 2] == st.tok.id_vision_end) {
+                // Exact Qwen4VLProcessor video expansion: <t.x seconds><|vision_start|><|video_pad|>*frame_seqlen<|vision_end|>
+                if (vid_idx >= enc_vids.size()) {
+                    send_json(cfd, 400, "Bad Request", make_error_body("video placeholder count mismatch"));
+                    return;
+                }
+                const EncodedVisual& ev = enc_vids[vid_idx++];
+                const uint32_t frame_seqlen = ev.llm_h * ev.llm_w;
+                for (uint32_t ft = 0; ft < ev.llm_t; ++ft) {
+                    double ts = (ft < ev.pair_timestamps_s.size()) ? ev.pair_timestamps_s[ft] : double(ft);
+                    char ts_buf[48];
+                    std::snprintf(ts_buf, sizeof(ts_buf), "<%.1f seconds>", ts);
+                    std::vector<int32_t> ts_ids = st.tok.encode_text(ts_buf, false);
+                    for (int32_t ttid : ts_ids) push_1d(ttid);
+                    push_1d(st.tok.id_vision_start);
+                    uint32_t start_seq = static_cast<uint32_t>(exp_ids.size());
+                    exp_ids.insert(exp_ids.end(), frame_seqlen, st.tok.id_video_pad);
+                    for (uint32_t h_i = 0; h_i < ev.llm_h; ++h_i) {
+                        int32_t ph = cur_pos + static_cast<int32_t>(h_i);
+                        for (uint32_t w_i = 0; w_i < ev.llm_w; ++w_i) {
+                            pos3.push_back(cur_pos);
+                            pos3.push_back(ph);
+                            pos3.push_back(cur_pos + static_cast<int32_t>(w_i));
+                        }
+                    }
+                    cur_pos += static_cast<int32_t>(std::max(ev.llm_h, ev.llm_w));
+                    uint64_t fhash = (ev.content_hash ^ (uint64_t(ft + 1) * 0x9e3779b97f4a7c15ULL)) | 1ULL;
+                    const uint16_t* fptr = ev.embeds_bf16.data() + static_cast<size_t>(ft) * frame_seqlen * 2048ULL;
+                    spans.push_back({start_seq, frame_seqlen, fhash, fptr});
+                    push_1d(st.tok.id_vision_end);
+                }
+                i += 2;  // consumed <|vision_start|><|video_pad|><|vision_end|>
+            } else {
+                push_1d(tid);
+            }
+        }
+        if (img_idx != enc_imgs.size() || vid_idx != enc_vids.size() || spans.size() > 256u) {
+            send_json(cfd, 400, "Bad Request", make_error_body("multimodal span count mismatch or exceeded 256 spans"));
+            return;
+        }
+        prompt_ids.swap(exp_ids);
+        const int32_t mrope_delta = cur_pos - static_cast<int32_t>(prompt_ids.size());
+        const uint32_t n_sp = static_cast<uint32_t>(spans.size());
+        size_t total_bytes = sizeof(int32_t) + sizeof(uint32_t) + pos3.size() * sizeof(int32_t);
+        for (const auto& sp : spans) total_bytes += 16ULL + static_cast<size_t>(sp.num_toks) * 2048ULL * sizeof(uint16_t);
+        vis_payload.resize(total_bytes);
+        uint8_t* wp = vis_payload.data();
+        std::memcpy(wp, &mrope_delta, sizeof(int32_t)); wp += sizeof(int32_t);
+        std::memcpy(wp, &n_sp, sizeof(uint32_t)); wp += sizeof(uint32_t);
+        for (const auto& sp : spans) {
+            std::memcpy(wp, &sp.start_pos, 4); wp += 4;
+            std::memcpy(wp, &sp.num_toks, 4); wp += 4;
+            std::memcpy(wp, &sp.img_hash, 8); wp += 8;
+            size_t eb = static_cast<size_t>(sp.num_toks) * 2048ULL * sizeof(uint16_t);
+            std::memcpy(wp, sp.emb_ptr, eb); wp += eb;
+        }
+        std::memcpy(wp, pos3.data(), pos3.size() * sizeof(int32_t));
+    }
     if ((int64_t)prompt_ids.size() >= st.max_ctx) {
         send_json(cfd, 400, "Bad Request", make_error_body(
             "prompt_tokens (" + std::to_string(prompt_ids.size()) + ") exceeds engine max_ctx (" +
@@ -4070,6 +4418,7 @@ static void handle_chat_completions(ServerState& st, int cfd, const HttpRequest&
     if (title_fast) chat_flags |= 4u;
     // Flags 8 and 16: the engine scores every generated token on the row it samples from.
     if (logprobs_top >= 0) chat_flags |= 8u | 16u;
+    if (!vis_payload.empty()) chat_flags |= 256u;
     std::string model = root.str_or("model", st.served_model_name);
 
     IpcParams ip;
@@ -4085,6 +4434,7 @@ static void handle_chat_completions(ServerState& st, int cfd, const HttpRequest&
     ip.flags = chat_flags;
     ip.priority = req_priority;
     ip.yield_ms = req_yield_ms;
+    ip.vis_payload = vis_payload.empty() ? nullptr : &vis_payload;
 
     if (!stream) {
         std::vector<int32_t> gen_ids;
@@ -4771,10 +5121,10 @@ static void handle_health(ServerState& st, int cfd) {
 static void handle_models(ServerState& st, int cfd) {
     std::string body = "{\"object\":\"list\",\"data\":[{\"id\":\"" + json_escape(st.served_model_name) +
         "\",\"object\":\"model\",\"owned_by\":\"aldrise-q4-engine\",\"max_model_len\":" + std::to_string(st.max_ctx) +
-        ",\"modalities\":[\"text\"],\"input_modalities\":[\"text\"],"
-        "\"output_modalities\":[\"text\"],\"capabilities\":{\"vision\":false,\"image\":false,\"tools\":true,"
-        "\"tool_call\":true,\"reasoning\":true},\"architecture\":{\"modality\":\"text->text\","
-        "\"input_modalities\":[\"text\"],\"output_modalities\":[\"text\"]}}]}";
+        ",\"modalities\":[\"text\",\"image\",\"video\"],\"input_modalities\":[\"text\",\"image\",\"video\"],"
+        "\"output_modalities\":[\"text\"],\"capabilities\":{\"vision\":true,\"image\":true,\"video\":true,\"tools\":true,"
+        "\"tool_call\":true,\"reasoning\":true},\"architecture\":{\"modality\":\"text+image+video->text\","
+        "\"input_modalities\":[\"text\",\"image\",\"video\"],\"output_modalities\":[\"text\"]}}]}";
     send_json(cfd, 200, "OK", body);
 }
 
@@ -4853,20 +5203,20 @@ static int run_test_tokenizer(const Qwen4Tokenizer& tok) {
     std::vector<Case> cases;
     {
         Case c; c.name = "thinking_true"; c.has_enable = true; c.enable = true;
-        c.msgs.push_back({"user", "Hello! Explain why the sky is blue in two sentences.", false, "", {}, ""});
+        c.msgs.push_back({"user", "Hello! Explain why the sky is blue in two sentences.", false, "", {}, "", {}});
         cases.push_back(c);
     }
     {
         Case c; c.name = "thinking_false"; c.has_enable = true; c.enable = false;
-        c.msgs.push_back({"user", "What is 17 * 23? Answer with just the number.", false, "", {}, ""});
+        c.msgs.push_back({"user", "What is 17 * 23? Answer with just the number.", false, "", {}, "", {}});
         cases.push_back(c);
     }
     {
         Case c; c.name = "multi_turn"; c.has_enable = true; c.enable = true;
-        c.msgs.push_back({"system", "You are a helpful assistant.", false, "", {}, ""});
-        c.msgs.push_back({"user", "What is the capital of France?", false, "", {}, ""});
-        c.msgs.push_back({"assistant", "Paris.", false, "", {}, ""});
-        c.msgs.push_back({"user", "And of Japan?", false, "", {}, ""});
+        c.msgs.push_back({"system", "You are a helpful assistant.", false, "", {}, "", {}});
+        c.msgs.push_back({"user", "What is the capital of France?", false, "", {}, "", {}});
+        c.msgs.push_back({"assistant", "Paris.", false, "", {}, "", {}});
+        c.msgs.push_back({"user", "And of Japan?", false, "", {}, "", {}});
         cases.push_back(c);
     }
     {
@@ -4885,7 +5235,7 @@ static int run_test_tokenizer(const Qwen4Tokenizer& tok) {
             "}\n"
             "```\n"
             "It's supposed to print all four elements.";
-        c.msgs.push_back({"user", code, false, "", {}, ""});
+        c.msgs.push_back({"user", code, false, "", {}, "", {}});
         cases.push_back(c);
     }
     for (const auto& c : cases) {

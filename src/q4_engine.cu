@@ -21,6 +21,7 @@
 #include "q4_plan.h"
 #include "w8c_adapt.cuh"
 #include "q4_weight_loader.h"
+#include "q4_vision.h"
 #include "q4_core_kernels.cuh"
 #include "w20_dense_fp8.cuh"
 #include "rte7.cuh"
@@ -23739,7 +23740,22 @@ int main(int argc, char** argv) {
     }
 
     if (!ipc_sock.empty()) {
+        std::unique_ptr<q4_vision::VisionIpcServer> vis_srv;
+        if (eng.tp_size == 1 || eng.rank == 0) {
+            const char* vp = std::getenv("Q4_VISION_PRELOAD");
+            const bool preload = (vp && std::atoi(vp) != 0);
+            std::string vis_err;
+            vis_srv = std::make_unique<q4_vision::VisionIpcServer>(model_dir, ipc_sock + ".vis", 0, preload);
+            if (!vis_srv->start(vis_err)) {
+                fprintf(stderr, "[q4_engine] WARNING: native vision server disabled: %s\n", vis_err.c_str());
+                vis_srv.reset();
+            } else {
+                fprintf(stderr, "[q4_engine] Native CUDA vision/video server ready on %s (preload=%d)\n",
+                        vis_srv->sock_path().c_str(), preload ? 1 : 0);
+            }
+        }
         run_ipc_server_batched(eng, ipc_sock, sp);
+        if (vis_srv) vis_srv->stop();
         eng.destroy();
         return 0;
     }

@@ -19,8 +19,8 @@ $(BUILD_DIR):
 $(BUILD_DIR)/libdual_sam_v2.so: src/dual_sam_v2.cpp | $(BUILD_DIR)
 	$(CXX) -O3 -std=c++17 -shared -fPIC $(DEPFLAGS) -MF $(BUILD_DIR)/libdual_sam_v2.d $(PREFIX_MAP) $< -o $@
 
-$(BUILD_DIR)/q4_http: src/aldrise_q4_http.cpp | $(BUILD_DIR)
-	$(CXX) -O3 -std=c++17 -Wall -Wextra -pthread $(DEPFLAGS) -MF $(BUILD_DIR)/q4_http.d $(PREFIX_MAP) $< -o $@
+$(BUILD_DIR)/q4_http: src/aldrise_q4_http.cpp src/q4_media_decode.h src/third_party/stb_image.h | $(BUILD_DIR)
+	$(CXX) -O3 -std=c++17 -Wall -Wextra -pthread $(DEPFLAGS) -MF $(BUILD_DIR)/q4_http.d -Isrc $(PREFIX_MAP) src/aldrise_q4_http.cpp -o $@ -ldl
 
 $(BUILD_DIR)/q4_weight_loader.o: src/q4_weight_loader.cpp src/q4_weight_loader.h src/q4_plan.h | $(BUILD_DIR)
 	$(CXX) -O3 -std=c++17 $(DEPFLAGS) -MF $(BUILD_DIR)/q4_weight_loader.d -I$(CUDA_HOME)/include -Isrc $(PREFIX_MAP) -c $< -o $@
@@ -36,7 +36,10 @@ $(BUILD_DIR)/q4_engine.o: src/q4_engine.cu | $(BUILD_DIR)
 		-Isrc -Xcompiler "$(PREFIX_MAP)" \
 		-c src/q4_engine.cu -o $@
 
-$(BUILD_DIR)/q4_engine: $(BUILD_DIR)/q4_engine.o $(BUILD_DIR)/q4_weight_loader.o $(W17_OBJECTS)
+$(BUILD_DIR)/q4_vision.o: src/q4_vision.cu src/q4_vision.h | $(BUILD_DIR)
+	$(NVCC) -std=c++17 -Isrc -O3 -Xptxas=-v -gencode arch=$(COMPUTE_ARCH),code=$(SM_ARCH) $(DEPFLAGS) -MF $(BUILD_DIR)/q4_vision.d -Xcompiler "$(PREFIX_MAP)" -c $< -o $@
+
+$(BUILD_DIR)/q4_engine: $(BUILD_DIR)/q4_engine.o $(BUILD_DIR)/q4_weight_loader.o $(BUILD_DIR)/q4_vision.o $(W17_OBJECTS)
 	$(NVCC) -gencode arch=$(COMPUTE_ARCH),code=$(SM_ARCH) $^ \
 		-o $@ -L$(CUDA_HOME)/lib64 -lcublasLt -lcublas -lcuda -ldl -lpthread
 
