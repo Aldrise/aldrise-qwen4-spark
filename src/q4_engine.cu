@@ -419,6 +419,37 @@ struct RaggedPrefillBatch {
     int tok_len[ENG_MAX_BATCH];
 };
 
+// Anti-loop guard tuning (#40): expose the previously hardcoded lock/threshold
+// knobs so agent clients can tune degeneration guards per request.
+static inline int q4_anti_loop_lock_steps() {
+    static const int v = []() {
+        const char* e = getenv("Q4_ANTI_LOOP_LOCK");
+        return e ? std::max(0, std::min(512, atoi(e))) : 32;
+    }();
+    return v;
+}
+static inline int q4_soft_loop_lock_steps() {
+    static const int v = []() {
+        const char* e = getenv("Q4_SOFT_LOOP_LOCK");
+        return e ? std::max(0, std::min(512, atoi(e))) : 16;
+    }();
+    return v;
+}
+static inline float q4_post_escape_presence_penalty() {
+    static const float v = []() {
+        const char* e = getenv("Q4_POST_ESCAPE_PP");
+        return e ? std::max(0.0f, std::min(4.0f, (float)atof(e))) : 1.40f;
+    }();
+    return v;
+}
+static inline int q4_post_escape_topk_floor() {
+    static const int v = []() {
+        const char* e = getenv("Q4_POST_ESCAPE_TOPK");
+        return e ? std::max(0, std::min(256, atoi(e))) : 40;
+    }();
+    return v;
+}
+
 __global__ void q4_gather_last_rows_bf16_k(
     const __nv_bfloat16* __restrict__ src, // [M_tot, 2048]
     const int32_t* __restrict__ row_idx,   // [B]
@@ -16333,9 +16364,9 @@ struct Q4Engine {
                             }
                         }
                     }
-                    if (hard_loop_hit) j_anti_loop_lock = 32;
+                    if (hard_loop_hit) j_anti_loop_lock = q4_anti_loop_lock_steps();
                     else if (j_anti_loop_lock > 0) j_anti_loop_lock--;
-                    if (soft_loop_hit) j_soft_loop_lock = 16;
+                    if (soft_loop_hit) j_soft_loop_lock = q4_soft_loop_lock_steps();
                     else if (j_soft_loop_lock > 0) j_soft_loop_lock--;
                     step_hard_loop_hit = hard_loop_hit;
                     step_soft_loop_hit = soft_loop_hit;
@@ -16383,7 +16414,7 @@ struct Q4Engine {
                             j_post_escape_rem  = 8;
                             j_post_escape_cd   = 160;
                             j_thermal_kick_rem = 8;
-                            j_anti_loop_lock   = std::max(j_anti_loop_lock, 32);
+                            j_anti_loop_lock   = std::max(j_anti_loop_lock, q4_anti_loop_lock_steps());
                             fprintf(stderr, "[q4_post_loop_guard] escaped post-think cycle #%d (reason=%s, post_toks=%d, pos=%d)\n",
                                     post_cycle_breaks, post_why, post_think_toks, cur_pos);
                         }
@@ -16396,8 +16427,8 @@ struct Q4Engine {
                 step_sp.temperature = phase_temp;
                 if (!j_in_think && j_post_escape_rem > 0 && is_stoch) {
                     step_sp.temperature = std::max(step_sp.temperature, (thermal_kick_temp > 0.0f) ? thermal_kick_temp : 1.05f);
-                    step_sp.presence_penalty = std::max(step_sp.presence_penalty, 1.40f);
-                    if (step_sp.top_k > 0 && step_sp.top_k < 40) step_sp.top_k = 40;
+                    step_sp.presence_penalty = std::max(step_sp.presence_penalty, q4_post_escape_presence_penalty());
+                    if (step_sp.top_k > 0 && step_sp.top_k < q4_post_escape_topk_floor()) step_sp.top_k = q4_post_escape_topk_floor();
                 }
 
                 // Dual-SAM query (exact libdual_sam_v2.so ABI: full history incremental index + bounded 0-TV intra-gen!)
@@ -17759,9 +17790,9 @@ struct Q4Engine {
                     }
                 }
             }
-            if (hard_loop_hit) anti_loop_lock = 32;
+            if (hard_loop_hit) anti_loop_lock = q4_anti_loop_lock_steps();
             else if (anti_loop_lock > 0) anti_loop_lock--;
-            if (soft_loop_hit) soft_loop_lock = 16;
+            if (soft_loop_hit) soft_loop_lock = q4_soft_loop_lock_steps();
             else if (soft_loop_lock > 0) soft_loop_lock--;
             if (in_think) {
                 if ((hard_loop_hit || soft_loop_hit) && thermal_kick_rem == 0 && thermal_kick_cd == 0) {
