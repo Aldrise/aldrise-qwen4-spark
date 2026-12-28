@@ -2804,6 +2804,12 @@ public:
         line("# HELP q4_engine:sam_bypass_steps_total Dual-SAM suffix bypass steps.");
         line("# TYPE q4_engine:sam_bypass_steps_total counter");
         line("q4_engine:sam_bypass_steps_total{model_name=\"" + m + "\"} " + std::to_string(sam_bypass_steps) + ".0");
+        line("# HELP vllm:num_requests_running Requests holding a batch slot.");
+        line("# TYPE vllm:num_requests_running gauge");
+        line("vllm:num_requests_running{model_name=\"" + m + "\"} " + std::to_string(active_requests) + ".0");
+        line("# HELP vllm:num_requests_waiting Requests waiting for a batch slot.");
+        line("# TYPE vllm:num_requests_waiting gauge");
+        line("vllm:num_requests_waiting{model_name=\"" + m + "\"} " + std::to_string(waiting_requests) + ".0");
         line("# HELP q4_batch:max_batch Configured maximum continuous batch size.");
         line("# TYPE q4_batch:max_batch gauge");
         line("q4_batch:max_batch{model_name=\"" + m + "\"} " + std::to_string(max_batch) + ".0");
