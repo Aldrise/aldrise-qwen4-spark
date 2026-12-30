@@ -5732,14 +5732,32 @@ static void handle_tokenize(ServerState& st, int cfd, const HttpRequest& req) {
     send_json(cfd, 200, "OK", body);
 }
 
+// Does a live process still hold the engine's IPC socket? A datagram connect to the engine's stream
+// socket never reaches its listen queue: Linux answers EPROTOTYPE while the socket is open, however
+// busy the engine is, and ECONNREFUSED once only the file is left behind by an exited engine.
+static bool engine_socket_alive(const std::string& sock_path) {
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    if (sock_path.size() >= sizeof(addr.sun_path)) return false;
+    std::snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path.c_str());
+    int fd = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return true;  // out of descriptors says nothing about the engine
+    const int rc = ::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    const int e = errno;
+    ::close(fd);
+    return rc == 0 || (e != ECONNREFUSED && e != ENOENT);
+}
+
 static void handle_health(ServerState& st, int cfd) {
+    const bool alive = engine_socket_alive(st.sock_path);
     auto snap = st.slots.snapshot();
-    std::string body = "{\"status\":\"ok\",\"model\":\"" + json_escape(st.served_model_name) +
+    std::string body = std::string("{\"status\":\"") + (alive ? "ok" : "engine_unavailable") +
+                       "\",\"model\":\"" + json_escape(st.served_model_name) +
                        "\",\"ipc_sock\":\"" + json_escape(st.sock_path) +
                        "\",\"max_batch\":" + std::to_string(st.max_batch) +
                        ",\"active_requests\":" + std::to_string(snap.first) +
                        ",\"waiting_requests\":" + std::to_string(snap.second) + "}";
-    send_json(cfd, 200, "OK", body);
+    send_json(cfd, alive ? 200 : 503, alive ? "OK" : "Service Unavailable", body);
 }
 
 static void handle_models(ServerState& st, int cfd) {

@@ -133,6 +133,8 @@ curl -fsS http://localhost:8014/v1/chat/completions \
   }'
 ```
 
+`/health` returns `503` with `"status": "engine_unavailable"` when no engine process holds the IPC socket, and `200` while the engine is only busy.
+
 Use `"stream": true` for RFC 9112 chunked server-sent events. Both frontends support `/v1/chat/completions`, `/v1/completions`, `/v1/messages`, `/v1/messages/count_tokens`, `/tokenize`, `/v1/models`, `/metrics`, and per-request `"cache_salt"` for deterministic cold benchmarking or multi-tenant prefix isolation.
 
 Chat requests can set `logprobs: true` and `top_logprobs` (`0` to `20`) to retrieve exact log-probabilities from the BF16 `lm_head` over the full vocabulary for every generated token in `choices[0].logprobs.content`: reasoning tokens, `</think>` and the end-of-turn token included. Streamed, each chunk carries the entries of the tokens received since the previous chunk. Slots with `logprobs` decode without speculative drafts, one token per step, interleaved on every `Q4_TOK_LP_EVERY`-th step (default 2) when other slots are active. `stop` with `logprobs` answers 400 on `server_ipc.py`.

@@ -96,6 +96,20 @@ class ClientDisconnected(Exception):
     stops generating for it (the IPC socket is shut down) and nothing is sent."""
 
 
+def _engine_socket_alive(sock_path: str) -> bool:
+    """Does a live process still hold the engine's IPC socket? A datagram connect to the engine's
+    stream socket never reaches its listen queue: Linux answers EPROTOTYPE while the socket is open,
+    however busy the engine is, and ECONNREFUSED once only the file of an exited engine is left."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.connect(sock_path)
+    except (ConnectionRefusedError, FileNotFoundError):
+        return False
+    except OSError:
+        pass
+    return True
+
+
 def _client_gone(raw_request: Any) -> bool:
     """From a sync endpoint's worker thread: has the client disconnected?"""
     try:
@@ -1717,15 +1731,16 @@ def create_app(
 
     @app.get("/health")
     def health():
+        alive = _engine_socket_alive(sock_path)
         active_now, waiting_now = slot_pool.snapshot()
-        return {
-            "status": "ok",
+        return JSONResponse({
+            "status": "ok" if alive else "engine_unavailable",
             "model": served_model_name,
             "ipc_sock": sock_path,
             "max_batch": max_batch,
             "active_requests": active_now,
             "waiting_requests": waiting_now,
-        }
+        }, status_code=200 if alive else 503)
 
     @app.get("/metrics", response_class=PlainTextResponse)
     def prometheus_metrics():
